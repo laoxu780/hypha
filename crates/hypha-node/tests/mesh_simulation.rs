@@ -2,11 +2,12 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hypha_client::send_control_request;
 use hypha_node::{
     build_test_ipv4_packet, encode_cert_b64, perform_join, BootstrapPeerConfig, HyphaNode,
     MockTunDevice, NodeConfig, NodeOptions, TunDevice, DEFAULT_CIDR,
 };
-use hypha_protocol::InviteToken;
+use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState, InviteToken};
 use hypha_transport::{NatBehavior, SimNetwork, Transport};
 use tokio::net::UdpSocket;
 
@@ -889,7 +890,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
 /// Tests Exit Node (`0.0.0.0/0`) full-tunnel routing + traffic byte counters:
 /// 1. `exit_gw` advertises `advertise_exit_node = true`, while `client` initially has `exit_node = None`.
 /// 2. Even with `accept_routes = true`, `client` does NOT accidentally hijack internet traffic (`1.1.1.1`)
-///    until `client.set_exit_node(Some("exit-gw"))` is explicitly called!
+///    until the client requests `exit-gw` over IPC.
 /// 3. Once selected, packets to `1.1.1.1` tunnel encrypted to `exit_gw` and increment `tx_bytes`/`rx_bytes`.
 #[tokio::test]
 async fn test_exit_node_selection_and_traffic_counters() {
@@ -929,6 +930,9 @@ async fn test_exit_node_selection_and_traffic_counters() {
         .await
         .unwrap();
     client_cfg.accept_routes = true;
+    let scratch = tempfile::tempdir().unwrap();
+    let socket = scratch.path().join("hypha.sock");
+    client_cfg.control_socket = Some(socket.clone());
     let (client_tun, client_tun_handle) = MockTunDevice::pair(1380);
     let client_node = HyphaNode::new(
         client_cfg,
@@ -955,11 +959,32 @@ async fn test_exit_node_selection_and_traffic_counters() {
         "client should see exit-gw as Exit Node without polluting LAN subnet_routes"
     );
 
-    // Enable Exit Node dynamically via hot-control API
-    client_node
-        .set_exit_node(Some("exit-gw".into()))
+    let reply = send_control_request(
+        &socket,
+        &ControlRequest::SetExitNode {
+            target: Some("exit-gw".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(reply, ControlResponse::Ok { message } if message.starts_with("requested Exit Node"))
+    );
+    let status = send_control_request(&socket, &ControlRequest::Status)
         .await
         .unwrap();
+    let ControlResponse::Status {
+        requested_exit_node,
+        active_exit_node,
+        exit_node_status,
+        ..
+    } = status
+    else {
+        panic!("expected status response");
+    };
+    assert_eq!(requested_exit_node.as_deref(), Some("exit-gw"));
+    assert_eq!(active_exit_node.as_deref(), Some("exit-gw"));
+    assert_eq!(exit_node_status.state, ExitNodeState::TunnelOnly);
 
     // Send a public internet packet (1.1.1.1) -> must arrive decrypted at exit-gw!
     let internet_dst: Ipv4Addr = "1.1.1.1".parse().unwrap();
@@ -974,11 +999,26 @@ async fn test_exit_node_selection_and_traffic_counters() {
 
     // Verify traffic byte counters incremented on both client (tx) and exit-gw (rx)
     let client_snap = client_node.mesh_snapshot(None).await;
+    assert_eq!(client_snap.requested_exit_node, requested_exit_node);
+    assert_eq!(client_snap.active_exit_node, active_exit_node);
+    assert_eq!(
+        client_snap.exit_node_status.state,
+        ExitNodeState::TunnelOnly
+    );
     let exit_snap = exit_node.mesh_snapshot(None).await;
     assert!(client_snap.total_tx_bytes >= pkt.len() as u64);
     assert!(exit_snap.total_rx_bytes >= pkt.len() as u64);
 
-    client_node.set_exit_node(None).await.unwrap();
+    let reply = send_control_request(&socket, &ControlRequest::SetExitNode { target: None })
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply, ControlResponse::Ok { message } if message.starts_with("requested Exit Node shutdown"))
+    );
+    let disabled = client_node.mesh_snapshot(None).await;
+    assert!(disabled.requested_exit_node.is_none());
+    assert!(disabled.active_exit_node.is_none());
+    assert_eq!(disabled.exit_node_status.state, ExitNodeState::Off);
     client_tun_handle.inject_outbound_ip(pkt);
     assert!(tokio::time::timeout(
         Duration::from_millis(200),

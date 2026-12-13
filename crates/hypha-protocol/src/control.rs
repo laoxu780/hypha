@@ -93,6 +93,26 @@ pub struct NodeReadiness {
     pub config_path: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitNodeState {
+    #[default]
+    Unknown,
+    Off,
+    Waiting,
+    Active,
+    Cleaning,
+    Failed,
+    TunnelOnly,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExitNodeStatus {
+    pub state: ExitNodeState,
+    pub remaining_split_routes: Vec<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlResponse {
     Status {
@@ -117,6 +137,10 @@ pub enum ControlResponse {
         api_addr: Option<SocketAddr>,
         #[serde(default)]
         active_exit_node: Option<String>,
+        #[serde(default)]
+        requested_exit_node: Option<String>,
+        #[serde(default)]
+        exit_node_status: ExitNodeStatus,
         #[serde(default)]
         exit_nodes: Vec<String>,
         #[serde(default)]

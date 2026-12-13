@@ -14,7 +14,8 @@ use clap::Parser;
 use hypha_client::{send_control_request, wait_for_daemon};
 use hypha_config::{default_config_dir, NodeConfig};
 use hypha_protocol::{
-    ControlRequest, ControlResponse, NodeId, NodeReadiness, PeerStatusInfo, SubnetRouteStatusInfo,
+    ControlRequest, ControlResponse, ExitNodeState, ExitNodeStatus, NodeId, NodeReadiness,
+    PeerStatusInfo, SubnetRouteStatusInfo,
 };
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -68,6 +69,8 @@ struct DaemonSnapshot {
     subnet_routes: Vec<SubnetRouteStatusInfo>,
     api_addr: Option<SocketAddr>,
     active_exit_node: Option<String>,
+    requested_exit_node: Option<String>,
+    exit_node_status: ExitNodeStatus,
     exit_nodes: Vec<String>,
 }
 
@@ -193,15 +196,13 @@ impl LiveMenuHandles {
             sub.set_text(format_exit_title(s));
         }
         if let Some(off_chk) = &self.exit_off_chk {
-            off_chk.set_checked(s.active_exit_node.is_none());
+            off_chk.set_checked(
+                s.exit_node_status.state != ExitNodeState::Unknown
+                    && s.requested_exit_node.is_none(),
+            );
         }
         for (name, chk) in &self.exit_node_chks {
-            let is_active = s
-                .active_exit_node
-                .as_deref()
-                .map(|a| a.eq_ignore_ascii_case(name))
-                .unwrap_or(false);
-            chk.set_checked(is_active);
+            chk.set_checked(s.exit_requested(name));
         }
     }
 }
@@ -224,6 +225,7 @@ enum TrayAction {
 enum UserEvent {
     StateUpdated(TrayState),
     MenuClicked(MenuId),
+    ExitRequestFailed(String),
 }
 
 fn candidate_sockets(explicit_socket: Option<&PathBuf>, config_path: &PathBuf) -> Vec<PathBuf> {
@@ -283,6 +285,8 @@ async fn query_daemon_status(
             subnet_routes,
             api_addr,
             active_exit_node,
+            requested_exit_node,
+            exit_node_status,
             exit_nodes,
             readiness,
         })) = tokio::time::timeout(
@@ -318,6 +322,8 @@ async fn query_daemon_status(
                     subnet_routes,
                     api_addr,
                     active_exit_node,
+                    requested_exit_node,
+                    exit_node_status,
                     exit_nodes,
                 }),
             );
@@ -401,10 +407,131 @@ fn format_subnet_label(sr: &SubnetRouteStatusInfo) -> String {
 }
 
 fn format_exit_title(s: &DaemonSnapshot) -> String {
-    match &s.active_exit_node {
-        Some(en) => format!("🌍 出口节点: {en} (全局代理中)"),
-        None if s.exit_nodes.is_empty() => "🌍 出口节点 (暂无可用)".to_string(),
-        None => format!("🌍 出口节点 ({} 台可选)", s.exit_nodes.len()),
+    let requested = s.requested_exit_node.as_deref().unwrap_or("关闭");
+    let active = s.active_exit_node.as_deref().unwrap_or("无");
+    match s.exit_node_status.state {
+        ExitNodeState::Unknown => "🌍 出口节点（系统状态未知）".into(),
+        ExitNodeState::Off => "🌍 出口节点（已关闭）".into(),
+        ExitNodeState::Waiting => format!("🌍 出口节点 {requested}（等待接管）"),
+        ExitNodeState::Active => format!("🌍 出口节点 {active}（IPv4 全局转发中）"),
+        ExitNodeState::Cleaning => {
+            let remaining = &s.exit_node_status.remaining_split_routes;
+            if remaining.is_empty() {
+                format!("🌍 出口节点（请求 {requested}，清理旁路中）")
+            } else {
+                format!(
+                    "🌍 出口节点（请求 {requested}，当前 {active}，清理 {}）",
+                    remaining.join(", ")
+                )
+            }
+        }
+        ExitNodeState::Failed => {
+            let error = s.exit_node_status.error.as_deref().unwrap_or("接管失败");
+            format!("🌍 出口节点 {requested}（{error}）")
+        }
+        ExitNodeState::TunnelOnly => format!("🌍 出口节点 {active}（仅 TUN 转发）"),
+    }
+}
+
+impl DaemonSnapshot {
+    fn exit_requested(&self, name: &str) -> bool {
+        let Some(requested) = self.requested_exit_node.as_deref() else {
+            return false;
+        };
+        let domain = format!(".{}", self.dns_domain.trim_matches('.').to_lowercase());
+        let requested = requested.trim_end_matches('.').to_lowercase();
+        let host = requested.strip_suffix(&domain).unwrap_or(&requested);
+        host.eq_ignore_ascii_case(name)
+            || self.peers.iter().any(|peer| {
+                peer.name.eq_ignore_ascii_case(name)
+                    && host.parse::<Ipv4Addr>() == Ok(peer.virtual_ip)
+            })
+    }
+}
+
+fn exit_notification(
+    previous: Option<&(ExitNodeState, Option<String>)>,
+    current: &DaemonSnapshot,
+) -> Option<String> {
+    let (state, active) = previous?;
+    let next = current.exit_node_status.state;
+    if *state == next && active == &current.active_exit_node {
+        return None;
+    }
+    match next {
+        ExitNodeState::Active => current
+            .active_exit_node
+            .as_deref()
+            .map(|name| format!("IPv4 全局转发已启用，出口节点 {name}")),
+        ExitNodeState::Off if matches!(state, ExitNodeState::Active | ExitNodeState::Cleaning) => {
+            Some("Hypha 出口路由已撤回，恢复直连上网".into())
+        }
+        ExitNodeState::Failed => current.exit_node_status.error.clone(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_notifications_follow_confirmed_system_routes() {
+        use ExitNodeState::*;
+        let mut snapshot = DaemonSnapshot {
+            network_name: String::new(),
+            self_name: String::new(),
+            self_ip: Ipv4Addr::UNSPECIFIED,
+            dns_domain: String::new(),
+            paused: false,
+            readiness: None,
+            accept_routes: false,
+            advertised_routes: vec![],
+            peers: vec![],
+            subnet_routes: vec![],
+            api_addr: None,
+            active_exit_node: None,
+            requested_exit_node: Some("new".into()),
+            exit_node_status: ExitNodeStatus {
+                state: Waiting,
+                ..Default::default()
+            },
+            exit_nodes: vec![],
+        };
+        let off = (Off, None);
+        assert!(exit_notification(Some(&off), &snapshot).is_none());
+        let waiting = (Waiting, None);
+        snapshot.exit_node_status.state = Failed;
+        snapshot.exit_node_status.error = Some("bypass failed".into());
+        assert_eq!(
+            exit_notification(Some(&waiting), &snapshot).as_deref(),
+            Some("bypass failed")
+        );
+        assert!(!format_exit_title(&snapshot).contains("全局转发中"));
+
+        let active = (Active, Some("old".into()));
+        snapshot.active_exit_node = active.1.clone();
+        snapshot.exit_node_status.state = Cleaning;
+        snapshot
+            .exit_node_status
+            .remaining_split_routes
+            .push("0.0.0.0/1".into());
+        assert!(format_exit_title(&snapshot).contains("请求 new，当前 old"));
+        assert!(exit_notification(Some(&active), &snapshot).is_none());
+        let cleaning = (Cleaning, snapshot.active_exit_node.clone());
+
+        snapshot.active_exit_node = Some("new".into());
+        snapshot.exit_node_status.state = Active;
+        assert!(exit_notification(Some(&cleaning), &snapshot)
+            .unwrap()
+            .contains("出口节点 new"));
+        snapshot.active_exit_node = None;
+        snapshot.requested_exit_node = None;
+        snapshot.exit_node_status.state = Off;
+        snapshot.exit_node_status.remaining_split_routes.clear();
+        assert!(exit_notification(Some(&cleaning), &snapshot)
+            .unwrap()
+            .contains("恢复直连"));
     }
 }
 
@@ -609,9 +736,10 @@ fn build_menu(
             // Exit Node submenu
             let exit_sub = Submenu::new(format_exit_title(s), true);
             let off_chk = CheckMenuItem::new(
-                "关闭出口节点（默认直连上网）",
+                "关闭出口节点",
                 true,
-                s.active_exit_node.is_none(),
+                s.exit_node_status.state != ExitNodeState::Unknown
+                    && s.requested_exit_node.is_none(),
                 None,
             );
             actions.insert(
@@ -624,15 +752,10 @@ fn build_menu(
             if !s.exit_nodes.is_empty() {
                 let _ = exit_sub.append(&PredefinedMenuItem::separator());
                 for en_name in &s.exit_nodes {
-                    let is_active = s
-                        .active_exit_node
-                        .as_deref()
-                        .map(|a| a.eq_ignore_ascii_case(en_name))
-                        .unwrap_or(false);
                     let chk = CheckMenuItem::new(
                         format!("🚀 经由 {en_name} 访问公网"),
                         true,
-                        is_active,
+                        s.exit_requested(en_name),
                         None,
                     );
                     actions.insert(
@@ -820,6 +943,7 @@ fn main() -> anyhow::Result<()> {
     let mut current_fp = initial_state.structural_fingerprint();
     let mut current_visual = initial_state.visual_state();
     let mut current_tooltip = tooltip_for_state(&initial_state);
+    let mut previous_exit_state = None;
     let (initial_menu, mut actions, mut handles) = build_menu(&initial_state, autostart);
 
     let mut tray_opt: Option<TrayIcon> = Some(
@@ -836,6 +960,15 @@ fn main() -> anyhow::Result<()> {
         if let Event::UserEvent(user_event) = event {
             match user_event {
                 UserEvent::StateUpdated(new_state) => {
+                    if let TrayState::Online(s) = &new_state {
+                        if let Some(message) = exit_notification(previous_exit_state.as_ref(), s) {
+                            notify("Hypha Exit Node", &message);
+                        }
+                        previous_exit_state =
+                            Some((s.exit_node_status.state, s.active_exit_node.clone()));
+                    } else {
+                        previous_exit_state = None;
+                    }
                     let new_fp = new_state.structural_fingerprint();
                     let new_visual = new_state.visual_state();
                     let new_tooltip = tooltip_for_state(&new_state);
@@ -861,6 +994,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+                UserEvent::ExitRequestFailed(error) => notify("Hypha Exit Node", &error),
                 UserEvent::MenuClicked(id) => {
                     let Some(action) = actions.get(&id).cloned() else {
                         return;
@@ -934,36 +1068,31 @@ fn main() -> anyhow::Result<()> {
                                     .await;
                                     let _ = tx.send(());
                                 });
-                                notify(
-                                    "Hypha Subnet Router",
-                                    if enable {
-                                        "已开启接收远端局域网子网路由"
-                                    } else {
-                                        "已关闭并清理远端局域网子网路由"
-                                    },
-                                );
                             }
                         }
                         TrayAction::SetExitNode { target } => {
                             let sock_opt = active_socket.read().ok().and_then(|g| g.clone());
                             if let Some(sock) = sock_opt {
                                 let tx = refresh_tx.clone();
-                                let label = target.clone();
+                                let notify_proxy = proxy.clone();
                                 rt.spawn(async move {
-                                    let _ = send_control_request(
+                                    let result = send_control_request(
                                         &sock,
                                         &ControlRequest::SetExitNode { target },
                                     )
                                     .await;
+                                    let error = match result {
+                                        Ok(ControlResponse::Ok { .. }) => None,
+                                        Ok(ControlResponse::Error { message }) => Some(message),
+                                        Ok(other) => Some(format!("意外的守护进程响应 {other:?}")),
+                                        Err(error) => Some(error.to_string()),
+                                    };
+                                    if let Some(error) = error {
+                                        let _ = notify_proxy
+                                            .send_event(UserEvent::ExitRequestFailed(error));
+                                    }
                                     let _ = tx.send(());
                                 });
-                                notify(
-                                    "Hypha Exit Node",
-                                    &match label {
-                                        Some(en) => format!("已切换全局出口节点为: {en}"),
-                                        None => "已关闭出口节点，恢复直连上网".to_string(),
-                                    },
-                                );
                             }
                         }
                         TrayAction::OpenConsole => {

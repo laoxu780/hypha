@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hypha_crypto::{sign_session_reset, verify_session_reset, CryptoError, EncryptOutcome};
-use hypha_protocol::{MsgType, Packet, PacketHeader, SessionResetPayload};
+use hypha_protocol::{MsgType, NodeId, Packet, PacketHeader, SessionResetPayload};
 use hypha_transport::Transport;
 
 use crate::config::now_unix_secs;
 use crate::controlplane::initiate_hole_punch;
-use crate::state::SharedNode;
+use crate::state::{DataPlaneState, ExitRouting, SharedNode};
 use crate::tcp_mss::clamp_ipv4_tcp_mss;
 use crate::tun_dev::{parse_ipv4_dst, TunDevice};
 
@@ -27,26 +27,19 @@ pub(crate) async fn handle_outbound_tun_packet(
         return;
     };
 
-    let (local_id, max_mss, route, is_exit, peer_pub) = {
-        let dp = shared.data.read().await;
-        if dp.paused {
-            return;
-        }
-        let Some((route, is_exit)) = dp.lookup_route_for_ip(dst_ip) else {
-            tracing::trace!(%dst_ip, "no mesh or subnet route for destination IP");
-            return;
-        };
-        let Some(&peer_pub) = dp.peer_x25519_pubs.get(&route.dst_id) else {
-            return;
-        };
-        (
-            dp.local_id,
-            dp.tun_mtu.saturating_sub(40),
-            route,
-            is_exit,
-            peer_pub,
-        )
+    let dp = shared.data.read().await;
+    if dp.paused {
+        return;
+    }
+    let Some((route, is_exit)) = dp.lookup_route_for_ip(dst_ip) else {
+        tracing::trace!(%dst_ip, "no mesh or subnet route for destination IP");
+        return;
     };
+    let Some(&peer_pub) = dp.peer_x25519_pubs.get(&route.dst_id) else {
+        return;
+    };
+    let local_id = dp.local_id;
+    let max_mss = dp.tun_mtu.saturating_sub(40);
 
     // ACL Egress pre-check + Stateful Conntrack outbound registration
     if !shared.acl.check_egress(ip_packet, route.dst_id, is_exit) {
@@ -98,6 +91,8 @@ pub(crate) async fn handle_outbound_tun_packet(
             None
         }
     };
+    // Handshake completion revalidates queued packets under the same routing lock.
+    drop(dp);
 
     if let Some(wire) = wire_opt {
         let _ = transport.send_to(&wire, route.next_addr).await;
@@ -181,7 +176,7 @@ pub(crate) async fn handle_data_packet(
 
             if need_roam {
                 // Check the new underlay endpoint before activating the system exit fallback.
-                if shared.system_routes {
+                if shared.exit_routing != ExitRouting::TunnelOnly {
                     let changed = shared
                         .control
                         .write()
@@ -366,8 +361,8 @@ pub(crate) async fn handle_handshake_init(
     from: SocketAddr,
 ) {
     let src_id = packet.header.src_id;
+    let dp = shared.data.read().await;
     let (local_id, expected_pub, reply_addr) = {
-        let dp = shared.data.read().await;
         if dp.paused {
             return;
         }
@@ -388,6 +383,11 @@ pub(crate) async fn handle_handshake_init(
         (dp.local_id, expected_pub, reply)
     };
 
+    revalidate_pending_packets(shared, &dp, src_id);
+    let data_addr = dp
+        .id_to_route
+        .get(&src_id)
+        .map_or(reply_addr, |route| route.next_addr);
     let mut outbound = Vec::new();
     match shared.sessions.handle_handshake_init(
         src_id,
@@ -412,13 +412,14 @@ pub(crate) async fn handle_handshake_init(
                 shared.traffic.record_tx(src_id, nbytes);
                 let data_pkt =
                     Packet::new(PacketHeader::new(MsgType::Data, local_id, src_id, sid), ct);
-                outbound.push((data_pkt.encode(), reply_addr));
+                outbound.push((data_pkt.encode(), data_addr));
             }
         }
         Err(e) => {
             tracing::warn!(src_id, error = %e, "HandshakeInit rejected");
         }
     }
+    drop(dp);
 
     for (wire, addr) in outbound {
         let _ = transport.send_to(&wire, addr).await;
@@ -432,21 +433,14 @@ pub(crate) async fn handle_handshake_resp(
     from: SocketAddr,
 ) {
     let src_id = packet.header.src_id;
-    let (local_id, reply_addr) = {
-        let dp = shared.data.read().await;
-        if dp.paused {
-            return;
-        }
-        let reply = if !packet.header.is_relayed() {
-            from
-        } else if let Some(route) = dp.id_to_route.get(&src_id) {
-            route.next_addr
-        } else {
-            from
-        };
-        (dp.local_id, reply)
-    };
+    let dp = shared.data.read().await;
+    if dp.paused || !dp.peer_x25519_pubs.contains_key(&src_id) {
+        return;
+    }
+    let local_id = dp.local_id;
+    let data_addr = dp.id_to_route.get(&src_id).map_or(from, |route| route.next_addr);
 
+    revalidate_pending_packets(shared, &dp, src_id);
     let mut outbound = Vec::new();
     match shared
         .sessions
@@ -458,15 +452,27 @@ pub(crate) async fn handle_handshake_resp(
                 shared.traffic.record_tx(src_id, nbytes);
                 let data_pkt =
                     Packet::new(PacketHeader::new(MsgType::Data, local_id, src_id, sid), ct);
-                outbound.push((data_pkt.encode(), reply_addr));
+                outbound.push((data_pkt.encode(), data_addr));
             }
         }
         Err(e) => {
             tracing::warn!(src_id, error = %e, "HandshakeResp failed");
         }
     }
+    drop(dp);
 
     for (wire, addr) in outbound {
         let _ = transport.send_to(&wire, addr).await;
     }
+}
+
+fn revalidate_pending_packets(shared: &SharedNode, dp: &DataPlaneState, peer: NodeId) {
+    // A Noise handshake can finish after a route or policy changed while the packet waited.
+    shared.sessions.retain_pending_packets(peer, |packet| {
+        parse_ipv4_dst(packet)
+            .and_then(|ip| dp.lookup_route_for_ip(ip))
+            .is_some_and(|(route, is_exit)| {
+                route.dst_id == peer && (!is_exit || shared.acl.permits_exit_egress(packet, peer))
+            })
+    });
 }

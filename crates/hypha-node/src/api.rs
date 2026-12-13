@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use hypha_protocol::RevocationList;
+use hypha_protocol::{ExitNodeStatus, RevocationList};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -99,6 +99,8 @@ pub struct MeshSnapshot {
     pub external_addr: Option<SocketAddr>,
     pub uptime_secs: u64,
     pub active_exit_node: Option<String>,
+    pub requested_exit_node: Option<String>,
+    pub exit_node_status: ExitNodeStatus,
     pub total_rx_bytes: u64,
     pub total_tx_bytes: u64,
     pub total_rx_bps: u64,

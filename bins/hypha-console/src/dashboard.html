@@ -412,6 +412,7 @@
       <div>
         <h1>Hypha Mesh <span id="net-name" class="badge b-blue">-</span></h1>
         <div class="subtitle" id="mesh-subtitle">正在连接 Mesh 接入点...</div>
+        <div class="subtitle" id="ap-exit-status" hidden></div>
       </div>
     </div>
 
@@ -921,6 +922,19 @@ function renderSnapshot(snap) {
     `MagicDNS: *.${snap.dns_domain} · 网段: ${snap.cidr} · 接入点: ${snap.access_point_name} (${snap.access_point_ip})`;
   document.getElementById("ap-pill").textContent =
     `AP: ${activeBaseUrl ? activeBaseUrl.replace(/^https?:\/\//, "") : snap.access_point_ip}`;
+  const exitStatus = snap.exit_node_status;
+  const exitLine = document.getElementById("ap-exit-status");
+  exitLine.hidden = !exitStatus || exitStatus.state === "unknown";
+  if (!exitLine.hidden) {
+    const labels = {
+      off: "出口节点已关闭", waiting: "等待接管", active: "IPv4 全局转发中",
+      cleaning: "清理中", failed: "接管失败", tunnel_only: "仅 TUN 转发"
+    };
+    const remaining = exitStatus.state === "cleaning" && exitStatus.remaining_split_routes?.length
+      ? ` · 剩余 ${exitStatus.remaining_split_routes.join(", ")}` : "";
+    const error = exitStatus.error ? ` · ${exitStatus.error}` : "";
+    exitLine.textContent = `接入点出口 · 请求 ${snap.requested_exit_node ?? "关闭"} · 当前 ${snap.active_exit_node ?? "无"} · ${labels[exitStatus.state]}${remaining}${error}`;
+  }
 
   const tabsEl = document.getElementById("perspective-tabs");
   tabsEl.innerHTML = snap.nodes.map(n => {

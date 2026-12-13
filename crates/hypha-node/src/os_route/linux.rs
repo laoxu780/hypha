@@ -5,17 +5,15 @@ use serde::Deserialize;
 
 use super::{check_output, cidr, run_command, Entry, Path, Prefix, RouteBackend, SelectedRoute};
 
-pub(super) type Interface = String;
-
 // Use a dedicated protocol and metric so the kernel can match both on delete.
 const PROTOCOL: &str = "242";
 pub(crate) struct SystemRoutes {
-    if_name: Option<String>,
+    if_name: String,
     metric: u32,
 }
 
 impl SystemRoutes {
-    pub(super) fn new(if_name: Option<String>, _if_index: Option<u32>) -> Self {
+    pub(super) fn new(if_name: String) -> Self {
         Self {
             if_name,
             metric: 0x4000_0000 | (rand::random::<u32>() & 0x3fff_ffff),
@@ -95,12 +93,13 @@ fn modify(op: &str, prefix: Prefix, path: &Path, metric: u32) -> Result<()> {
 }
 
 impl RouteBackend for SystemRoutes {
+    fn delete_matches_owner(&self) -> bool {
+        true
+    }
+
     fn tun_path(&mut self) -> Result<Path> {
         Ok(Path {
-            interface: self
-                .if_name
-                .clone()
-                .context("missing Linux TUN interface name")?,
+            interface: self.if_name.clone(),
             gateway: None,
         })
     }
@@ -131,7 +130,6 @@ impl RouteBackend for SystemRoutes {
                 usable: route.usable(),
                 path: route.path(),
                 marked,
-                cached: false,
             }
         })
         .collect())
@@ -168,7 +166,7 @@ impl RouteBackend for SystemRoutes {
         modify("add", prefix, path, self.metric)
     }
 
-    fn delete(&mut self, prefix: Prefix, path: &Path) -> Result<()> {
+    fn delete_owned(&mut self, prefix: Prefix, path: &Path) -> Result<()> {
         // Route deletion without a next hop would also match a gateway route. Restrict
         // on-link deletes to link scope and keep the device, protocol and metric in the key.
         ensure!(!path.interface.is_empty(), "missing Linux route interface");

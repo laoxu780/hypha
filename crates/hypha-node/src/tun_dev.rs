@@ -12,6 +12,9 @@ pub trait TunDevice: Send + Sync {
     async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize>;
     async fn send(&self, buf: &[u8]) -> std::io::Result<usize>;
     fn mtu(&self) -> u16;
+    fn is_system(&self) -> bool {
+        false
+    }
     fn if_name(&self) -> Option<String> {
         None
     }
@@ -51,6 +54,10 @@ impl TunDevice for RealTunDevice {
 
     fn mtu(&self) -> u16 {
         self.mtu
+    }
+
+    fn is_system(&self) -> bool {
+        true
     }
 
     fn if_name(&self) -> Option<String> {

@@ -10,7 +10,7 @@ use hypha_config::{
     default_config_dir, normalize_dns_domain, resolve_socket_path, NodeConfig, DEFAULT_CIDR,
 };
 use hypha_node::{run_node, RunArgs};
-use hypha_protocol::{ControlRequest, ControlResponse, InviteToken};
+use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState, InviteToken};
 use tracing_subscriber::EnvFilter;
 
 use crate::service::{
@@ -371,6 +371,8 @@ async fn main() -> Result<()> {
                     subnet_routes,
                     api_addr: _,
                     active_exit_node,
+                    requested_exit_node,
+                    exit_node_status,
                     exit_nodes,
                     readiness,
                 } => {
@@ -380,16 +382,43 @@ async fn main() -> Result<()> {
                         if paused { ", PAUSED" } else { "" }
                     );
                     println!(
-                        "Listen: {listen_addr}  |  External NAT: {}  |  Accept Routes: {}{}",
+                        "Listen: {listen_addr}  |  External NAT: {}  |  Accept Routes: {}",
                         external_addr
                             .map(|a| a.to_string())
                             .unwrap_or_else(|| "discovering...".into()),
-                        if accept_routes { "on" } else { "off" },
-                        active_exit_node
-                            .as_deref()
-                            .map(|en| format!("  |  Exit Node: {en}"))
-                            .unwrap_or_default()
+                        if accept_routes { "on" } else { "off" }
                     );
+                    let state = match exit_node_status.state {
+                        ExitNodeState::Unknown => "system routing state unavailable",
+                        ExitNodeState::Off => "Exit Node off",
+                        ExitNodeState::Waiting => {
+                            "waiting for the requested exit or its system routes"
+                        }
+                        ExitNodeState::Active => "IPv4 system routes active",
+                        ExitNodeState::Cleaning => "withdrawing system routes",
+                        ExitNodeState::Failed => "system route setup failed",
+                        ExitNodeState::TunnelOnly => "TUN forwarding only",
+                    };
+                    println!(
+                        "Exit Node requested={}  effective={}  |  {state}",
+                        requested_exit_node.as_deref().unwrap_or("off"),
+                        if exit_node_status.state == ExitNodeState::Unknown {
+                            "unknown"
+                        } else {
+                            active_exit_node.as_deref().unwrap_or("none")
+                        },
+                    );
+                    if exit_node_status.state == ExitNodeState::Cleaning
+                        && !exit_node_status.remaining_split_routes.is_empty()
+                    {
+                        println!(
+                            "Remaining exit routes: {}",
+                            exit_node_status.remaining_split_routes.join(", ")
+                        );
+                    }
+                    if let Some(error) = exit_node_status.error {
+                        println!("Exit Node error: {error}");
+                    }
                     if let Some(state) = readiness {
                         println!(
                             "Daemon: running  |  Tunnel: {}",
