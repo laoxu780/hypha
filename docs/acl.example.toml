@@ -1,0 +1,42 @@
+# Hypha 去中心化 Mesh ACL 策略模板
+# 用法：
+#   1. 本地模拟测试（防锁死）：
+#      hypha-ca acl test --policy docs/acl.example.toml --from friend --to 192.168.16.1:80
+#      hypha-ca acl test --policy docs/acl.example.toml --from mac --to 192.168.16.1:22
+#   2. 使用离线 CA（或 ECS node.toml）签名：
+#      hypha-ca acl sign --from-node /etc/hypha/node.toml --policy docs/acl.example.toml --out acl.b64
+#   3. 推送到任意在线节点，几秒内全网 Gossip 同步生效并持久化为 acl.bin：
+#      hypha acl apply acl.b64
+
+# 建议首次上线先用 mode = "audit"（仅记录日志不拦截），确认无误后再改为 "enforce"
+mode = "audit"
+default_action = "deny"
+
+[groups]
+admin = ["mac", "win"]
+infra = ["ecs", "routeros", "unraid"]
+guest = ["friend-pc"]
+
+# 1. 管理员设备全通（包含所有 Mesh 节点、家庭内网子网、以及所有出口节点）
+[[rules]]
+action = "allow"
+src = ["group:admin"]
+dst = ["*:*"]
+
+# 2. 基础设施之间互通 ICMP、SSH 和 Mesh 控制台 API (8081)
+[[rules]]
+action = "allow"
+src = ["group:infra"]
+dst = ["group:infra:icmp,22,8081"]
+
+# 3. 访客仅允许访问 Unraid 的 HTTPS / Jellyfin 端口，无法访问路由器后台 (192.168.16.1) 与其他设备
+[[rules]]
+action = "allow"
+src = ["group:guest"]
+dst = ["unraid:443,8096", "192.168.16.10:8096"]
+
+# 4. 仅管理员允许经由 routeros 出口节点访问公网 (0.0.0.0/0)
+[[rules]]
+action = "allow"
+src = ["group:admin"]
+dst = ["exit:routeros"]

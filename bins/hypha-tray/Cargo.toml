@@ -1,0 +1,16 @@
+[package]
+name = "hypha-tray"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight cross-platform native system tray / menu bar client for Hypha Mesh VPN"
+
+[dependencies]
+hypha-protocol = { path = "../../crates/hypha-protocol" }
+hypha-config = { path = "../../crates/hypha-config" }
+hypha-client = { path = "../../crates/hypha-client" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+tray-icon = "0.19"
+tao = "0.31"

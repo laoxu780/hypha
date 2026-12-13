@@ -1,0 +1,31 @@
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::Parser;
+use hypha_node::{run_node, RunArgs};
+use tracing_subscriber::EnvFilter;
+
+/// Headless Hypha Mesh VPN daemon.
+#[derive(Parser)]
+#[command(name = "hyphad", version)]
+struct Args {
+    /// Path to the node configuration file.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Path to the local IPC socket or endpoint file.
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("hypha=info")),
+        )
+        .init();
+    let args = Args::parse();
+    run_node(args.config, args.socket, args.run).await
+}

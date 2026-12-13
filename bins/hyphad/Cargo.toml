@@ -1,0 +1,15 @@
+[package]
+name = "hyphad"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hyphad"
+path = "src/main.rs"
+
+[dependencies]
+hypha-node.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing-subscriber.workspace = true

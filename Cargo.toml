@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hypha-protocol",
+    "crates/hypha-crypto",
+    "crates/hypha-router",
+    "crates/hypha-nat",
+    "crates/hypha-transport",
+    "crates/hypha-config",
+    "crates/hypha-client",
+    "crates/hypha-node",
+    "bins/hypha",
+    "bins/hyphad",
+    "bins/hypha-console",
+    "bins/hypha-ca",
+]
+exclude = [
+    "bins/hypha-tray",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+hypha-protocol = { path = "crates/hypha-protocol" }
+hypha-crypto = { path = "crates/hypha-crypto" }
+hypha-router = { path = "crates/hypha-router" }
+hypha-nat = { path = "crates/hypha-nat" }
+hypha-transport = { path = "crates/hypha-transport" }
+hypha-config = { path = "crates/hypha-config" }
+hypha-client = { path = "crates/hypha-client" }
+hypha-node = { path = "crates/hypha-node" }
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+serde_json = "1"
+toml = "0.8"
+base64 = "0.22"
+hex = "0.4"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+rand = "0.8"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+snow = "0.10"
+tun-rs = { version = "2", features = ["async"] }
+socket2 = "0.6"
+getifaddrs = "0.6"
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+tempfile = "3"

@@ -1,0 +1,161 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Args;
+use hypha_config::{default_config_dir, resolve_socket_path, NodeConfig};
+use hypha_transport::{TcpFallbackTransport, Transport};
+
+use crate::{HyphaNode, NodeOptions, RealTunDevice, TunDevice};
+
+/// Shared options for foreground and system-service nodes.
+#[derive(Args)]
+pub struct RunArgs {
+    /// Run as a relay without an OS TUN interface.
+    #[arg(long)]
+    no_tun: bool,
+    /// MagicDNS UDP listen address.
+    #[arg(long)]
+    dns_listen: Option<SocketAddr>,
+    /// JSON management API listen address.
+    #[arg(long)]
+    api_listen: Option<SocketAddr>,
+    /// TCP tunnel listen address.
+    #[arg(long)]
+    tcp_listen: Option<SocketAddr>,
+    /// Outbound TCP relay endpoint(s).
+    #[arg(long)]
+    tcp_fallback: Vec<SocketAddr>,
+    /// Public TCP tunnel address(es) to advertise in invitations.
+    #[arg(long = "tcp-public")]
+    tcp_public_endpoints: Vec<SocketAddr>,
+    /// STUN server(s) to use for endpoint discovery.
+    #[arg(long = "stun")]
+    stun_servers: Vec<String>,
+    /// Disable STUN probes.
+    #[arg(long)]
+    no_stun: bool,
+    /// Local LAN subnets to advertise.
+    #[arg(long, value_delimiter = ',')]
+    advertise_routes: Vec<String>,
+    /// Install routes to remote LAN subnets.
+    #[arg(long)]
+    accept_routes: bool,
+    /// Advertise this node as an Exit Node.
+    #[arg(long)]
+    advertise_exit_node: bool,
+    /// Exit Node name or virtual IP.
+    #[arg(long)]
+    exit_node: Option<String>,
+    /// Bearer token for the management API.
+    #[arg(long)]
+    api_token: Option<String>,
+    /// Disable automatic NAT-PMP and UPnP port mapping.
+    #[arg(long)]
+    no_upnp: bool,
+}
+
+pub async fn run_node(
+    config_path: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    args: RunArgs,
+) -> Result<()> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let config_path =
+        std::path::absolute(config_path.unwrap_or_else(|| default_config_dir().join("node.toml")))?;
+    let mut config = NodeConfig::load(&config_path).context(
+        "initialize with `hypha init` or import an invite with `hypha join` before starting",
+    )?;
+    config.control_socket = Some(resolve_socket_path(socket, Some(&config)));
+    if !args.stun_servers.is_empty() {
+        config.stun_servers = args.stun_servers;
+    }
+    if !args.advertise_routes.is_empty() {
+        config.advertise_routes = args.advertise_routes;
+    }
+    config.accept_routes |= args.accept_routes;
+    config.advertise_exit_node |= args.advertise_exit_node;
+    config.upnp_enabled &= !args.no_upnp;
+    if let Some(exit) = args.exit_node {
+        config.exit_node = nonempty(exit);
+    }
+    if let Some(token) = args.api_token {
+        config.api_token = nonempty(token);
+    }
+    if args.tcp_listen.is_some() {
+        config.tcp_listen = args.tcp_listen;
+    }
+    config.tcp_fallback.extend(args.tcp_fallback);
+    config.tcp_fallback.sort_unstable();
+    config.tcp_fallback.dedup();
+    if !args.tcp_public_endpoints.is_empty() {
+        config.tcp_public_endpoints = args.tcp_public_endpoints;
+    }
+
+    let cert = config.cert()?;
+    let transport = Arc::new(
+        TcpFallbackTransport::bind(
+            config.listen_addr,
+            config.tcp_listen,
+            config.tcp_fallback.clone(),
+        )
+        .await
+        .context("could not start mesh transport")?,
+    );
+    let tun: Option<Arc<dyn TunDevice>> = if args.no_tun {
+        None
+    } else {
+        let dev = RealTunDevice::create(cert.virtual_ip, cert.cidr_prefix, config.mtu).context(
+            "could not create TUN interface; check system privileges and driver availability",
+        )?;
+        Some(Arc::new(dev))
+    };
+    let options = NodeOptions {
+        enable_stun: !args.no_stun,
+        dns_listen: args.dns_listen,
+        api_listen: args.api_listen,
+        config_path: Some(config_path),
+        ..NodeOptions::default()
+    };
+    let network = config.network_name.clone();
+    let handle = HyphaNode::new(config, transport.clone(), tun, options)?
+        .spawn()
+        .await?;
+    println!(
+        "Hypha node '{}' ({}, network {}) listening on {}",
+        cert.name,
+        cert.virtual_ip,
+        network,
+        transport.local_addr()
+    );
+    if let Some(addr) = transport.tcp_listen_addr() {
+        println!("TCP fallback listening on {addr}");
+    }
+
+    #[cfg(unix)]
+    let stopping = async {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    };
+    #[cfg(not(unix))]
+    let stopping = tokio::signal::ctrl_c();
+
+    tokio::select! {
+        result = handle.wait_stopped() => result,
+        result = stopping => {
+            handle.shutdown();
+            handle.wait_stopped().await?;
+            result?;
+            Ok(())
+        }
+    }
+}
+
+fn nonempty(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}

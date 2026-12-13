@@ -1,0 +1,300 @@
+Menu="NetworkServices"
+Title="Hypha Mesh VPN"
+Icon="hypha.png"
+Tag="sitemap"
+---
+<?php
+$pluginDir = '/boot/config/plugins/hypha';
+$cfgFile   = $pluginDir . '/hypha.cfg';
+$nodeToml  = $pluginDir . '/node.toml';
+
+$cfg = [
+    'SERVICE'           => 'enable',
+    'ADVERTISE_ROUTES'  => '',
+    'ACCEPT_ROUTES'     => '0',
+    'ENABLE_MASQUERADE' => '1',
+    'API_LISTEN'        => '',
+    'DNS_LISTEN'        => '',
+    'TCP_FALLBACK'      => '',
+    'CONSOLE_URL'       => 'http://100.64.0.1:8080',
+];
+if (file_exists($cfgFile)) {
+    $parsed = @parse_ini_file($cfgFile);
+    if (is_array($parsed)) {
+        foreach ($cfg as $k => $v) {
+            if (isset($parsed[$k])) $cfg[$k] = trim((string)$parsed[$k]);
+        }
+    }
+}
+
+// Auto-detect primary LAN subnet as helpful hint (e.g. 192.168.16.0/24)
+$detectedLan = trim((string)shell_exec("ip -4 route show scope link 2>/dev/null | grep -E 'br0|eth0' | awk '{print $1}' | head -n 1"));
+if ($detectedLan === '') $detectedLan = '192.168.16.0/24';
+$csrf = $var['csrf_token'] ?? '';
+?>
+
+<style>
+.hypha-wrap { max-width: 1120px; }
+.hypha-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 18px; }
+.hypha-card { background: rgba(127,127,127,0.08); border: 1px solid rgba(127,127,127,0.22); border-radius: 8px; padding: 14px 16px; }
+.hypha-card-label { font-size: 11px; text-transform: uppercase; opacity: 0.72; letter-spacing: 0.5px; }
+.hypha-card-val { font-size: 20px; font-weight: 700; margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.hypha-card-sub { font-size: 12px; opacity: 0.75; margin-top: 4px; }
+.hypha-badge { display: inline-block; padding: 2px 9px; border-radius: 99px; font-size: 12px; font-weight: 600; }
+.hb-green { background: rgba(16,185,129,0.18); color: #10b981; border: 1px solid rgba(16,185,129,0.4); }
+.hb-amber { background: rgba(245,158,11,0.18); color: #f59e0b; border: 1px solid rgba(245,158,11,0.4); }
+.hb-red   { background: rgba(239,68,68,0.18);  color: #ef4444; border: 1px solid rgba(239,68,68,0.4); }
+.hypha-box { background: rgba(127,127,127,0.06); border: 1px solid rgba(127,127,127,0.22); border-radius: 8px; padding: 16px 18px; margin-bottom: 18px; }
+.hypha-box h3 { margin: 0 0 12px 0; font-size: 15px; }
+.hypha-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
+.hypha-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.hypha-table th, .hypha-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(127,127,127,0.18); }
+.hypha-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.hypha-log { background: #0d1117; color: #c9d1d9; padding: 12px; border-radius: 6px; font-size: 12px; max-height: 220px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.hypha-msg { display: none; padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; font-size: 13px; }
+</style>
+
+<div class="hypha-wrap">
+  <div id="hypha-msg" class="hypha-msg"></div>
+
+  <div class="hypha-actions">
+    <input type="button" value="启动服务" onclick="hyphaAction('start')" />
+    <input type="button" value="停止服务" onclick="hyphaAction('stop')" />
+    <input type="button" value="重启服务" onclick="hyphaAction('restart')" />
+    <input type="button" value="刷新状态" onclick="hyphaRefresh()" />
+    <a id="hypha-console-link" href="<?=htmlspecialchars($cfg['CONSOLE_URL'])?>" target="_blank" style="text-decoration:none;">
+      <input type="button" value="打开全网拓扑控制台 ↗" />
+    </a>
+  </div>
+
+  <div class="hypha-cards">
+    <div class="hypha-card">
+      <div class="hypha-card-label">运行状态</div>
+      <div class="hypha-card-val" id="hc-state">检测中...</div>
+      <div class="hypha-card-sub" id="hc-net">-</div>
+    </div>
+    <div class="hypha-card">
+      <div class="hypha-card-label">本机虚拟 IP</div>
+      <div class="hypha-card-val" id="hc-ip">-</div>
+      <div class="hypha-card-sub" id="hc-name">-</div>
+    </div>
+    <div class="hypha-card">
+      <div class="hypha-card-label">在线节点 / 直连</div>
+      <div class="hypha-card-val" id="hc-peers">-</div>
+      <div class="hypha-card-sub" id="hc-ext">-</div>
+    </div>
+    <div class="hypha-card">
+      <div class="hypha-card-label">通告局域网子网</div>
+      <div class="hypha-card-val" style="font-size:15px;" id="hc-subnets">-</div>
+      <div class="hypha-card-sub" id="hc-accept">-</div>
+    </div>
+  </div>
+
+  <div class="hypha-box">
+    <h3>🔑 一键粘贴邀请码加入 Mesh 网络</h3>
+    <dl>
+      <dt>邀请码（<code>hypha1_…</code>、<code>hypha2_…</code> 或完整 <code>hypha join ...</code> 命令）：</dt>
+      <dd><input type="text" id="hypha-join-token" style="width:480px;max-width:100%;" placeholder="粘贴邀请码" /></dd>
+    </dl>
+    <dl>
+      <dt>自定义节点名（可选，留空沿用邀请码名称）：</dt>
+      <dd><input type="text" id="hypha-join-name" style="width:220px;" placeholder="例如: unraid" /></dd>
+    </dl>
+    <dl>
+      <dt>&nbsp;</dt>
+      <dd><input type="button" value="加入网络并自动启动" onclick="hyphaJoin()" /></dd>
+    </dl>
+  </div>
+
+  <div class="hypha-box">
+    <h3>⚙️ 子网网关与运行参数配置（持久化存储于 U 盘 <code>/boot/config/plugins/hypha/</code>）</h3>
+    <form id="hypha-cfg-form" onsubmit="hyphaSave(event)">
+      <dl>
+        <dt>开机自动启动 Hypha（早于阵列与 Docker 启动）：</dt>
+        <dd>
+          <select name="SERVICE">
+            <option value="enable" <?=$cfg['SERVICE']==='enable'?'selected':''?>>启用 (Yes)</option>
+            <option value="disable" <?=$cfg['SERVICE']==='disable'?'selected':''?>>禁用 (No)</option>
+          </select>
+        </dd>
+      </dl>
+      <dl>
+        <dt>通告本机局域网子网（Subnet Router，多个用逗号分隔）：</dt>
+        <dd>
+          <input type="text" name="ADVERTISE_ROUTES" value="<?=htmlspecialchars($cfg['ADVERTISE_ROUTES'])?>" style="width:320px;" placeholder="例如: <?=htmlspecialchars($detectedLan)?>" />
+          <span style="opacity:0.7;margin-left:8px;">检测到本机网段: <code class="hypha-mono"><?=htmlspecialchars($detectedLan)?></code></span>
+        </dd>
+      </dl>
+      <dl>
+        <dt>自动开启出口 NAT 伪装（IP Forwarding + MASQUERADE）：</dt>
+        <dd>
+          <select name="ENABLE_MASQUERADE">
+            <option value="1" <?=$cfg['ENABLE_MASQUERADE']==='1'?'selected':''?>>启用（推荐：内网设备免配回程路由）</option>
+            <option value="0" <?=$cfg['ENABLE_MASQUERADE']==='0'?'selected':''?>>禁用（需主路由手动配置 100.64.0.0/10 回程路由）</option>
+          </select>
+        </dd>
+      </dl>
+      <dl>
+        <dt>接收其他节点通告的远端局域网路由（<code>--accept-routes</code>）：</dt>
+        <dd>
+          <select name="ACCEPT_ROUTES">
+            <option value="0" <?=$cfg['ACCEPT_ROUTES']==='0'?'selected':''?>>关闭（仅作出口网关时推荐）</option>
+            <option value="1" <?=$cfg['ACCEPT_ROUTES']==='1'?'selected':''?>>开启（自动学习远端 LAN 路由）</option>
+          </select>
+        </dd>
+      </dl>
+      <dl>
+        <dt>本机 Mesh Access Point JSON API 监听地址（可选）：</dt>
+        <dd><input type="text" name="API_LISTEN" value="<?=htmlspecialchars($cfg['API_LISTEN'])?>" style="width:260px;" placeholder="例如: 0.0.0.0:8081（留空关闭）" /></dd>
+      </dl>
+      <dl>
+        <dt>全网控制台快捷地址：</dt>
+        <dd><input type="text" name="CONSOLE_URL" value="<?=htmlspecialchars($cfg['CONSOLE_URL'])?>" style="width:260px;" placeholder="http://100.64.0.1:8080" /></dd>
+      </dl>
+      <dl>
+        <dt>&nbsp;</dt>
+        <dd><input type="submit" value="保存配置并应用" /></dd>
+      </dl>
+    </form>
+  </div>
+
+  <div class="hypha-box">
+    <h3>📡 Mesh 节点实时连接状态</h3>
+    <table class="hypha-table">
+      <thead>
+        <tr>
+          <th>节点名称</th>
+          <th>虚拟 IP</th>
+          <th>连接类型</th>
+          <th>延迟 RTT</th>
+          <th>路径</th>
+        </tr>
+      </thead>
+      <tbody id="hypha-peers-tbody">
+        <tr><td colspan="5" style="opacity:0.7;">加载中...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="hypha-box">
+    <h3>📜 运行日志 (<code>/var/log/hypha.log</code>)</h3>
+    <div id="hypha-logs" class="hypha-log">加载中...</div>
+  </div>
+</div>
+
+<script>
+const HYPHA_API = '/plugins/hypha/include/action.php';
+const HYPHA_CSRF = <?=json_encode($csrf)?>;
+
+function hyphaNotice(text, isErr) {
+  const el = document.getElementById('hypha-msg');
+  el.style.display = 'block';
+  el.style.background = isErr ? 'rgba(239,68,68,0.15)' : 'rgba(16,185,129,0.15)';
+  el.style.border = isErr ? '1px solid rgba(239,68,68,0.4)' : '1px solid rgba(16,185,129,0.4)';
+  el.style.color = isErr ? '#ef4444' : '#10b981';
+  el.textContent = text;
+}
+
+async function hyphaPost(params) {
+  const body = new URLSearchParams(params);
+  if (HYPHA_CSRF) body.set('csrf_token', HYPHA_CSRF);
+  const res = await fetch(HYPHA_API, { method: 'POST', body });
+  return await res.json();
+}
+
+async function hyphaAction(act) {
+  hyphaNotice('正在执行 ' + act + ' ...', false);
+  const data = await hyphaPost({ action: act });
+  hyphaNotice(data.ok ? (data.output || '操作成功') : ('失败: ' + data.error), !data.ok);
+  setTimeout(hyphaRefresh, 600);
+}
+
+async function hyphaSave(ev) {
+  ev.preventDefault();
+  const fd = new FormData(ev.target);
+  const obj = { action: 'save' };
+  for (const [k, v] of fd.entries()) obj[k] = v;
+  const data = await hyphaPost(obj);
+  hyphaNotice(data.ok ? ('配置已保存并应用！' + (data.output ? ' ' + data.output : '')) : ('保存失败: ' + data.error), !data.ok);
+  if (obj.CONSOLE_URL) {
+    document.getElementById('hypha-console-link').href = obj.CONSOLE_URL;
+  }
+  setTimeout(hyphaRefresh, 700);
+}
+
+async function hyphaJoin() {
+  const token = document.getElementById('hypha-join-token').value.trim();
+  const node_name = document.getElementById('hypha-join-name').value.trim();
+  if (!token) { hyphaNotice('请先粘贴邀请码', true); return; }
+  hyphaNotice('正在校验邀请码并加入 Mesh 网络...', false);
+  const data = await hyphaPost({ action: 'join', token, node_name });
+  hyphaNotice(data.ok ? ('入网成功！\n' + (data.output || '')) : ('入网失败: ' + data.error), !data.ok);
+  if (data.ok) document.getElementById('hypha-join-token').value = '';
+  setTimeout(hyphaRefresh, 900);
+}
+
+async function hyphaRefresh() {
+  try {
+    const res = await fetch(HYPHA_API + '?action=status', { cache: 'no-store' });
+    const d = await res.json();
+    const stateEl = document.getElementById('hc-state');
+    if (!d.has_config) {
+      stateEl.innerHTML = '<span class="hypha-badge hb-amber">尚未入网</span>';
+    } else if (d.running) {
+      stateEl.innerHTML = '<span class="hypha-badge hb-green">● 运行中</span>';
+    } else {
+      stateEl.innerHTML = '<span class="hypha-badge hb-red">○ 已停止</span>';
+    }
+
+    const s = d.status;
+    if (s) {
+      document.getElementById('hc-net').textContent = '网络: ' + s.network_name;
+      document.getElementById('hc-ip').textContent = s.self_ip;
+      document.getElementById('hc-name').textContent = s.self_name + '.' + s.dns_domain;
+      const peers = s.peers || [];
+      const online = peers.filter(p => p.direct_addr || (p.path && p.path.length)).length;
+      const direct = peers.filter(p => p.direct_addr).length;
+      document.getElementById('hc-peers').textContent = `${online}/${peers.length} · ${direct} 直连`;
+      document.getElementById('hc-ext').textContent = '外网反射: ' + (s.external_addr || '探测中');
+      const adv = (s.advertised_routes || []).join(', ') || '未通告';
+      document.getElementById('hc-subnets').textContent = adv;
+      document.getElementById('hc-accept').textContent = '接收远端路由: ' + (s.accept_routes ? '已开启' : '未开启');
+
+      const tbody = document.getElementById('hypha-peers-tbody');
+      if (!peers.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="opacity:0.7;">暂无发现其他节点</td></tr>';
+      } else {
+        tbody.innerHTML = peers.map(p => {
+          const link = p.direct_addr
+            ? '<span class="hypha-badge hb-green">Direct 直连</span>'
+            : (p.path && p.path.length ? '<span class="hypha-badge hb-amber">Relay 中继</span>' : '<span class="hypha-badge hb-red">离线</span>');
+          const rtt = p.rtt_ms != null ? p.rtt_ms + ' ms' : '-';
+          const path = (p.path && p.path.length) ? p.path.join(' → ') : '-';
+          return `<tr>
+            <td><strong>${p.name}</strong></td>
+            <td class="hypha-mono">${p.virtual_ip}</td>
+            <td>${link}</td>
+            <td class="hypha-mono">${rtt}</td>
+            <td class="hypha-mono">${path}</td>
+          </tr>`;
+        }).join('');
+      }
+    } else {
+      document.getElementById('hc-net').textContent = d.has_config ? '已配置 node.toml' : '请粘贴邀请码加入';
+      document.getElementById('hc-ip').textContent = '-';
+      document.getElementById('hc-name').textContent = '-';
+      document.getElementById('hc-peers').textContent = '-';
+      document.getElementById('hc-ext').textContent = '-';
+      document.getElementById('hc-subnets').textContent = (d.cfg && d.cfg.ADVERTISE_ROUTES) || '未通告';
+      document.getElementById('hc-accept').textContent = '-';
+      document.getElementById('hypha-peers-tbody').innerHTML = '<tr><td colspan="5" style="opacity:0.7;">服务未运行</td></tr>';
+    }
+    document.getElementById('hypha-logs').textContent = d.logs || '暂无日志';
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+hyphaRefresh();
+setInterval(hyphaRefresh, 3000);
+</script>

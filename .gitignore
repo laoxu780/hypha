@@ -1,0 +1,6 @@
+/target
+/bins/hypha-tray/target
+/dist/
+*.swp
+.DS_Store
+.hypha-test/

@@ -1,0 +1,10 @@
+[package]
+name = "hypha-nat"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hypha-protocol.workspace = true
+getifaddrs.workspace = true
+rand.workspace = true
+thiserror.workspace = true

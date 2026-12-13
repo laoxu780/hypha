@@ -1,0 +1,19 @@
+[package]
+name = "hypha"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hypha"
+path = "src/main.rs"
+
+[dependencies]
+hypha-protocol.workspace = true
+hypha-node.workspace = true
+hypha-config.workspace = true
+hypha-client.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true

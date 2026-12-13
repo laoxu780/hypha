@@ -1,0 +1,32 @@
+[package]
+name = "hypha-node"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hypha-protocol.workspace = true
+hypha-config.workspace = true
+hypha-client.workspace = true
+hypha-crypto.workspace = true
+hypha-router.workspace = true
+hypha-nat.workspace = true
+hypha-transport.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+toml.workspace = true
+hex.workspace = true
+base64.workspace = true
+tun-rs.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tempfile.workspace = true
+

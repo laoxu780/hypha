@@ -1,0 +1,750 @@
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hypha_nat::{
+    build_binding_request, discover_and_map_port, discover_local_endpoints, is_fake_ip_v4,
+    new_transaction_id, parse_binding_response,
+};
+use hypha_protocol::{
+    GossipDigestPayload, GossipFetchPayload, GossipMessage, MsgType, NodeId, Packet, PacketHeader,
+    PingPayload, PongPayload, PunchCoordPayload, SignedAclPolicy,
+};
+use hypha_transport::Transport;
+use tokio::net::lookup_host;
+
+use crate::config::{now_unix_ms, now_unix_secs};
+use crate::state::SharedNode;
+
+/// Number of consecutive missed UDP ping probes to a relay before automatically failing over to TCP.
+const AUTO_TCP_FALLBACK_MISSES: u32 = 3;
+
+pub(crate) async fn handle_stun_response(shared: &SharedNode, data: &[u8], from: SocketAddr) {
+    if let SocketAddr::V4(v4) = from {
+        if is_fake_ip_v4(*v4.ip()) {
+            tracing::debug!(%from, "ignoring STUN response from Fake-IP proxy range");
+            return;
+        }
+    }
+    if let Ok(ext_addr) = parse_binding_response(data, None) {
+        let mut ctrl = shared.control.write().await;
+        if ctrl.puncher.update_external_addr(ext_addr) {
+            tracing::info!(%ext_addr, "discovered external NAT endpoint via STUN");
+            ctrl.router.add_local_endpoint(ext_addr);
+        }
+    }
+}
+
+pub(crate) async fn handle_gossip(shared: &SharedNode, packet: Packet) {
+    // 3-tier backwards-compatible deserialization for seamless zero-downtime rolling upgrades:
+    // v3 (advertisements + crl + subnets) -> v2 (advertisements + crl) -> v1 (advertisements only).
+    let msg = if let Ok(m) = bincode::deserialize::<GossipMessage>(&packet.payload) {
+        m
+    } else if let Ok((advertisements, crl)) = bincode::deserialize::<(
+        Vec<hypha_protocol::PeerAdvertisement>,
+        Option<hypha_protocol::RevocationList>,
+    )>(&packet.payload)
+    {
+        GossipMessage {
+            advertisements,
+            crl,
+            subnets: Vec::new(),
+        }
+    } else if let Ok(advertisements) =
+        bincode::deserialize::<Vec<hypha_protocol::PeerAdvertisement>>(&packet.payload)
+    {
+        GossipMessage {
+            advertisements,
+            crl: None,
+            subnets: Vec::new(),
+        }
+    } else {
+        return;
+    };
+    let updated = {
+        let mut ctrl = shared.control.write().await;
+        ctrl.router.ingest_gossip(msg, now_unix_secs())
+    };
+    if updated > 0 {
+        tracing::debug!(
+            src = packet.header.src_id,
+            updated,
+            "ingested Gossip updates and synced fast route table"
+        );
+        shared.sync_fast_routes().await;
+    }
+}
+
+/// P1 Gossip Digest handler: compares remote `(NodeId, seq)` digest against local state and
+/// sends a compact `GossipFetch` ONLY if the remote peer has strictly newer entries.
+pub(crate) async fn handle_gossip_digest(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    packet: Packet,
+    from: SocketAddr,
+) {
+    let Ok(digest) = bincode::deserialize::<GossipDigestPayload>(&packet.payload) else {
+        return;
+    };
+    let src_id = packet.header.src_id;
+    let local_acl_seq = shared.acl.current_seq();
+
+    let fetch_wire = {
+        let ctrl = shared.control.read().await;
+        if ctrl.router.is_revoked(src_id) {
+            return;
+        }
+        let fetch = ctrl.router.diff_gossip_digest(&digest, local_acl_seq);
+        if fetch.is_empty() {
+            return;
+        }
+        let local_id = ctrl.router.local_id();
+        bincode::serialize(&fetch).ok().map(|payload| {
+            Packet::new(
+                PacketHeader::new(MsgType::GossipFetch, local_id, src_id, 0),
+                payload,
+            )
+            .encode()
+        })
+    };
+
+    if let Some(wire) = fetch_wire {
+        let _ = transport.send_to(&wire, from).await;
+    }
+}
+
+/// P1 Selective Gossip Fetch handler: replies with ONLY the requested peer/subnet/CRL chunks
+/// (MTU-safe <= 1050 bytes each) plus `AclSync` if the requester wants a newer ACL policy.
+pub(crate) async fn handle_gossip_fetch(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    packet: Packet,
+    from: SocketAddr,
+) {
+    let Ok(req) = bincode::deserialize::<GossipFetchPayload>(&packet.payload) else {
+        return;
+    };
+    let src_id = packet.header.src_id;
+
+    let (local_id, gossip_wires) = {
+        let mut ctrl = shared.control.write().await;
+        if ctrl.router.is_revoked(src_id) {
+            return;
+        }
+        let local_id = ctrl.router.local_id();
+        let chunks = ctrl
+            .router
+            .build_gossip_chunks_for_fetch(&req, now_unix_secs(), 1050);
+        let wires: Vec<Vec<u8>> = chunks
+            .iter()
+            .filter_map(|g| bincode::serialize(g).ok())
+            .map(|payload| {
+                Packet::new(
+                    PacketHeader::new(MsgType::Gossip, local_id, src_id, 0),
+                    payload,
+                )
+                .encode()
+            })
+            .collect();
+        (local_id, wires)
+    };
+
+    for wire in gossip_wires {
+        let _ = transport.send_to(&wire, from).await;
+    }
+
+    if req.want_acl {
+        if let Some(signed_acl) = shared.acl.signed_policy() {
+            if let Ok(payload) = bincode::serialize(&signed_acl) {
+                let pkt = Packet::new(
+                    PacketHeader::new(MsgType::AclSync, local_id, src_id, 0),
+                    payload,
+                );
+                let _ = transport.send_to(&pkt.encode(), from).await;
+            }
+        }
+    }
+}
+
+/// Decentralized ACL synchronization handler: verifies CA signature & monotonic `seq`,
+/// installs & persists `acl.bin`, and floods the signed policy to all other direct peers.
+pub(crate) async fn handle_acl_sync(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    packet: Packet,
+) {
+    let Ok(signed) = bincode::deserialize::<SignedAclPolicy>(&packet.payload) else {
+        return;
+    };
+    let src_id = packet.header.src_id;
+    let (ca_pub, persist_path) = {
+        let ctrl = shared.control.read().await;
+        if ctrl.router.is_revoked(src_id) {
+            return;
+        }
+        (
+            ctrl.ca_pub,
+            SharedNode::acl_persist_path(ctrl.config_path.as_ref()),
+        )
+    };
+
+    match shared
+        .acl
+        .ingest_signed_policy(signed.clone(), &ca_pub, persist_path.as_deref())
+    {
+        Ok(true) => {
+            broadcast_acl_policy(shared, transport, &signed, Some(src_id)).await;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(src_id, error = %e, "rejected unverified AclSync policy");
+        }
+    }
+}
+
+/// Pushes a verified `SignedAclPolicy` immediately to all direct peers (except `exclude_peer`).
+pub(crate) async fn broadcast_acl_policy(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    signed: &SignedAclPolicy,
+    exclude_peer: Option<NodeId>,
+) {
+    let Ok(payload) = bincode::serialize(signed) else {
+        return;
+    };
+    let targets: Vec<(NodeId, SocketAddr)> = {
+        let ctrl = shared.control.read().await;
+        let local_id = ctrl.router.local_id();
+        let _ = local_id;
+        ctrl.router
+            .direct_links()
+            .iter()
+            .filter(|(&id, _)| Some(id) != exclude_peer)
+            .map(|(&id, link)| (id, link.addr))
+            .collect()
+    };
+    let local_id = shared.data.read().await.local_id;
+    for (peer_id, addr) in targets {
+        let pkt = Packet::new(
+            PacketHeader::new(MsgType::AclSync, local_id, peer_id, 0),
+            payload.clone(),
+        );
+        let _ = transport.send_to(&pkt.encode(), addr).await;
+    }
+}
+
+pub(crate) async fn handle_ping(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    packet: Packet,
+    from: SocketAddr,
+) {
+    let Ok(ping) = bincode::deserialize::<PingPayload>(&packet.payload) else {
+        return;
+    };
+    let (local_id, reply_target, reverse_ping_wire) = {
+        let mut ctrl = shared.control.write().await;
+        let local_id = ctrl.router.local_id();
+        let src_id = packet.header.src_id;
+        if ctrl.router.is_revoked(src_id) {
+            return;
+        }
+        if !packet.header.is_relayed() {
+            // Never promote a peer to `direct_link` on a one-way inbound Ping!
+            // Reply with Pong and send a reverse Ping so direct links are confirmed on round-trip Pong.
+            let rev_ping = if ctrl.router.direct_link(src_id).is_none()
+                && ctrl.router.lookup_peer_cert(src_id).is_some()
+            {
+                ctrl.ping_seq += 1;
+                let rp = PingPayload {
+                    seq: ctrl.ping_seq,
+                    sent_at_ms: now_unix_ms(),
+                    is_punch_probe: ping.is_punch_probe,
+                };
+                bincode::serialize(&rp).ok().map(|p| {
+                    Packet::new(PacketHeader::new(MsgType::Ping, local_id, src_id, 0), p).encode()
+                })
+            } else {
+                None
+            };
+            (local_id, from, rev_ping)
+        } else if let Some(route) = ctrl.router.lookup_route(src_id) {
+            (local_id, route.next_hop.addr(), None)
+        } else {
+            (local_id, from, None)
+        }
+    };
+
+    let pong = PongPayload {
+        seq: ping.seq,
+        sent_at_ms: ping.sent_at_ms,
+        observed_addr: from,
+        is_punch_probe: ping.is_punch_probe,
+    };
+    if let Ok(payload) = bincode::serialize(&pong) {
+        let resp = Packet::new(
+            PacketHeader::new(MsgType::Pong, local_id, packet.header.src_id, 0),
+            payload,
+        );
+        let _ = transport.send_to(&resp.encode(), reply_target).await;
+    }
+    if let Some(rp_wire) = reverse_ping_wire {
+        let _ = transport.send_to(&rp_wire, from).await;
+    }
+}
+
+pub(crate) async fn handle_pong(shared: &SharedNode, packet: Packet, from: SocketAddr) {
+    let Ok(pong) = bincode::deserialize::<PongPayload>(&packet.payload) else {
+        return;
+    };
+    let routes_changed = {
+        let mut ctrl = shared.control.write().await;
+        let src_id = packet.header.src_id;
+        if ctrl.router.is_revoked(src_id) {
+            return;
+        }
+        // Reset missed-UDP probe counter whenever this endpoint responds!
+        ctrl.udp_missed_probes.remove(&from);
+
+        let now_ms = now_unix_ms();
+        let rtt_ms = now_ms.saturating_sub(pong.sent_at_ms).max(1) as u32;
+        let via_relay = packet.header.is_relayed();
+        let mut changed = false;
+
+        if !via_relay {
+            let was_direct = ctrl
+                .router
+                .lookup_route(src_id)
+                .map(|r| r.next_hop.is_direct())
+                .unwrap_or(false);
+            changed = ctrl
+                .router
+                .record_direct_link(src_id, from, rtt_ms, pong.is_punch_probe);
+            if !was_direct && pong.is_punch_probe {
+                tracing::info!(
+                    peer = %ctrl.router.peer_name(src_id),
+                    %from,
+                    rtt_ms,
+                    "UDP hole punch succeeded! Upgraded route from Relay -> Direct P2P"
+                );
+            }
+            if ctrl.puncher.update_external_addr(pong.observed_addr) {
+                ctrl.router.add_local_endpoint(pong.observed_addr);
+            }
+        }
+
+        if let Some(waiter) = ctrl.pending_pings.remove(&pong.seq) {
+            let elapsed_ms = waiter.sent_at.elapsed().as_secs_f64() * 1000.0;
+            let _ = waiter.tx.send((elapsed_ms, via_relay));
+        }
+        changed
+    };
+
+    if routes_changed {
+        shared.sync_fast_routes().await;
+    }
+}
+
+pub(crate) async fn initiate_hole_punch(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    peer_id: NodeId,
+) {
+    let (coord_wire, relay_addr, direct_probes) = {
+        let mut ctrl = shared.control.write().await;
+        let Some(route) = ctrl.router.lookup_route(peer_id).cloned() else {
+            return;
+        };
+        if route.next_hop.is_direct() {
+            return;
+        }
+        let nonce = ctrl.puncher.record_attempt(peer_id);
+        let candidates = ctrl
+            .puncher
+            .gather_candidates(ctrl.router.local_endpoints(), transport.local_addr());
+        let local_id = ctrl.router.local_id();
+        let coord = PunchCoordPayload {
+            requester_id: local_id,
+            endpoints: candidates,
+            nonce,
+            is_reply: false,
+        };
+        let coord_pkt = Packet::new(
+            PacketHeader::new(MsgType::PunchCoord, local_id, peer_id, 0),
+            bincode::serialize(&coord).unwrap_or_default(),
+        );
+
+        let peer_eps = ctrl.router.peer_endpoints(peer_id);
+        let mut probes = Vec::new();
+        for ep in peer_eps {
+            ctrl.ping_seq += 1;
+            let ping = PingPayload {
+                seq: ctrl.ping_seq,
+                sent_at_ms: now_unix_ms(),
+                is_punch_probe: true,
+            };
+            let pkt = Packet::new(
+                PacketHeader::new(MsgType::Ping, local_id, peer_id, 0),
+                bincode::serialize(&ping).unwrap_or_default(),
+            );
+            probes.push((pkt.encode(), ep));
+        }
+
+        (coord_pkt.encode(), route.next_hop.addr(), probes)
+    };
+
+    let _ = transport.send_to(&coord_wire, relay_addr).await;
+    for (wire, ep) in direct_probes {
+        let _ = transport.send_to(&wire, ep).await;
+    }
+}
+
+pub(crate) async fn handle_punch_coord(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    peer_id: NodeId,
+    coord: PunchCoordPayload,
+) {
+    let (reply_wire, reply_via, probes) = {
+        let mut ctrl = shared.control.write().await;
+        let local_id = ctrl.router.local_id();
+
+        let reply = if !coord.is_reply {
+            let candidates = ctrl
+                .puncher
+                .gather_candidates(ctrl.router.local_endpoints(), transport.local_addr());
+            let resp_coord = PunchCoordPayload {
+                requester_id: local_id,
+                endpoints: candidates,
+                nonce: coord.nonce,
+                is_reply: true,
+            };
+            let pkt = Packet::new(
+                PacketHeader::new(MsgType::PunchCoord, local_id, peer_id, 0),
+                bincode::serialize(&resp_coord).unwrap_or_default(),
+            );
+            ctrl.router
+                .lookup_route(peer_id)
+                .map(|r| (pkt.encode(), r.next_hop.addr()))
+        } else {
+            None
+        };
+
+        let mut probes = Vec::new();
+        for ep in coord.endpoints {
+            ctrl.ping_seq += 1;
+            let ping = PingPayload {
+                seq: ctrl.ping_seq,
+                sent_at_ms: now_unix_ms(),
+                is_punch_probe: true,
+            };
+            let pkt = Packet::new(
+                PacketHeader::new(MsgType::Ping, local_id, peer_id, 0),
+                bincode::serialize(&ping).unwrap_or_default(),
+            );
+            probes.push((pkt.encode(), ep));
+        }
+
+        (
+            reply.as_ref().map(|(w, _)| w.clone()),
+            reply.map(|(_, a)| a),
+            probes,
+        )
+    };
+
+    if let (Some(wire), Some(via)) = (reply_wire, reply_via) {
+        let _ = transport.send_to(&wire, via).await;
+    }
+
+    for _ in 0..2 {
+        for (wire, ep) in &probes {
+            let _ = transport.send_to(wire, *ep).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+pub(crate) async fn maintenance_ping_and_prune(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    stale_timeout: Duration,
+) {
+    let (pruned_any, probes, tcp_activations) = {
+        let mut ctrl = shared.control.write().await;
+        let now = now_unix_secs();
+        ctrl.pending_invites
+            .retain(|_, invite| invite.expires_at >= now);
+        let removed = ctrl.router.prune_stale_links(stale_timeout);
+
+        let local_id = ctrl.router.local_id();
+        let peer_ids: Vec<NodeId> = ctrl.router.peers().keys().copied().collect();
+        let mut probes = Vec::new();
+        let mut activate_tcp = Vec::new();
+
+        for peer_id in peer_ids {
+            let is_direct = ctrl.router.direct_link(peer_id).is_some();
+            let is_relay = ctrl
+                .router
+                .lookup_peer_cert(peer_id)
+                .map(|c| c.is_relay)
+                .unwrap_or(false);
+            if !is_direct && !is_relay {
+                continue;
+            }
+            let endpoints = if let Some(link) = ctrl.router.direct_link(peer_id) {
+                vec![link.addr]
+            } else {
+                ctrl.router.peer_endpoints(peer_id)
+            };
+            for ep in endpoints {
+                // Track consecutive UDP misses for unreachable relay endpoints -> auto TCP fallback!
+                if is_relay && !is_direct {
+                    let misses = ctrl.udp_missed_probes.entry(ep).or_insert(0);
+                    *misses = misses.saturating_add(1);
+                    if *misses == AUTO_TCP_FALLBACK_MISSES && !transport.is_tcp_fallback(ep) {
+                        activate_tcp.push(ep);
+                    }
+                }
+                ctrl.ping_seq += 1;
+                let ping = PingPayload {
+                    seq: ctrl.ping_seq,
+                    sent_at_ms: now_unix_ms(),
+                    is_punch_probe: false,
+                };
+                if let Ok(payload) = bincode::serialize(&ping) {
+                    let pkt = Packet::new(
+                        PacketHeader::new(MsgType::Ping, local_id, peer_id, 0),
+                        payload,
+                    );
+                    probes.push((pkt.encode(), ep));
+                }
+            }
+        }
+        (!removed.is_empty(), probes, activate_tcp)
+    };
+
+    for ep in tcp_activations {
+        tracing::info!(
+            %ep,
+            "UDP probes to relay timed out; activating automatic TCP fallback"
+        );
+        transport.set_tcp_fallback(ep, true);
+    }
+
+    if pruned_any {
+        shared.sync_fast_routes().await;
+    }
+    for (wire, ep) in probes {
+        let _ = transport.send_to(&wire, ep).await;
+    }
+
+    // P0 Noise lifecycle maintenance: background zero-drop Rekey, Keepalive, and expired-slot pruning
+    maintenance_noise_sessions(shared, transport).await;
+}
+
+/// Executes periodic Noise IK session hygiene:
+/// 1. Initiates background zero-drop Rekey (`HandshakeInit`) for sessions > 120s (old session stays live!)
+/// 2. Sends authenticated empty Keepalive `Data` frames for idle sessions (> 25s) to preserve NAT mappings
+/// 3. Prunes hard-expired sessions (> 180s) and aged `previous` grace slots
+pub(crate) async fn maintenance_noise_sessions(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+) {
+    shared.sessions.prune_expired_sessions();
+
+    let rekey_peers = shared.sessions.peers_needing_rekey();
+    let keepalive_peers = shared.sessions.peers_needing_keepalive();
+    if rekey_peers.is_empty() && keepalive_peers.is_empty() {
+        return;
+    }
+
+    let mut outbound: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
+    {
+        let dp = shared.data.read().await;
+        if dp.paused {
+            return;
+        }
+        let local_id = dp.local_id;
+
+        for peer_id in rekey_peers {
+            let (Some(&peer_pub), Some(route)) = (
+                dp.peer_x25519_pubs.get(&peer_id),
+                dp.id_to_route.get(&peer_id),
+            ) else {
+                continue;
+            };
+            if let Ok((new_sid, init_payload)) =
+                shared.sessions.initiate_handshake(peer_id, &peer_pub)
+            {
+                let pkt = Packet::new(
+                    PacketHeader::new(MsgType::HandshakeInit, local_id, peer_id, new_sid),
+                    init_payload,
+                );
+                tracing::debug!(peer_id, new_sid, "initiated zero-drop periodic Noise Rekey");
+                outbound.push((pkt.encode(), route.next_addr));
+            }
+        }
+
+        for peer_id in keepalive_peers {
+            let Some(route) = dp.id_to_route.get(&peer_id) else {
+                continue;
+            };
+            if let Ok(Some((sid, ct))) = shared.sessions.encrypt_keepalive(peer_id) {
+                let pkt = Packet::new(PacketHeader::new(MsgType::Data, local_id, peer_id, sid), ct);
+                outbound.push((pkt.encode(), route.next_addr));
+            }
+        }
+    }
+
+    for (wire, addr) in outbound {
+        let _ = transport.send_to(&wire, addr).await;
+    }
+}
+
+pub(crate) async fn maintenance_gossip_and_punch(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+) {
+    let acl_seq = shared.acl.current_seq();
+
+    let (gossip_sends, relay_peers_to_punch) = {
+        let mut ctrl = shared.control.write().await;
+        let local_id = ctrl.router.local_id();
+        ctrl.gossip_tick_counter = ctrl.gossip_tick_counter.wrapping_add(1);
+        let tick = ctrl.gossip_tick_counter;
+
+        let mut sends = Vec::new();
+
+        // P1 Gossip Digest: send tiny `(NodeId, seq)` digest every tick!
+        // Peers only pull missing/newer items via `GossipFetch` (steady-state bandwidth ~O(N*12B)).
+        // On tick 1 and every 5th tick, also send MTU-safe full chunks (<= 1050B) for seamless
+        // backwards compatibility with older nodes that don't speak `GossipDigest` yet!
+        let send_legacy_full = tick == 1 || tick % 5 == 0;
+        let digest_payload = bincode::serialize(&ctrl.router.build_gossip_digest(acl_seq)).ok();
+
+        let legacy_payloads: Vec<Vec<u8>> = if send_legacy_full {
+            ctrl.router
+                .build_gossip_chunks(now_unix_secs(), 1050)
+                .iter()
+                .filter_map(|g| bincode::serialize(g).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for (&peer_id, link) in ctrl.router.direct_links() {
+            if let Some(ref dp) = digest_payload {
+                let pkt = Packet::new(
+                    PacketHeader::new(MsgType::GossipDigest, local_id, peer_id, 0),
+                    dp.clone(),
+                );
+                sends.push((pkt.encode(), link.addr));
+            }
+            for payload in &legacy_payloads {
+                let pkt = Packet::new(
+                    PacketHeader::new(MsgType::Gossip, local_id, peer_id, 0),
+                    payload.clone(),
+                );
+                sends.push((pkt.encode(), link.addr));
+            }
+        }
+
+        let mut punch_candidates = Vec::new();
+        for (&dst_id, route) in ctrl.router.routes() {
+            if !route.next_hop.is_direct() && ctrl.puncher.should_initiate(dst_id) {
+                punch_candidates.push(dst_id);
+            }
+        }
+
+        (sends, punch_candidates)
+    };
+
+    for (wire, addr) in gossip_sends {
+        let _ = transport.send_to(&wire, addr).await;
+    }
+    for peer_id in relay_peers_to_punch {
+        initiate_hole_punch(shared, transport, peer_id).await;
+    }
+}
+
+pub(crate) async fn refresh_local_interfaces(shared: &SharedNode, transport: &Arc<dyn Transport>) {
+    let (upnp_enabled, is_relay, local_v4_lan, v4_port) = {
+        let mut ctrl = shared.control.write().await;
+        let v4_port = transport.local_addr().port();
+        let v6_port = transport.local_v6_addr().map(|a| a.port());
+        let virt_ip = ctrl.router.local_cert().virtual_ip;
+        let discovered = discover_local_endpoints(v4_port, v6_port, Some(virt_ip));
+        let mut first_lan_v4 = None;
+        for ep in discovered {
+            if first_lan_v4.is_none() {
+                if let IpAddr::V4(v4) = ep.ip() {
+                    if v4.is_private() {
+                        first_lan_v4 = Some(v4);
+                    }
+                }
+            }
+            ctrl.router.add_local_endpoint(ep);
+        }
+        (
+            ctrl.config.upnp_enabled,
+            ctrl.router.local_cert().is_relay,
+            first_lan_v4,
+            v4_port,
+        )
+    };
+
+    // P0 Best-effort NAT-PMP / UPnP-IGD port mapping off the async runtime thread
+    if upnp_enabled && !is_relay {
+        if let Some(lan_v4) = local_v4_lan {
+            let mapped =
+                tokio::task::spawn_blocking(move || discover_and_map_port(lan_v4, v4_port, 3600))
+                    .await
+                    .ok()
+                    .flatten();
+
+            if let Some(res) = mapped {
+                let mut ctrl = shared.control.write().await;
+                let changed = ctrl.upnp_external_addr != Some(res.external_addr);
+                ctrl.upnp_external_addr = Some(res.external_addr);
+                ctrl.puncher.update_external_addr(res.external_addr);
+                ctrl.router.add_local_endpoint(res.external_addr);
+                if changed {
+                    tracing::info!(
+                        protocol = res.protocol,
+                        external_addr = %res.external_addr,
+                        lease_secs = res.lease_secs,
+                        "automatic NAT port mapping succeeded"
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn send_stun_probes(shared: &SharedNode, transport: &Arc<dyn Transport>) {
+    let servers = shared.control.read().await.config.stun_servers.clone();
+    if servers.is_empty() {
+        return;
+    }
+    for server in servers {
+        if let Ok(addrs) = lookup_host(&server).await {
+            let valid_v4 = addrs.filter_map(|a| match a {
+                SocketAddr::V4(v4) if !is_fake_ip_v4(*v4.ip()) => Some(SocketAddr::V4(v4)),
+                _ => None,
+            });
+            if let Some(addr) = valid_v4.into_iter().next() {
+                let tx_id = new_transaction_id();
+                let req = build_binding_request(tx_id);
+                {
+                    let mut ctrl = shared.control.write().await;
+                    ctrl.stun_tx_ids.push(tx_id);
+                    if ctrl.stun_tx_ids.len() > 16 {
+                        ctrl.stun_tx_ids.remove(0);
+                    }
+                }
+                let _ = transport.send_to(&req, addr).await;
+                break;
+            }
+        }
+    }
+}
