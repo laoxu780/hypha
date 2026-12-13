@@ -344,7 +344,7 @@ fn main() -> Result<()> {
             println!("Signed CRL (seq={seq}, revoked={parsed_ids:?}):");
             println!("\n{b64}\n");
             println!(
-                "Apply to any Mesh Access Point via:\n  curl -X POST http://100.64.0.1:8081/api/crl -H 'Content-Type: application/json' -d '{{\"crl_b64\":\"{b64}\"}}'"
+                "Apply to a trusted daemon with the optional --api-listen enabled:\n  curl -X POST http://<management-address>/api/crl -H 'Content-Type: application/json' -d '{{\"crl_b64\":\"{b64}\"}}'"
             );
         }
 

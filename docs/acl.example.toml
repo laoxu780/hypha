@@ -23,7 +23,7 @@ action = "allow"
 src = ["group:admin"]
 dst = ["*:*"]
 
-# 2. 基础设施之间互通 ICMP、SSH 和 Mesh 控制台 API (8081)
+# 2. 基础设施之间互通 ICMP、SSH 和 可选旧版管理 API 与 Mesh 诊断 RPC (8081)
 [[rules]]
 action = "allow"
 src = ["group:infra"]

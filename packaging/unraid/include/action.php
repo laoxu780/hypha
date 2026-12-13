@@ -29,10 +29,8 @@ function hypha_load_cfg($cfgFile) {
         'ADVERTISE_ROUTES'  => '',
         'ACCEPT_ROUTES'     => '0',
         'ENABLE_MASQUERADE' => '1',
-        'API_LISTEN'        => '',
         'DNS_LISTEN'        => '',
         'TCP_FALLBACK'      => '',
-        'CONSOLE_URL'       => 'http://100.64.0.1:8080',
     ];
     if (file_exists($cfgFile)) {
         $parsed = @parse_ini_file($cfgFile);
@@ -105,10 +103,8 @@ switch ($action) {
         $cfg['ADVERTISE_ROUTES']  = trim((string)($_POST['ADVERTISE_ROUTES'] ?? ''));
         $cfg['ACCEPT_ROUTES']     = ($_POST['ACCEPT_ROUTES'] ?? '0') === '1' ? '1' : '0';
         $cfg['ENABLE_MASQUERADE'] = ($_POST['ENABLE_MASQUERADE'] ?? '1') === '0' ? '0' : '1';
-        $cfg['API_LISTEN']        = trim((string)($_POST['API_LISTEN'] ?? ''));
         $cfg['DNS_LISTEN']        = trim((string)($_POST['DNS_LISTEN'] ?? ''));
         $cfg['TCP_FALLBACK']      = trim((string)($_POST['TCP_FALLBACK'] ?? ''));
-        $cfg['CONSOLE_URL']       = trim((string)($_POST['CONSOLE_URL'] ?? 'http://100.64.0.1:8080'));
 
         if (!hypha_save_cfg($cfgFile, $cfg)) {
             echo json_encode(['ok' => false, 'error' => 'Failed to write hypha.cfg']);

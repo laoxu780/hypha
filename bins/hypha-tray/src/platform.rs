@@ -34,101 +34,77 @@ pub fn find_sibling_binary(base_name: &str) -> Option<PathBuf> {
 }
 
 /// Copies UTF-8 text into the OS clipboard without extra native C dependencies.
-pub fn copy_to_clipboard(text: &str) {
+pub fn copy_to_clipboard(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
-    {
-        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-        }
-    }
-
+    let commands: [(&str, &[&str]); 1] = [("pbcopy", &[])];
     #[cfg(target_os = "windows")]
-    {
-        if let Ok(mut child) = Command::new("cmd")
-            .args(["/C", "clip"])
-            .creation_flags(CREATE_NO_WINDOW)
+    let commands: [(&str, &[&str]); 1] = [("clip.exe", &[])];
+    #[cfg(target_os = "linux")]
+    let commands = [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["--clipboard", "--input"][..]),
+    ];
+    #[cfg(windows)]
+    let utf16: Vec<u8> = std::iter::once(0xfeff_u16)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    #[cfg(windows)]
+    let bytes = utf16.as_slice();
+    #[cfg(not(windows))]
+    let bytes = text.as_bytes();
+    for (bin, args) in commands {
+        let mut command = Command::new(bin);
+        command
+            .args(args)
             .stdin(Stdio::piped())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        for (bin, args) in [
-            ("wl-copy", &[][..]),
-            ("xclip", &["-selection", "clipboard"][..]),
-            ("xsel", &["--clipboard", "--input"][..]),
-        ] {
-            if let Ok(mut child) = Command::new(bin).args(args).stdin(Stdio::piped()).spawn() {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                if child.wait().map(|s| s.success()).unwrap_or(false) {
-                    break;
-                }
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(mut child) = command.spawn() {
+            let wrote = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(bytes).is_ok());
+            if child.wait().is_ok_and(|status| status.success()) && wrote {
+                return Ok(());
             }
         }
     }
-}
-
-/// Opens a URL in the user's default web browser.
-pub fn open_url(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg(url).spawn();
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("xdg-open").arg(url).spawn();
-    }
+    Err(anyhow!("无法写入系统剪贴板"))
 }
 
 /// Opens a directory in macOS Finder / Windows Explorer / Linux file manager.
-pub fn open_folder(path: &Path) {
-    let _ = std::fs::create_dir_all(path);
+pub fn open_folder(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(path).spawn();
+        Command::new("open").arg(path).spawn()?;
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("explorer").arg(path).spawn();
+        Command::new("explorer").arg(path).spawn()?;
     }
 
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("xdg-open").arg(path).spawn();
+        Command::new("xdg-open").arg(path).spawn()?;
     }
+    Ok(())
 }
 
 /// Shows a subtle native OS notification (best-effort, non-blocking).
 pub fn notify(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
-        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-        let escaped_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-        let script =
-            format!("display notification \"{escaped_body}\" with title \"{escaped_title}\"");
-        let _ = Command::new("osascript").args(["-e", &script]).spawn();
+        let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
+        let _ = Command::new("osascript")
+            .args(["-e", script, "--", title, body])
+            .spawn();
     }
 
     #[cfg(target_os = "linux")]
@@ -138,113 +114,34 @@ pub fn notify(title: &str, body: &str) {
 
     #[cfg(target_os = "windows")]
     {
+        let script = r#"
+            [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] > $null
+            [Windows.UI.Notifications.ToastNotification,Windows.UI.Notifications,ContentType=WindowsRuntime] > $null
+            $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent('ToastText02')
+            $text = $xml.GetElementsByTagName('text')
+            $text.Item(0).AppendChild($xml.CreateTextNode($env:HYPHA_NOTICE_TITLE)) > $null
+            $text.Item(1).AppendChild($xml.CreateTextNode($env:HYPHA_NOTICE_BODY)) > $null
+            $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+            $appId = 'Hypha.MeshVPN.Desktop'
+            $registration = "HKCU:\Software\Classes\AppUserModelId\$appId"
+            if (!(Test-Path -LiteralPath $registration)) { New-Item -Path $registration -Force > $null }
+            New-ItemProperty -LiteralPath $registration -Name 'DisplayName' -Value 'Hypha' -PropertyType String -Force > $null
+            [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+        "#;
         let _ = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($env:HYPHA_NOTICE_BODY, $env:HYPHA_NOTICE_TITLE)"])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
             .env("HYPHA_NOTICE_TITLE", title)
             .env("HYPHA_NOTICE_BODY", body)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
-}
-
-/// Shows a native confirmation dialog asking whether to auto-install and start the Hypha service.
-pub fn prompt_confirm_bootstrap() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let script = r#"display dialog "Hypha 后台网络服务尚未启用。\n\n是否现在自动安装系统服务并连接？（仅需授权一次，之后开机静默运行）" with title "Hypha Mesh VPN" buttons {"稍后", "立即安装并连接"} default button "立即安装并连接""#;
-        Command::new("osascript")
-            .args(["-e", script])
-            .output()
-            .map(|o| {
-                o.status.success() && String::from_utf8_lossy(&o.stdout).contains("立即安装并连接")
-            })
-            .unwrap_or(false)
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let ps = r#"Add-Type -AssemblyName PresentationFramework; $r = [System.Windows.MessageBox]::Show("Hypha 后台网络服务尚未启用。`n`n是否现在自动安装系统服务并连接？（仅需 UAC 授权一次，之后开机静默运行）", "Hypha Mesh VPN", "YesNo", "Question"); if ($r -eq "Yes") { Write-Output "YES" }"#;
-        Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("YES"))
-            .unwrap_or(false)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        false
-    }
-}
-
-/// Prompts the user for a `hypha1_...` invite token using a native OS input dialog.
-pub fn prompt_invite_token() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let script = r#"text returned of (display dialog "请粘贴 Mesh 邀请码（hypha1_… 或 hypha2_…）以加入网络：" with title "加入 Hypha Mesh" default answer "" buttons {"取消", "加入网络"} default button "加入网络")"#;
-        let out = Command::new("osascript")
-            .args(["-e", script])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let ps = r#"Add-Type -AssemblyName Microsoft.VisualBasic; $v = [Microsoft.VisualBasic.Interaction]::InputBox("请粘贴 Mesh 邀请码（hypha1_… 或 hypha2_…）以加入网络：", "加入 Hypha Mesh", ""); if ($v) { Write-Output $v }"#;
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        None
-    }
-}
-
-/// Joins from the tray and saves the node configuration as the current user.
-pub fn run_join_token(config_path: &Path, socket_path: &Path, raw_input: &str) -> Result<()> {
-    let token = raw_input
-        .split_whitespace()
-        .find(|word| {
-            word.starts_with(hypha_protocol::INVITE_PREFIX)
-                || word.starts_with(hypha_protocol::TCP_INVITE_PREFIX)
-        })
-        .unwrap_or_else(|| raw_input.trim());
-    let invite = hypha_protocol::InviteToken::from_token_string(token)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let mut config = runtime.block_on(hypha_client::join_network(
-        &invite,
-        "0.0.0.0:0".parse()?,
-        None,
-        Vec::new(),
-    ))?;
-    config.control_socket = Some(socket_path.to_owned());
-    config.accept_routes = true;
-    config.save(config_path)
 }
 
 /// One-click elevated service installation (Tailscale-style single OS permission prompt).
@@ -259,7 +156,7 @@ pub fn install_service_elevated(
     {
         let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
         let shell_cmd = format!(
-            "{} --config {} --socket {} service install --hyphad {}",
+            "{} --config {} --socket {} service install --no-wait --hyphad {}",
             q(hypha_bin),
             q(config_path),
             q(socket_path),
@@ -281,7 +178,7 @@ pub fn install_service_elevated(
     {
         let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let args = format!(
-            "--config \"{}\" --socket \"{}\" service install --hyphad \"{}\"",
+            "--config \"{}\" --socket \"{}\" service install --no-wait --hyphad \"{}\"",
             config_path.display(),
             socket_path.display(),
             hyphad_bin.display()
@@ -315,13 +212,18 @@ pub fn install_service_elevated(
                 &socket_path.display().to_string(),
                 "service",
                 "install",
+                "--no-wait",
                 "--hyphad",
                 &hyphad_bin.display().to_string(),
             ])
             .output()
             .context("failed to invoke pkexec")?;
         if !out.status.success() {
-            return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(anyhow!(
+                "系统授权已取消或服务启动失败（{}）{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
         Ok(())
     }
@@ -377,6 +279,11 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
             if let Some(parent) = plist_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            let executable = exe
+                .to_string_lossy()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
             let plist = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -386,18 +293,17 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     <string>io.hypha.tray</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{}</string>
+        <string>{executable}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
 </dict>
 </plist>
 "#,
-                exe.display()
             );
             std::fs::write(&plist_path, plist)?;
         } else if plist_path.exists() {
-            let _ = std::fs::remove_file(&plist_path);
+            std::fs::remove_file(&plist_path)?;
         }
         Ok(())
     }
@@ -440,14 +346,20 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
         if let Some(dir) = dirs::config_dir() {
             let desktop_path = dir.join("autostart/hypha-tray.desktop");
             if enabled {
-                let _ = std::fs::create_dir_all(dir.join("autostart"));
+                std::fs::create_dir_all(dir.join("autostart"))?;
+                let executable = exe
+                    .to_string_lossy()
+                    .replace('\\', "\\\\\\\\")
+                    .replace('"', "\\\\\"")
+                    .replace('`', "\\\\`")
+                    .replace('$', "\\\\$")
+                    .replace('%', "%%");
                 let content = format!(
-                    "[Desktop Entry]\nType=Application\nName=Hypha Mesh VPN\nExec={}\nX-GNOME-Autostart-enabled=true\n",
-                    exe.display()
+                    "[Desktop Entry]\nType=Application\nName=Hypha Mesh VPN\nExec=\"{executable}\"\nX-GNOME-Autostart-enabled=true\n",
                 );
-                let _ = std::fs::write(desktop_path, content);
+                std::fs::write(desktop_path, content)?;
             } else if desktop_path.exists() {
-                let _ = std::fs::remove_file(desktop_path);
+                std::fs::remove_file(desktop_path)?;
             }
         }
         Ok(())

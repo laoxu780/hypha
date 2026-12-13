@@ -2,38 +2,27 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use hypha_router::parse_ipv4_cidr;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use hypha_protocol::NodeId;
-use hypha_router::{MeshRouter, MeshTopology};
-use serde::Serialize;
-
-use crate::api::{
-    diagnose_pair_reason, infer_capabilities, push_edge_dedup, MatrixCell, MeshEdgeView,
-    MeshNodeView, MeshRouteView, MeshSnapshot, MeshSubnetRouteView,
+use hypha_protocol::{
+    MatrixCell, MatrixNode, MatrixSnapshot, MeshEdgeView, MeshNodeView, MeshRouteView,
+    MeshSnapshot, MeshSubnetRouteView, NodeId,
 };
+use hypha_router::{MeshRouter, MeshTopology};
+
 use crate::engine::HyphaNodeHandle;
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct MatrixNode {
-    pub id: NodeId,
-    pub name: String,
-    pub virtual_ip: Ipv4Addr,
-    #[serde(skip)]
+#[derive(PartialEq, Eq)]
+struct MatrixInputNode {
+    node: MatrixNode,
     capabilities: Vec<String>,
-}
-
-#[derive(Serialize)]
-pub struct MatrixSnapshot {
-    pub nodes: Vec<MatrixNode>,
-    pub matrix: Vec<MatrixCell>,
 }
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct MatrixInput {
     topology: MeshTopology,
-    nodes: Vec<MatrixNode>,
+    nodes: Vec<MatrixInputNode>,
 }
 
 pub(crate) struct MatrixCache {
@@ -45,22 +34,26 @@ pub(crate) struct MatrixCache {
 impl MatrixCache {
     pub(crate) fn capture(router: &MeshRouter) -> MatrixInput {
         let local = router.local_cert();
-        let mut nodes = vec![MatrixNode {
-            id: local.node_id,
-            name: local.name.clone(),
-            virtual_ip: local.virtual_ip,
+        let mut nodes = vec![MatrixInputNode {
+            node: MatrixNode {
+                id: local.node_id,
+                name: local.name.clone(),
+                virtual_ip: local.virtual_ip,
+            },
             capabilities: infer_capabilities(local.is_relay, router.local_endpoints()),
         }];
-        nodes.extend(router.peers().values().map(|peer| MatrixNode {
-            id: peer.cert.node_id,
-            name: peer.cert.name.clone(),
-            virtual_ip: peer.cert.virtual_ip,
+        nodes.extend(router.peers().values().map(|peer| MatrixInputNode {
+            node: MatrixNode {
+                id: peer.cert.node_id,
+                name: peer.cert.name.clone(),
+                virtual_ip: peer.cert.virtual_ip,
+            },
             capabilities: infer_capabilities(
                 peer.cert.is_relay,
                 &router.peer_endpoints(peer.cert.node_id),
             ),
         }));
-        nodes.sort_unstable_by_key(|node| (node.virtual_ip, node.id));
+        nodes.sort_unstable_by_key(|entry| (entry.node.virtual_ip, entry.node.id));
         MatrixInput {
             topology: router.topology(),
             nodes,
@@ -71,13 +64,19 @@ impl MatrixCache {
         let names: HashMap<_, _> = input
             .nodes
             .iter()
-            .map(|n| (n.id, n.name.as_str()))
+            .map(|entry| (entry.node.id, entry.node.name.as_str()))
             .collect();
         let len = input.nodes.len();
         let mut matrix = Vec::with_capacity(len.saturating_mul(len.saturating_sub(1)));
-        for from in &input.nodes {
+        for source in &input.nodes {
+            let from = &source.node;
             let routes = input.topology.routes_from(from.id);
-            for to in input.nodes.iter().filter(|to| to.id != from.id) {
+            for target in input
+                .nodes
+                .iter()
+                .filter(|target| target.node.id != from.id)
+            {
+                let to = &target.node;
                 let route = routes.get(&to.id);
                 let online = route.is_some();
                 let direct = route.is_some_and(|route| route.direct);
@@ -94,8 +93,8 @@ impl MatrixCache {
                     online,
                     direct,
                     &path,
-                    &from.capabilities,
-                    &to.capabilities,
+                    &source.capabilities,
+                    &target.capabilities,
                 );
                 matrix.push(MatrixCell {
                     from_id: from.id,
@@ -111,7 +110,7 @@ impl MatrixCache {
             }
         }
         let snapshot = Arc::new(MatrixSnapshot {
-            nodes: input.nodes.clone(),
+            nodes: input.nodes.iter().map(|entry| entry.node.clone()).collect(),
             matrix,
         });
         let json = serde_json::to_vec(&*snapshot)?.into();
@@ -125,7 +124,10 @@ impl MatrixCache {
 
 impl HyphaNodeHandle {
     pub async fn mesh_snapshot(&self, perspective: Option<&str>) -> MeshSnapshot {
-        let (mut summary, input) = self.build_mesh_summary(perspective, true).await;
+        let (mut summary, input) = self
+            .build_mesh_summary(perspective, true, false)
+            .await
+            .unwrap();
         match self.cached_matrix(input).await {
             Ok(matrix) => summary.matrix = matrix.snapshot.matrix.clone(),
             Err(error) => tracing::warn!(%error, "unable to compute mesh matrix"),
@@ -139,6 +141,24 @@ impl HyphaNodeHandle {
 
     pub(crate) async fn mesh_matrix_json(&self) -> Result<Arc<[u8]>> {
         Ok(self.cached_matrix(None).await?.json.clone())
+    }
+
+    pub(crate) async fn control_matrix(&self) -> Result<MatrixSnapshot> {
+        let mut snapshot = (*self.mesh_matrix().await?).clone();
+        for node in &snapshot.nodes {
+            snapshot.matrix.push(MatrixCell {
+                from_id: node.id,
+                to_id: node.id,
+                from_name: node.name.clone(),
+                to_name: node.name.clone(),
+                online: true,
+                direct: true,
+                rtt_ms: Some(0),
+                path: vec![node.name.clone()],
+                reason: "本节点".into(),
+            });
+        }
+        Ok(snapshot)
     }
 
     async fn cached_matrix(&self, input: Option<MatrixInput>) -> Result<Arc<MatrixCache>> {
@@ -163,14 +183,22 @@ impl HyphaNodeHandle {
     }
 
     pub async fn mesh_summary(&self, perspective: Option<&str>) -> MeshSnapshot {
-        self.build_mesh_summary(perspective, false).await.0
+        self.build_mesh_summary(perspective, false, false)
+            .await
+            .unwrap()
+            .0
+    }
+
+    pub(crate) async fn control_snapshot(&self, perspective: Option<&str>) -> Result<MeshSnapshot> {
+        Ok(self.build_mesh_summary(perspective, false, true).await?.0)
     }
 
     async fn build_mesh_summary(
         &self,
         perspective: Option<&str>,
         include_matrix: bool,
-    ) -> (MeshSnapshot, Option<MatrixInput>) {
+        require_perspective: bool,
+    ) -> Result<(MeshSnapshot, Option<MatrixInput>)> {
         // Snapshot lock-free atomic traffic counters & ACL status first (zero data lock!)
         let (total_rx_bytes, total_tx_bytes, peer_stats_snap) = self.shared.traffic.snapshot();
         let acl_snap = self.shared.acl.status_snapshot();
@@ -178,9 +206,13 @@ impl HyphaNodeHandle {
         let local_cert = ctrl.router.local_cert();
         let local_id = local_cert.node_id;
 
-        let view_id = perspective
-            .and_then(|p| ctrl.resolve_target(p))
-            .unwrap_or(local_id);
+        let view_id = match perspective.map(|source| (source, ctrl.resolve_target(source))) {
+            Some((_, Some(id))) => id,
+            Some((source, None)) if require_perspective => {
+                anyhow::bail!("unknown perspective node '{source}'")
+            }
+            _ => local_id,
+        };
         let view_cert = ctrl.router.lookup_peer_cert(view_id).unwrap_or(local_cert);
         let view_routes = ctrl.router.compute_routes_from(view_id);
 
@@ -388,8 +420,8 @@ impl HyphaNodeHandle {
             network_name: ctrl.config.network_name.clone(),
             cidr: ctrl.config.cidr.clone(),
             dns_domain: ctrl.config.dns_domain.clone(),
-            access_point_name: local_cert.name.clone(),
-            access_point_ip: local_cert.virtual_ip,
+            local_name: local_cert.name.clone(),
+            local_ip: local_cert.virtual_ip,
             view_id,
             view_name: view_cert.name.clone(),
             view_ip: view_cert.virtual_ip,
@@ -412,6 +444,105 @@ impl HyphaNodeHandle {
             acl: acl_snap,
         };
         let matrix = include_matrix.then(|| MatrixCache::capture(&ctrl.router));
-        (summary, matrix)
+        Ok((summary, matrix))
+    }
+}
+
+fn infer_capabilities(is_relay: bool, endpoints: &[SocketAddr]) -> Vec<String> {
+    let mut caps = Vec::new();
+    if is_relay {
+        caps.push("Relay".into());
+    }
+    let mut public_v4_ips: Vec<Ipv4Addr> = Vec::new();
+    let mut has_lan_v4 = false;
+    let mut has_global_v6 = false;
+
+    for ep in endpoints {
+        match ep.ip() {
+            IpAddr::V4(v4) => {
+                if v4.is_private() {
+                    has_lan_v4 = true;
+                } else if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
+                    if !public_v4_ips.contains(&v4) {
+                        public_v4_ips.push(v4);
+                    }
+                }
+            }
+            IpAddr::V6(v6) => {
+                if (v6.segments()[0] & 0xE000) == 0x2000 {
+                    has_global_v6 = true;
+                }
+            }
+        }
+    }
+
+    if has_global_v6 {
+        caps.push("IPv6".into());
+    }
+    if has_lan_v4 {
+        caps.push("LAN".into());
+    }
+    if public_v4_ips.len() > 1 {
+        caps.push("Multi-NAT".into());
+    } else if public_v4_ips.len() == 1 && !is_relay {
+        caps.push("IPv4-NAT".into());
+    }
+    caps
+}
+
+fn diagnose_pair_reason(
+    online: bool,
+    direct: bool,
+    path: &[String],
+    from_caps: &[String],
+    to_caps: &[String],
+) -> String {
+    if !online {
+        return "节点当前离线或路由不可达".into();
+    }
+    if direct {
+        return "已建立端到端 Direct P2P 直连".into();
+    }
+    let via = if path.len() > 2 {
+        path[1..path.len() - 1].join(" -> ")
+    } else {
+        "中继节点".into()
+    };
+    let multi_nat =
+        from_caps.iter().any(|c| c == "Multi-NAT") || to_caps.iter().any(|c| c == "Multi-NAT");
+    let both_v6 = from_caps.iter().any(|c| c == "IPv6") && to_caps.iter().any(|c| c == "IPv6");
+    if multi_nat {
+        format!("检测到多出口/对称 NAT，已自动经由 {via} 端到端加密中继")
+    } else if !both_v6 {
+        format!("双端 NAT 受限且无双端公网 IPv6，已自动经由 {via} 端到端加密中继")
+    } else {
+        format!("正在后台打洞尝试直连，当前经由 {via} 端到端加密中继")
+    }
+}
+
+fn push_edge_dedup(
+    edges: &mut Vec<MeshEdgeView>,
+    seen: &mut HashSet<(u32, u32)>,
+    from_id: u32,
+    to_id: u32,
+    from_name: String,
+    to_name: String,
+    rtt_ms: u32,
+    direct: bool,
+) {
+    let key = if from_id < to_id {
+        (from_id, to_id)
+    } else {
+        (to_id, from_id)
+    };
+    if seen.insert(key) {
+        edges.push(MeshEdgeView {
+            from_id,
+            to_id,
+            from_name,
+            to_name,
+            rtt_ms,
+            direct,
+        });
     }
 }

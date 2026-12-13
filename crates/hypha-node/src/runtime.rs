@@ -18,7 +18,7 @@ pub struct RunArgs {
     /// MagicDNS UDP listen address.
     #[arg(long)]
     dns_listen: Option<SocketAddr>,
-    /// JSON management API listen address.
+    /// Legacy JSON management API listen address (disabled by default).
     #[arg(long)]
     api_listen: Option<SocketAddr>,
     /// TCP tunnel listen address.

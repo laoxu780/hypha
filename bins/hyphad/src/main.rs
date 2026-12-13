@@ -15,17 +15,31 @@ struct Args {
     /// Path to the local IPC socket or endpoint file.
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Append daemon logs to this file.
+    #[arg(long)]
+    log_file: Option<PathBuf>,
     #[command(flatten)]
     run: RunArgs,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("hypha=info")),
-        )
-        .init();
     let args = Args::parse();
-    run_node(args.config, args.socket, args.run).await
+    let subscriber = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("hypha=info")),
+    );
+    if let Some(path) = args.log_file {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        subscriber.with_ansi(false).with_writer(file).init();
+    } else {
+        subscriber.init();
+    }
+    let result = run_node(args.config, args.socket, args.run).await;
+    if let Err(error) = &result {
+        tracing::error!(error = %format!("{error:#}"), "Hypha daemon stopped");
+    }
+    result
 }

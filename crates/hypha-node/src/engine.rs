@@ -91,7 +91,7 @@ impl NodeOptions {
 /// Decoupled Hypha Mesh VPN node coordinator wiring:
 /// - Hot-path `DataPlaneState` (`dataplane.rs`): TUN <-> Noise IK <-> Multi-hop forwarding
 /// - Cold-path `ControlPlaneState` (`controlplane.rs` + `rpc.rs`): Gossip, Dijkstra, CRL, NAT, RemotePing
-/// - Pure headless JSON Access Point (`api.rs`), MagicDNS (`dns.rs`), and local IPC (`ipc.rs`)
+/// - Local IPC (`ipc.rs`), MagicDNS (`dns.rs`), and an optional legacy HTTP API (`api.rs`)
 pub struct HyphaNode {
     shared: SharedNode,
     transport: Arc<dyn Transport>,
@@ -297,7 +297,7 @@ impl HyphaNode {
         if let Some(api) = api {
             let bound = api.local_addr()?;
             self.shared.control.write().await.api_bound_addr = Some(bound);
-            tracing::info!(addr = %bound, "Headless Mesh Access Point API listening");
+            tracing::info!(addr = %bound, "Optional HTTP management API listening");
             tasks.spawn(api.run(shutdown_rx.clone()));
         }
         if let Some(dns) = dns {
@@ -306,7 +306,7 @@ impl HyphaNode {
             tracing::info!(addr = %bound, "MagicDNS listening");
             tasks.spawn(dns.run(shutdown_rx.clone()));
         }
-        if let Some(listener) = ipc {
+        if let Some(mut listener) = ipc {
             let h = handle.clone();
             let mut rx = shutdown_rx.clone();
             tasks.spawn(async move {
@@ -316,9 +316,15 @@ impl HyphaNode {
                         _ = rx.changed() => break,
                         _ = clients.join_next(), if !clients.is_empty() => {},
                         result = listener.accept() => {
-                            if let Ok(stream) = result {
-                                let h = h.clone();
-                                clients.spawn(async move { let _ = serve_ipc_client(stream, h).await; });
+                            match result {
+                                Ok(stream) => {
+                                    let h = h.clone();
+                                    clients.spawn(async move { let _ = serve_ipc_client(stream, h).await; });
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "failed to accept local IPC client");
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
                             }
                         }
                     }
@@ -1073,6 +1079,34 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
                 message: e.to_string(),
             },
         },
+        ControlRequest::MeshSnapshot { from } => {
+            match handle.control_snapshot(from.as_deref()).await {
+                Ok(snapshot) => ControlResponse::MeshSnapshot(Box::new(snapshot)),
+                Err(error) => ControlResponse::Error {
+                    message: error.to_string(),
+                },
+            }
+        }
+        ControlRequest::MeshMatrix => match handle.control_matrix().await {
+            Ok(matrix) => ControlResponse::MeshMatrix(matrix),
+            Err(error) => ControlResponse::Error {
+                message: error.to_string(),
+            },
+        },
+        ControlRequest::RemotePing { from, to, count } => {
+            if from.trim().is_empty() || to.trim().is_empty() {
+                ControlResponse::Error {
+                    message: "source and destination are required".into(),
+                }
+            } else {
+                match handle.ping_from(Some(&from), &to, count.clamp(1, 5)).await {
+                    Ok(results) => ControlResponse::RemotePing { from, to, results },
+                    Err(error) => ControlResponse::Error {
+                        message: error.to_string(),
+                    },
+                }
+            }
+        }
         ControlRequest::CreateInvite {
             name,
             ip,

@@ -16,12 +16,15 @@ pub mod tcp_mss;
 pub mod tun_dev;
 
 pub use acl::*;
-pub use api::*;
+pub use api::ApiServer;
 pub use config::*;
 pub use dns::*;
 pub use engine::*;
+pub use hypha_protocol::{
+    MatrixCell, MatrixNode, MatrixSnapshot, MeshEdgeView, MeshNodeView, MeshRouteView,
+    MeshSnapshot, MeshSubnetRouteView,
+};
 pub use ipc::*;
-pub use matrix::{MatrixNode, MatrixSnapshot};
 pub use onboarding::*;
 pub use runtime::{run_node, RunArgs};
 pub use tun_dev::*;

@@ -36,6 +36,15 @@ pub enum ControlRequest {
         policy_b64: String,
     },
     AclStatus,
+    MeshSnapshot {
+        from: Option<String>,
+    },
+    MeshMatrix,
+    RemotePing {
+        from: String,
+        to: String,
+        count: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,4 +158,210 @@ pub enum ControlResponse {
     Error {
         message: String,
     },
+    MeshSnapshot(Box<MeshSnapshot>),
+    MeshMatrix(MatrixSnapshot),
+    RemotePing {
+        from: String,
+        to: String,
+        results: Vec<PingResult>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshNodeView {
+    pub id: u32,
+    pub id_hex: String,
+    pub name: String,
+    pub virtual_ip: Ipv4Addr,
+    pub is_view: bool,
+    pub is_relay: bool,
+    pub is_exit_node: bool,
+    pub online: bool,
+    pub direct: bool,
+    pub direct_addr: Option<SocketAddr>,
+    pub endpoints: Vec<SocketAddr>,
+    pub capabilities: Vec<String>,
+    pub advertised_routes: Vec<String>,
+    pub rtt_ms: Option<u32>,
+    pub path: Vec<String>,
+    pub last_seen_secs_ago: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshEdgeView {
+    pub from_id: u32,
+    pub to_id: u32,
+    pub from_name: String,
+    pub to_name: String,
+    pub rtt_ms: u32,
+    pub direct: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshRouteView {
+    pub dst_name: String,
+    pub dst_ip: Ipv4Addr,
+    pub next_hop_name: String,
+    pub direct: bool,
+    pub rtt_ms: u32,
+    pub cost_ms: u32,
+    pub path: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshSubnetRouteView {
+    pub cidr: String,
+    pub gateway_name: String,
+    pub gateway_ip: Ipv4Addr,
+    pub direct: bool,
+    pub rtt_ms: u32,
+    pub cost_ms: u32,
+    pub path: Vec<String>,
+}
+
+/// Pairwise connectivity matrix cell for any ordered pair `(from -> to)` in the mesh.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatrixCell {
+    pub from_id: u32,
+    pub to_id: u32,
+    pub from_name: String,
+    pub to_name: String,
+    pub online: bool,
+    pub direct: bool,
+    pub rtt_ms: Option<u32>,
+    pub path: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshSnapshot {
+    pub network_name: String,
+    pub cidr: String,
+    pub dns_domain: String,
+    pub local_name: String,
+    pub local_ip: Ipv4Addr,
+    pub view_id: u32,
+    pub view_name: String,
+    pub view_ip: Ipv4Addr,
+    pub can_invite: bool,
+    pub listen_addr: SocketAddr,
+    pub listen_v6_addr: Option<SocketAddr>,
+    pub external_addr: Option<SocketAddr>,
+    pub uptime_secs: u64,
+    pub active_exit_node: Option<String>,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub total_rx_bps: u64,
+    pub total_tx_bps: u64,
+    pub traffic_history: Vec<TrafficSample>,
+    pub nodes: Vec<MeshNodeView>,
+    pub edges: Vec<MeshEdgeView>,
+    pub routes: Vec<MeshRouteView>,
+    pub subnet_routes: Vec<MeshSubnetRouteView>,
+    pub matrix: Vec<MatrixCell>,
+    pub acl: AclStatusSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AclStatusSnapshot {
+    pub seq: Option<u64>,
+    pub mode: Option<String>,
+    pub default_action: Option<String>,
+    pub rule_count: usize,
+    pub allowed_packets: u64,
+    pub denied_packets: u64,
+    pub spoof_dropped: u64,
+    pub conntrack_entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrafficSample {
+    pub timestamp_secs: u64,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixNode {
+    pub id: NodeId,
+    pub name: String,
+    pub virtual_ip: Ipv4Addr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatrixSnapshot {
+    pub nodes: Vec<MatrixNode>,
+    pub matrix: Vec<MatrixCell>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_snapshot_perspective_over_ipc() {
+        let request: ControlRequest =
+            serde_json::from_str(r#"{"MeshSnapshot":{"from":"node.hypha"}}"#).unwrap();
+        assert!(
+            matches!(request, ControlRequest::MeshSnapshot { from: Some(ref from) } if from == "node.hypha")
+        );
+        let request = ControlRequest::MeshSnapshot { from: None };
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"MeshSnapshot":{"from":null}}"#
+        );
+    }
+
+    #[test]
+    fn mesh_matrix_preserves_direction() {
+        assert_eq!(
+            serde_json::to_string(&ControlRequest::MeshMatrix).unwrap(),
+            r#""MeshMatrix""#
+        );
+        let response = ControlResponse::MeshMatrix(MatrixSnapshot {
+            nodes: vec![],
+            matrix: vec![MatrixCell {
+                from_id: 1,
+                to_id: 2,
+                from_name: "relay".into(),
+                to_name: "client".into(),
+                online: true,
+                direct: true,
+                rtt_ms: Some(8),
+                path: vec!["relay".into(), "client".into()],
+                reason: "Direct".into(),
+            }],
+        });
+        let wire = serde_json::to_string(&response).unwrap();
+        let ControlResponse::MeshMatrix(matrix) = serde_json::from_str(&wire).unwrap() else {
+            panic!("expected MatrixSnapshot")
+        };
+        assert_eq!((matrix.matrix[0].from_id, matrix.matrix[0].to_id), (1, 2));
+        assert_eq!(matrix.matrix[0].rtt_ms, Some(8));
+    }
+
+    #[test]
+    fn remote_ping_has_explicit_source_and_target() {
+        let request = ControlRequest::RemotePing {
+            from: "source".into(),
+            to: "100.64.0.2".into(),
+            count: 3,
+        };
+        let wire = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"RemotePing":{"from":"source","to":"100.64.0.2","count":3}}"#
+        );
+        assert!(
+            matches!(serde_json::from_str(&wire).unwrap(), ControlRequest::RemotePing { from, to, count: 3 } if from == "source" && to == "100.64.0.2")
+        );
+        assert!(serde_json::from_str::<ControlRequest>(
+            r#"{"RemotePing":{"to":"destination","count":3}}"#
+        )
+        .is_err());
+    }
 }

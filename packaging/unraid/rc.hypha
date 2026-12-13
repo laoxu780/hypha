@@ -16,10 +16,8 @@ SERVICE="enable"
 ADVERTISE_ROUTES=""
 ACCEPT_ROUTES="0"
 ENABLE_MASQUERADE="1"
-API_LISTEN=""
 DNS_LISTEN=""
 TCP_FALLBACK=""
-CONSOLE_URL="http://100.64.0.1:8080"
 
 if [ -f "${CFG_FILE}" ]; then
     # shellcheck source=/dev/null
@@ -113,9 +111,6 @@ start_hypha() {
     fi
     if [ "${ACCEPT_ROUTES}" = "1" ]; then
         args+=("--accept-routes")
-    fi
-    if [ -n "${API_LISTEN}" ]; then
-        args+=("--api-listen" "${API_LISTEN}")
     fi
     if [ -n "${DNS_LISTEN}" ]; then
         args+=("--dns-listen" "${DNS_LISTEN}")

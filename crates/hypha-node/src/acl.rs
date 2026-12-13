@@ -10,7 +10,6 @@ use hypha_crypto::verify_acl_policy;
 use hypha_protocol::{
     compile_policy, eval_compiled, AclAction, AclMode, CompiledPolicy, NodeId, SignedAclPolicy,
 };
-use serde::Serialize;
 
 const MAX_CONNTRACK_ENTRIES: usize = 16_384;
 const TCP_CONNTRACK_TTL: Duration = Duration::from_secs(300);
@@ -167,17 +166,7 @@ pub struct PeerAclIdentity {
     pub is_exit_node: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct AclStatusSnapshot {
-    pub seq: Option<u64>,
-    pub mode: Option<String>,
-    pub default_action: Option<String>,
-    pub rule_count: usize,
-    pub allowed_packets: u64,
-    pub denied_packets: u64,
-    pub spoof_dropped: u64,
-    pub conntrack_entries: usize,
-}
+pub use hypha_protocol::AclStatusSnapshot;
 
 struct PeerDirectory {
     local_id: NodeId,
@@ -494,7 +483,7 @@ impl AclEngine {
         }
     }
 
-    /// Checks whether `src_id` is authorized to access this node's control-plane HTTP API / RPC (`tcp:8081`).
+    /// Checks whether `src_id` is authorized to access this node's legacy HTTP API or diagnostic RPC (`tcp:8081` by default).
     pub fn check_control_access(&self, src_id: NodeId, api_port: u16) -> bool {
         let policy_guard = self.policy.read().unwrap();
         let Some(ref compiled) = *policy_guard else {

@@ -9,7 +9,6 @@ use hypha_crypto::SessionManager;
 use hypha_nat::HolePuncher;
 use hypha_protocol::{NodeId, NodeReadiness, PingResult};
 use hypha_router::MeshRouter;
-use serde::Serialize;
 use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
 use crate::acl::{AclEngine, PeerAclIdentity};
@@ -114,12 +113,7 @@ impl AtomicTrafficCounters {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct TrafficSample {
-    pub timestamp_secs: u64,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
-}
+pub use hypha_protocol::TrafficSample;
 
 /// Read-mostly hot-path data plane routing snapshot.
 /// Hot-path TUN egress, UDP ingress, and multi-hop forwarding acquire ONLY `data.read().await`,
@@ -255,6 +249,10 @@ impl ControlPlaneState {
     ) -> anyhow::Result<()> {
         if let Some(path) = &self.config_path {
             let mut config = NodeConfig::load(path)?;
+            anyhow::ensure!(
+                config.cert_b64 == self.config.cert_b64,
+                "node configuration has changed; restart the daemon before updating settings"
+            );
             update(&mut config);
             config.save(path)?;
         }

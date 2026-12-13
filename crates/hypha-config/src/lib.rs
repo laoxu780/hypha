@@ -65,7 +65,7 @@ pub struct NodeConfig {
     #[serde(default)]
     pub dns_records: HashMap<String, Ipv4Addr>,
 
-    /// Optional Bearer token required for HTTP Access Point API (`--api-listen`) requests.
+    /// Optional Bearer token required by the legacy HTTP API (`--api-listen`).
     #[serde(default)]
     pub api_token: Option<String>,
 

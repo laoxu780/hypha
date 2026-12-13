@@ -310,7 +310,10 @@ const WIN_TASK_NAME: &str = "HyphaDaemon";
 
 #[cfg(target_os = "windows")]
 pub fn install_service(params: &ServiceInstallParams) -> Result<()> {
-    let args = build_daemon_args(params)
+    let mut daemon_args = build_daemon_args(params);
+    let log = params.config_path.with_file_name("hyphad.log");
+    daemon_args.extend(["--log-file".to_owned(), log.display().to_string()]);
+    let args = daemon_args
         .into_iter()
         .map(|a| format!("\"{a}\""))
         .collect::<Vec<_>>()

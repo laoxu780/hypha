@@ -13,10 +13,8 @@ $cfg = [
     'ADVERTISE_ROUTES'  => '',
     'ACCEPT_ROUTES'     => '0',
     'ENABLE_MASQUERADE' => '1',
-    'API_LISTEN'        => '',
     'DNS_LISTEN'        => '',
     'TCP_FALLBACK'      => '',
-    'CONSOLE_URL'       => 'http://100.64.0.1:8080',
 ];
 if (file_exists($cfgFile)) {
     $parsed = @parse_ini_file($cfgFile);
@@ -62,9 +60,6 @@ $csrf = $var['csrf_token'] ?? '';
     <input type="button" value="停止服务" onclick="hyphaAction('stop')" />
     <input type="button" value="重启服务" onclick="hyphaAction('restart')" />
     <input type="button" value="刷新状态" onclick="hyphaRefresh()" />
-    <a id="hypha-console-link" href="<?=htmlspecialchars($cfg['CONSOLE_URL'])?>" target="_blank" style="text-decoration:none;">
-      <input type="button" value="打开全网拓扑控制台 ↗" />
-    </a>
   </div>
 
   <div class="hypha-cards">
@@ -144,14 +139,6 @@ $csrf = $var['csrf_token'] ?? '';
         </dd>
       </dl>
       <dl>
-        <dt>本机 Mesh Access Point JSON API 监听地址（可选）：</dt>
-        <dd><input type="text" name="API_LISTEN" value="<?=htmlspecialchars($cfg['API_LISTEN'])?>" style="width:260px;" placeholder="例如: 0.0.0.0:8081（留空关闭）" /></dd>
-      </dl>
-      <dl>
-        <dt>全网控制台快捷地址：</dt>
-        <dd><input type="text" name="CONSOLE_URL" value="<?=htmlspecialchars($cfg['CONSOLE_URL'])?>" style="width:260px;" placeholder="http://100.64.0.1:8080" /></dd>
-      </dl>
-      <dl>
         <dt>&nbsp;</dt>
         <dd><input type="submit" value="保存配置并应用" /></dd>
       </dl>
@@ -216,9 +203,6 @@ async function hyphaSave(ev) {
   for (const [k, v] of fd.entries()) obj[k] = v;
   const data = await hyphaPost(obj);
   hyphaNotice(data.ok ? ('配置已保存并应用！' + (data.output ? ' ' + data.output : '')) : ('保存失败: ' + data.error), !data.ok);
-  if (obj.CONSOLE_URL) {
-    document.getElementById('hypha-console-link').href = obj.CONSOLE_URL;
-  }
   setTimeout(hyphaRefresh, 700);
 }
 

@@ -190,9 +190,12 @@ enum ServiceCommands {
         #[arg(long)]
         hyphad: Option<PathBuf>,
 
-        /// Local JSON Access Point API listen address (default: 127.0.0.1:8081)
-        #[arg(long, default_value = "127.0.0.1:8081")]
-        api_listen: SocketAddr,
+        /// Legacy JSON management API listen address (disabled by default)
+        #[arg(long)]
+        api_listen: Option<SocketAddr>,
+        /// Return as soon as the service is registered and started.
+        #[arg(long)]
+        no_wait: bool,
 
         /// Optional MagicDNS listen address (e.g. 127.0.0.1:5353)
         #[arg(long)]
@@ -621,6 +624,7 @@ async fn main() -> Result<()> {
             ServiceCommands::Install {
                 hyphad,
                 api_listen,
+                no_wait,
                 dns_listen,
                 accept_routes,
                 advertise_routes,
@@ -671,10 +675,13 @@ async fn main() -> Result<()> {
                     hyphad_bin,
                     config_path,
                     socket_path: sock_path.clone(),
-                    api_listen: Some(api_listen),
+                    api_listen,
                     dns_listen: effective_dns,
                     dns_domain,
                 })?;
+                if no_wait {
+                    return Ok(());
+                }
                 match hypha_client::wait_for_daemon(&sock_path, std::time::Duration::from_secs(8))
                     .await?
                 {

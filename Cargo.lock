@@ -998,8 +998,10 @@ dependencies = [
  "hypha-protocol",
  "hypha-transport",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1016,15 +1018,6 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
-]
-
-[[package]]
-name = "hypha-console"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "tokio",
 ]
 
 [[package]]
@@ -1079,6 +1072,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tun-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1088,6 +1082,7 @@ dependencies = [
  "base64",
  "bincode",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1121,6 +1116,7 @@ dependencies = [
  "clap",
  "hypha-node",
  "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 

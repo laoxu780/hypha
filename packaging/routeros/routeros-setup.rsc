@@ -19,7 +19,6 @@
 /container/envs/add name=hypha_env key=HYPHA_ADVERTISE_ROUTES value="192.168.16.0/24"
 /container/envs/add name=hypha_env key=HYPHA_ADVERTISE_EXIT_NODE value="1"
 /container/envs/add name=hypha_env key=HYPHA_ACCEPT_ROUTES value="0"
-/container/envs/add name=hypha_env key=HYPHA_API_LISTEN value="100.64.0.4:8081"
 /container/envs/add name=hypha_env key=HYPHA_DNS_LISTEN value="100.64.0.4:53"
 
 # 4. 导入并启动容器（自动开机启动 + 开启日志）

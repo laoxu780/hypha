@@ -5,7 +5,9 @@ pub enum TrayVisualState {
     /// Connected with at least one direct link (or solo node active)
     ConnectedDirect,
     /// Connected, all active peers currently relayed
-    ConnectedRelay,
+    ConnectedRelayOrExit,
+    DegradedWarning,
+    Connecting,
     /// Paused or daemon not running
     Disconnected,
 }
@@ -18,7 +20,9 @@ pub fn build_tray_icon(state: TrayVisualState) -> Icon {
 
     let (ring_rgb, core_rgb): ([u8; 3], [u8; 3]) = match state {
         TrayVisualState::ConnectedDirect => ([56, 189, 248], [16, 185, 129]), // cyan ring + emerald core
-        TrayVisualState::ConnectedRelay => ([56, 189, 248], [245, 158, 11]), // cyan ring + amber core
+        TrayVisualState::ConnectedRelayOrExit => ([56, 189, 248], [99, 102, 241]),
+        TrayVisualState::DegradedWarning => ([56, 189, 248], [245, 158, 11]),
+        TrayVisualState::Connecting => ([56, 189, 248], [140, 194, 241]),
         TrayVisualState::Disconnected => ([148, 163, 184], [100, 116, 139]), // slate gray
     };
 
@@ -66,7 +70,7 @@ pub fn build_tray_icon(state: TrayVisualState) -> Icon {
             }
 
             // Glowing center status core (radius 5.8)
-            if dist < 6.4 {
+            if dist < 6.4 && state != TrayVisualState::Connecting {
                 let ca = ((6.4 - dist) / 1.2).clamp(0.0, 1.0);
                 // Blend core over ring
                 let inv = 1.0 - ca;
@@ -74,6 +78,19 @@ pub fn build_tray_icon(state: TrayVisualState) -> Icon {
                 g = core_rgb[1] as f32 * ca + g * inv;
                 b = core_rgb[2] as f32 * ca + b * inv;
                 a = (ca + a * inv).clamp(0.0, 1.0);
+            }
+
+            if state == TrayVisualState::DegradedWarning {
+                let badge = ((px - 25.0).powi(2) + (py - 24.0).powi(2)).sqrt();
+                if badge < 6.5 {
+                    [r, g, b] =
+                        if (px - 25.0).abs() < 1.3 && ((21.0..=24.0).contains(&py) || py == 27.0) {
+                            [255., 255., 255.]
+                        } else {
+                            [231., 114., 22.]
+                        };
+                    a = (6.5 - badge).clamp(0.0, 1.0);
+                }
             }
 
             let idx = ((y * SIZE + x) * 4) as usize;

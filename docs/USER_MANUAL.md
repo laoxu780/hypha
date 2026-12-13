@@ -16,7 +16,7 @@
 4. [核心进阶功能](#4-核心进阶功能)
    - [4.1 Subnet Router（访问远端局域网）](#41-subnet-router访问远端局域网)
    - [4.2 MagicDNS 与自定义域名 / 自定义 CIDR](#42-magicdns-与自定义域名--自定义-cidr)
-   - [4.3 全网拓扑控制台（hypha-console）](#43-全网拓扑控制台hypha-console)
+   - [4.3 Hypha 桌面主界面](#43-hypha-桌面主界面)
    - [4.4 离线根 CA 与设备吊销（hypha-ca）](#44-离线根-ca-与设备吊销hypha-ca)
 5. [配置文件 `node.toml` 参考](#5-配置文件-nodetoml-参考)
 6. [命令行速查表](#6-命令行速查表)
@@ -38,18 +38,17 @@
 
 | 组件 | 作用 | 运行场景 |
 |---|---|---|
-| `hyphad` | 极简无头后台引擎（TUN 数据面 + Gossip/Dijkstra + MagicDNS + JSON API） | 服务器、NAS、桌面端后台服务 |
+| `hyphad` | 极简无头后台引擎（TUN 数据面 + Gossip/Dijkstra + MagicDNS + 本机 IPC） | 服务器、NAS、桌面端后台服务 |
 | `hypha` | 命令行工具（初始化网络、入网、邀请、状态/路由/Ping、系统服务安装） | 运维与 CLI 控制 |
-| `hypha-tray` | 纯 Rust 原生系统托盘 / 菜单栏应用（macOS `Hypha.app` / Windows `hypha-tray.exe`） | macOS / Windows 桌面用户 |
-| `hypha-console` | 独立 Web 全网管理控制台（4 套炫酷主题、任意视角拓扑、N×N 矩阵、跨节点 Ping） | 任意节点或浏览器单文件打开 |
+| `hypha-tray` | 原生托盘、桌面主界面、首次入网窗口 | macOS / Windows / Linux 桌面 |
 | `hypha-ca` | 离线根 CA 工具（剥离公网私钥、离线签发节点配置、全网 CRL 吊销） | 高安全零特权部署 |
 
 ```text
-  [macOS Hypha.app / Windows hypha-tray] ──本地 IPC──▶ [hyphad 后台系统服务 (TUN + Noise)]
+  [Hypha 原生托盘 / 主界面] ──本机 IPC──▶ [hyphad 后台系统服务 (TUN + Noise)]
                                                                  │
                                                       UDP/IPv6 + TCP 回退
                                                                  ▼
-  [Web 控制台 hypha-console] ──JSON API──▶ [任意 Mesh 接入点节点 (如 ECS / Unraid)]
+                                                       [其他 Mesh 节点]
 ```
 
 ---
@@ -70,18 +69,16 @@ sudo hypha --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
   --relay --public <你的公网IP>:51820
 ```
 
-### 第 2 步：启动首台服务器后台服务与 Web 控制台
+### 第 2 步：启动首台服务器后台服务
 ```bash
-# 注册开机自启后台服务（监听 VPN 私网 JSON API 与 MagicDNS 53 端口）
+# 注册开机自启后台服务（监听 MagicDNS 53 端口）
 sudo hypha --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
-  service install --api-listen 100.64.0.1:8081 --dns-listen 100.64.0.1:53 --accept-routes
+  service install --dns-listen 100.64.0.1:53 --accept-routes
 
-# （可选）启动独立全网拓扑控制台（仅监听在 VPN 私网，不暴露公网）
-hypha-console --listen 100.64.0.1:8080 --endpoint http://100.64.0.1:8081
 ```
 
 ### 第 3 步：生成一次性邀请码
-在控制台右侧表单点击生成，或在服务器终端执行：
+在持有 CA 的桌面节点选择「设备 → 邀请设备」，或在服务器终端执行：
 ```bash
 # 普通设备（如 mac / win / unraid）
 hypha --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
@@ -105,21 +102,11 @@ hypha --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
 
 ### 3.1 macOS（`Hypha.app` 菜单栏客户端）
 
-产物位置：`dist/Hypha.app`（Apple Silicon 和 Intel 通用，含 `hypha-tray`、`hyphad`、`hypha`）。正式发布包走 Developer ID 签名与公证流程。
+产物位置：`dist/Hypha.app`（macOS 12.3 及以上，Apple Silicon 和 Intel 通用，含 `hypha-tray`、`hyphad`、`hypha`）。正式发布包走 Developer ID 签名与公证流程。
 
-1. **零命令行首次启用**：
-   - 双击打开 `Hypha.app`（不会占用 Dock 栏，仅常驻右上角菜单栏）。
-   - **新设备**：自动弹出输入框，粘贴 `hypha1_...` 或 `hypha2_...` 邀请码（也支持整条 `hypha join ...` 命令）→ 确认一次系统密码/指纹授权 → 自动安装开机系统服务、配置 `/etc/resolver/<域名>` 分流 DNS 并开启托盘开机自启。
-   - **已有配置**：直接弹窗提示「立即安装并连接」，授权一次即可。
-2. **图标状态含义**：
-   - **绿芯图标**：已连接且存在直连（Direct）链路
-   - **橙芯图标**：已连接，当前全部经中继转发（Relay）
-   - **灰芯图标**：隧道未启用，包括手动断开或后台服务未运行。服务安装完成后，托盘会等待守护进程报告隧道已就绪。MagicDNS 失败时菜单会单独显示。
-3. **托盘常用功能**：
-   - **一键连接 / 断开**（无需重新输密码，断开时自动清理已安装的远端局域网路由）
-   - **我的设备**：显示每个节点实时状态（`🟢 Direct` / `🟡 Relay` + 延迟），**点击任意设备直接复制虚拟 IP**
-   - **局域网子网路由**：一键勾选/取消「接收远端局域网路由（Accept Routes）」，实时生效并自动保存
-   - **打开全网拓扑控制台**：直接唤起本地内置 4 主题控制台页面
+1. 双击 `Hypha.app`。尚未入网时，首次启动会打开独立入网窗，也可以从菜单栏手动打开。粘贴 `hypha1_…`、`hypha2_…` 或完整 `hypha join` 命令，即可本地查看网络、虚拟 IP、有效期和 TCP 回退信息。已有离线签发的 `node.toml` 可直接导入。
+2. 确认一次管理员授权后，桌面端会依次写入配置、启动后台服务并检查 TUN 与 MagicDNS。授权取消时可用保存的 `node.toml` 重试。若域名分流失败，入网窗会显示隧道状态，本机仍可用 IP 访问。
+3. 菜单栏图标显示直连、中继或出口、异常、连接中以及离线五种状态。托盘可暂停或恢复、复制地址、切换出口与子网路由。通过「打开 Hypha 主界面」管理其他功能，通过「设置与安全」启用登录自启。
 
 > **配置路径**：macOS 图形客户端默认使用 `~/Library/Application Support/hypha/node.toml`（CLI 手动指定时亦可用 `~/.config/hypha/node.toml`），系统后台日志位于 `/var/log/hypha.log`。
 
@@ -127,19 +114,19 @@ hypha --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
 
 ### 3.2 Windows（`hypha-tray.exe` 系统托盘客户端）
 
-产物位置：`dist/hypha-windows-x64.zip`（含 `hypha-tray.exe`、`hyphad.exe`、`hypha.exe`、`hypha-console.exe`、`hypha-ca.exe`、`wintun.dll`、`hypha-console.html`）。
+将 `dist/hypha-windows-x64.zip` 解压到固定目录，保持 `hypha-tray.exe`、`hyphad.exe`、`hypha.exe` 与 64 位 `wintun.dll` 同目录。桌面窗口需要 Microsoft Edge WebView2 Runtime。
 
-1. 将压缩包解压到固定目录（例如 `C:\hypha\`，**请保持 `wintun.dll` 与可执行文件在同一目录**）。
-2. 直接双击 **`hypha-tray.exe`**（无黑色命令行窗口，静默常驻右下角托盘）：
-   - 首次运行自动弹出邀请码输入框（如未入网）与 1 次 Windows UAC 权限确认；
-   - 自动注册 `SYSTEM` 权限开机后台任务 `HyphaDaemon`，自动绑定本机虚拟 IP 的 `53` 端口并添加 Windows 原生 NRPT 域名分流规则（`.hypha`），自动加入登录开机自启。
-3. 之后日常使用与 macOS 一致：右键/左键点击托盘图标即可开关 VPN、一键复制节点 IP、勾选远端局域网路由、打开全网控制台。
+1. 双击 `hypha-tray.exe`，在独立入网窗中粘贴邀请码或导入签发配置。
+2. 确认一次 UAC 后，安装器注册 `HyphaDaemon` 后台任务，配置虚拟 IP 的 MagicDNS 监听与 Windows NRPT 分流规则。桌面和新后台之间使用本机命名管道。升级后旧桌面/CLI 用户需要更新客户端才能连接命名管道。
+3. 从系统托盘进入主界面，或在「设置与安全」开启托盘登录自启、查看运行日志与复制诊断包。
 
 > **如需命令行卸载 Windows 后台服务**：管理员 PowerShell 执行 `C:\hypha\hypha.exe service uninstall`（自动停止任务并清理 NRPT 规则）。
 
 ---
 
 ### 3.3 Linux 服务器 / 第二个公网中继节点
+
+Linux 桌面需要 GTK 3、WebKitGTK 4.1、AppIndicator 或 Ayatana AppIndicator 和 `pkexec` 授权代理。安装到固定位置后运行 `hypha-tray --open`。系统托盘依赖桌面环境提供状态图标支持。MagicDNS 的系统解析可由 systemd-resolved 或本机 DNS 配置分流，入网窗会检查当前系统的实际解析结果。
 
 将编译好的 `hyphad` 与 `hypha`（或 `dist/hypha-unraid` 里的静态 `musl` 版）放到 `/usr/local/bin/` 并赋予执行权限：
 
@@ -154,7 +141,7 @@ sudo sed -i 's|^public_endpoints = \[\]|public_endpoints = ["<公网IP>:51820"]|
 
 # 4) 安装并启动 systemd 服务（把 <本机虚拟IP> 替换为如 100.64.0.4）
 sudo hypha --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
-  service install --api-listen <本机虚拟IP>:8081 --dns-listen <本机虚拟IP>:53 --accept-routes
+  service install --dns-listen <本机虚拟IP>:53 --accept-routes
 ```
 
 加入第二个公网节点后：
@@ -221,7 +208,7 @@ ssh root@<Unraid局域网IP> 'bash /tmp/hypha-unraid/install-unraid.sh'
 - **Linux / ECS**：通过 `systemd-resolved` 将 `~<域名>` 分流至本机虚拟 IP `:53`
 - **RouterOS 路由器（全家无感）**：`IP → DNS → Static` 添加正则 `.*\.hypha$` 转发至 `100.64.0.1`（或 Unraid 虚拟 IP）。
 
-直接即可使用：`ping ecs.hypha`、`ssh root@unraid.hypha`、浏览器打开 `http://ecs.hypha:8080`。
+直接即可使用：`ping ecs.hypha`、`ssh root@unraid.hypha`。
 
 #### 2. 自定义域名后缀与局域网设备别名
 修改各节点 `node.toml` 即可（无需重签证书，改完重启服务或重跑 `service install` 自动刷新系统分流规则）：
@@ -251,16 +238,14 @@ dns:
 
 ---
 
-### 4.3 全网拓扑控制台（`hypha-console`）
+### 4.3 Hypha 桌面主界面
 
-- **访问方式**：
-  1. 点击托盘菜单 **「🌐 打开全网拓扑控制台」**；
-  2. 或直接访问已部署的控制台地址（如 `http://100.64.0.1:8080` / `http://ecs.hypha:8080`）；
-  3. 或直接用浏览器打开纯静态单文件 `dist/hypha-console.html`（支持通过 `?ap=http://100.64.0.1:8081` 或页面右上角指定多个接入点，逗号分隔自动主备容灾）。
-- **核心能力**：
-  - **4 套主题一键切换**：赛博菌丝（Cyber）、极光玻璃（Aurora）、黑客终端（Matrix）、极简白瓷（Porcelain），自动持久化记忆。
-  - **任意节点视角切换**：点击顶部节点标签或拓扑图节点，切换从任意设备视角查看直连/中继状态、延迟、Dijkstra 路由表与子网路由表。
-  - **全网 N × N 连通性矩阵 + 跨节点实测 Ping**：点击「加载矩阵」查看全网快照，可手动刷新。点击可达的节点对会从起点节点发出探测，返回实测 RTT 和路径。页面平时每 2 秒更新摘要；较旧的接入点会回退到兼容接口。
+在托盘选择「打开 Hypha 主界面」。桌面程序通过 `hypha.sock` 与本机后台通信，Windows 使用由相同路径派生的本机命名管道。
+
+- **设备**显示本机 MagicDNS、虚拟 IP、CA 状态和设备连接方式、延迟及累计流量。设备行上的 Ping 会在底部显示结果。CA 节点可生成邀请码或复制 CLI 入网命令。
+- **路由与出口**可热切换全局出口和 `accept-routes`，查看远端子网并编辑本机通告。全局出口启用时会显示关闭按钮。
+- **拓扑与诊断**可从下拉框或拓扑节点切换视角，查看连线和 Dijkstra 路径。全网矩阵由用户按需加载，点击可达单元格可从行设备发起实测 Ping。
+- **设置与安全**可管理登录自启和托盘复制偏好，导入 CA 签名 ACL 文件、查看后台日志和复制诊断包。切换网络会先把当前配置备份为 `node.toml.bak`。
 
 ---
 
@@ -277,10 +262,10 @@ hypha-ca issue --ca ca.toml --name ipad --ip 100.64.0.9 \
   --bootstrap-node /etc/hypha/node.toml --bootstrap-addr 8.138.205.144:51820 \
   --out ipad.toml
 
-# 3) 生成签名吊销列表 CRL（seq 每次吊销需严格递增），并通过任意接入点全网 Gossip 实时踢除
+# 3) 生成签名吊销列表 CRL（seq 每次吊销需严格递增），并提交到显式启用旧管理 API 的可信节点，之后经 Gossip 传播
 hypha-ca revoke --ca ca.toml --seq 2 --node-id 12cf23a7
 curl -X POST -H "Content-Type: application/json" \
-  -d '{"crl_b64":"<上一步输出的Base64>"}' http://100.64.0.1:8081/api/crl
+  -d '{"crl_b64":"<上一步输出的Base64>"}' http://<管理地址>/api/crl
 ```
 
 ---
@@ -385,7 +370,7 @@ hyphad --config <node.toml> --socket <hypha.sock> \
 cargo test --workspace --locked
 cargo test --locked --manifest-path bins/hypha-tray/Cargo.toml
 
-# 编译本机 Release 套件（hyphad / hypha / hypha-console / hypha-ca）
+# 编译本机 Release 套件（hyphad / hypha / hypha-ca）
 cargo build --release --workspace
 
 # 编译桌面托盘客户端（macOS / Windows / Linux 桌面）
@@ -414,6 +399,8 @@ bash packaging/macos/build_app.sh
 
 脚本为三个可执行文件合并 arm64 和 x86_64 架构，并校验应用签名。默认使用本地临时签名。正式发布时设置 `HYPHA_SIGNING_IDENTITY` 为钥匙串中的 Developer ID Application 身份，设置 `HYPHA_NOTARY_PROFILE` 为 `notarytool` 凭证配置名称。脚本会提交公证、附加公证票据，并用 Gatekeeper 校验。发布前在干净的 macOS 环境中验证首次入网、系统授权、DNS 和卸载。
 
+在 Windows x64 上运行 `./packaging/windows/build_zip.ps1` 可构建发布 ZIP。脚本会校验随包分发的 Wintun 下载 SHA-256。后台任务把日志写入 `node.toml` 同目录的 `hyphad.log`。
+
 升级已有的系统服务后，重新执行原来的 `service install` 命令，并保留所用的配置路径、IPC 和监听选项。新版安装器会把路由设置写进 `node.toml`，后续 `hypha set` 和托盘更改可以在重启后继续生效。Windows 和 Linux 的实际系统服务及路由安装需要在对应系统上验证。
 
-已有的 HTTP 客户端可以继续使用 `/api/mesh`。控制台使用 `/api/mesh/summary` 更新日常视图，并在用户请求时读取 `/api/mesh/matrix`。`/health` 的 `ok` 表示守护进程的 HTTP 端点可用，`tunnel_ready`、`dns_addr`、`dns_error` 和 `degraded` 可用于监控各组件。
+`hyphad` 和 `hypha service install` 默认关闭旧 JSON 管理 API。现有集成可显式传入 `--api-listen <管理地址>` 继续使用 `/api/mesh`、`/api/mesh/summary`、`/api/mesh/matrix`、`/api/crl` 和 `/health` 等 API。`/health` 的 `tunnel_ready`、`dns_addr`、`dns_error` 和 `degraded` 可用于监控。迁移已有服务时，重新安装服务并省略 `--api-listen` 即可去掉旧监听。Unraid 插件通过本机 CLI 读取后台状态。

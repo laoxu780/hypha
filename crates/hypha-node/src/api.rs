@@ -1,5 +1,4 @@
-use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -9,107 +8,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::acl::AclStatusSnapshot;
 use crate::engine::HyphaNodeHandle;
-use crate::state::TrafficSample;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct MeshNodeView {
-    pub id: u32,
-    pub id_hex: String,
-    pub name: String,
-    pub virtual_ip: Ipv4Addr,
-    pub is_view: bool,
-    pub is_relay: bool,
-    pub is_exit_node: bool,
-    pub online: bool,
-    pub direct: bool,
-    pub direct_addr: Option<SocketAddr>,
-    pub endpoints: Vec<SocketAddr>,
-    pub capabilities: Vec<String>,
-    pub advertised_routes: Vec<String>,
-    pub rtt_ms: Option<u32>,
-    pub path: Vec<String>,
-    pub last_seen_secs_ago: u64,
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
-}
+pub use hypha_protocol::{
+    MatrixCell, MeshEdgeView, MeshNodeView, MeshRouteView, MeshSnapshot, MeshSubnetRouteView,
+};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct MeshEdgeView {
-    pub from_id: u32,
-    pub to_id: u32,
-    pub from_name: String,
-    pub to_name: String,
-    pub rtt_ms: u32,
-    pub direct: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MeshRouteView {
-    pub dst_name: String,
-    pub dst_ip: Ipv4Addr,
-    pub next_hop_name: String,
-    pub direct: bool,
-    pub rtt_ms: u32,
-    pub cost_ms: u32,
-    pub path: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MeshSubnetRouteView {
-    pub cidr: String,
-    pub gateway_name: String,
-    pub gateway_ip: Ipv4Addr,
-    pub direct: bool,
-    pub rtt_ms: u32,
-    pub cost_ms: u32,
-    pub path: Vec<String>,
-}
-
-/// Pairwise connectivity matrix cell for any ordered pair `(from -> to)` in the mesh.
-#[derive(Debug, Clone, Serialize)]
-pub struct MatrixCell {
-    pub from_id: u32,
-    pub to_id: u32,
-    pub from_name: String,
-    pub to_name: String,
-    pub online: bool,
-    pub direct: bool,
-    pub rtt_ms: Option<u32>,
-    pub path: Vec<String>,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MeshSnapshot {
-    pub network_name: String,
-    pub cidr: String,
-    pub dns_domain: String,
-    pub access_point_name: String,
-    pub access_point_ip: Ipv4Addr,
-    pub view_id: u32,
-    pub view_name: String,
-    pub view_ip: Ipv4Addr,
-    pub can_invite: bool,
-    pub listen_addr: SocketAddr,
-    pub listen_v6_addr: Option<SocketAddr>,
-    pub external_addr: Option<SocketAddr>,
-    pub uptime_secs: u64,
-    pub active_exit_node: Option<String>,
-    pub total_rx_bytes: u64,
-    pub total_tx_bytes: u64,
-    pub total_rx_bps: u64,
-    pub total_tx_bps: u64,
-    pub traffic_history: Vec<TrafficSample>,
-    pub nodes: Vec<MeshNodeView>,
-    pub edges: Vec<MeshEdgeView>,
-    pub routes: Vec<MeshRouteView>,
-    pub subnet_routes: Vec<MeshSubnetRouteView>,
-    pub matrix: Vec<MatrixCell>,
-    pub acl: AclStatusSnapshot,
+#[derive(Serialize)]
+struct LegacyMeshSnapshot<'a> {
+    access_point_name: &'a str,
+    access_point_ip: Ipv4Addr,
+    #[serde(flatten)]
+    snapshot: &'a MeshSnapshot,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,80 +61,7 @@ struct ApiAclReq {
     policy_b64: String,
 }
 
-pub(crate) fn infer_capabilities(is_relay: bool, endpoints: &[SocketAddr]) -> Vec<String> {
-    let mut caps = Vec::new();
-    if is_relay {
-        caps.push("Relay".into());
-    }
-    let mut public_v4_ips: Vec<Ipv4Addr> = Vec::new();
-    let mut has_lan_v4 = false;
-    let mut has_global_v6 = false;
-
-    for ep in endpoints {
-        match ep.ip() {
-            IpAddr::V4(v4) => {
-                if v4.is_private() {
-                    has_lan_v4 = true;
-                } else if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
-                    if !public_v4_ips.contains(&v4) {
-                        public_v4_ips.push(v4);
-                    }
-                }
-            }
-            IpAddr::V6(v6) => {
-                if (v6.segments()[0] & 0xE000) == 0x2000 {
-                    has_global_v6 = true;
-                }
-            }
-        }
-    }
-
-    if has_global_v6 {
-        caps.push("IPv6".into());
-    }
-    if has_lan_v4 {
-        caps.push("LAN".into());
-    }
-    if public_v4_ips.len() > 1 {
-        caps.push("Multi-NAT".into());
-    } else if public_v4_ips.len() == 1 && !is_relay {
-        caps.push("IPv4-NAT".into());
-    }
-    caps
-}
-
-pub(crate) fn diagnose_pair_reason(
-    online: bool,
-    direct: bool,
-    path: &[String],
-    from_caps: &[String],
-    to_caps: &[String],
-) -> String {
-    if !online {
-        return "节点当前离线或路由不可达".into();
-    }
-    if direct {
-        return "已建立端到端 Direct P2P 直连".into();
-    }
-    let via = if path.len() > 2 {
-        path[1..path.len() - 1].join(" -> ")
-    } else {
-        "中继节点".into()
-    };
-    let multi_nat =
-        from_caps.iter().any(|c| c == "Multi-NAT") || to_caps.iter().any(|c| c == "Multi-NAT");
-    let both_v6 = from_caps.iter().any(|c| c == "IPv6") && to_caps.iter().any(|c| c == "IPv6");
-    if multi_nat {
-        format!("检测到多出口/对称 NAT，已自动经由 {via} 端到端加密中继")
-    } else if !both_v6 {
-        format!("双端 NAT 受限且无双端公网 IPv6，已自动经由 {via} 端到端加密中继")
-    } else {
-        format!("正在后台打洞尝试直连，当前经由 {via} 端到端加密中继")
-    }
-}
-
-/// Pure headless JSON Access Point HTTP server decoupled from any Web frontend.
-/// Consumed by `hypha-console`, `hypha` CLI, or any custom external monitoring/management tool.
+/// Optional HTTP management API retained for existing integrations.
 pub struct ApiServer {
     listener: TcpListener,
     handle: HyphaNodeHandle,
@@ -387,7 +224,11 @@ async fn handle_api_connection(
         }
         ("GET", "/api/mesh") => {
             let snap = handle.mesh_snapshot(from_param.as_deref()).await;
-            let json = serde_json::to_vec(&snap)?;
+            let json = serde_json::to_vec(&LegacyMeshSnapshot {
+                access_point_name: &snap.local_name,
+                access_point_ip: snap.local_ip,
+                snapshot: &snap,
+            })?;
             write_response(
                 &mut stream,
                 "200 OK",
@@ -398,7 +239,11 @@ async fn handle_api_connection(
         }
         ("GET", "/api/mesh/summary") => {
             let snap = handle.mesh_summary(from_param.as_deref()).await;
-            let json = serde_json::to_vec(&snap)?;
+            let json = serde_json::to_vec(&LegacyMeshSnapshot {
+                access_point_name: &snap.local_name,
+                access_point_ip: snap.local_ip,
+                snapshot: &snap,
+            })?;
             write_response(
                 &mut stream,
                 "200 OK",
@@ -646,7 +491,7 @@ async fn handle_api_connection(
             }
         },
         _ => {
-            let msg = br#"{"error":"Not Found (this is a headless Hypha Access Point API; open hypha-console to view the Web UI)"}"#;
+            let msg = br#"{"error":"Not Found"}"#;
             write_response(&mut stream, "404 Not Found", "application/json", msg).await?;
         }
     }
@@ -684,31 +529,4 @@ async fn write_response(
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await
-}
-
-pub(crate) fn push_edge_dedup(
-    edges: &mut Vec<MeshEdgeView>,
-    seen: &mut HashSet<(u32, u32)>,
-    from_id: u32,
-    to_id: u32,
-    from_name: String,
-    to_name: String,
-    rtt_ms: u32,
-    direct: bool,
-) {
-    let key = if from_id < to_id {
-        (from_id, to_id)
-    } else {
-        (to_id, from_id)
-    };
-    if seen.insert(key) {
-        edges.push(MeshEdgeView {
-            from_id,
-            to_id,
-            from_name,
-            to_name,
-            rtt_ms,
-            direct,
-        });
-    }
 }

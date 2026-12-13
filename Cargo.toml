@@ -11,7 +11,6 @@ members = [
     "crates/hypha-node",
     "bins/hypha",
     "bins/hyphad",
-    "bins/hypha-console",
     "bins/hypha-ca",
 ]
 exclude = [

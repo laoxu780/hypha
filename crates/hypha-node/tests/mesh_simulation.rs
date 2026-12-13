@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hypha_node::{
-    build_test_ipv4_packet, encode_cert_b64, perform_join, BootstrapPeerConfig, HyphaNode,
-    MockTunDevice, NodeConfig, NodeOptions, TunDevice, DEFAULT_CIDR,
+    build_test_ipv4_packet, encode_cert_b64, perform_join, send_control_request,
+    BootstrapPeerConfig, HyphaNode, MockTunDevice, NodeConfig, NodeOptions, TunDevice,
+    DEFAULT_CIDR,
 };
-use hypha_protocol::InviteToken;
+use hypha_protocol::{ControlRequest, ControlResponse, InviteToken};
 use hypha_transport::{NatBehavior, SimNetwork, Transport};
 use tokio::net::UdpSocket;
 
@@ -42,6 +43,8 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
     net.set_link_blocked(alice_addr, bob_addr, true);
 
     let relay_tr: Arc<dyn Transport> = net.add_node(relay_addr, NatBehavior::Public);
+    let control = tempfile::tempdir().unwrap();
+    let socket = control.path().join("hypha.sock");
     let relay_cfg = NodeConfig::init_network(
         "testmesh".into(),
         "relay".into(),
@@ -49,7 +52,7 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
         relay_addr,
         vec![relay_addr],
         true,
-        None,
+        Some(socket.clone()),
     )
     .unwrap();
     let ca_secret = relay_cfg.ca_secret().unwrap().unwrap();
@@ -150,21 +153,90 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
             .expect("alice tun closed");
     assert_eq!(received_at_alice, msg_ba);
 
-    // 5. Verify host-agnostic RemotePing RPC (ask `relay` to execute a real Ping FROM `alice` TO `bob`!)
-    let remote_res = relay_node
-        .ping_from(Some("alice"), "bob", 2)
-        .await
-        .expect("remote ping alice -> bob should succeed");
+    // Ask the relay over local IPC to execute a real ping from Alice to Bob.
+    let ControlResponse::RemotePing {
+        from,
+        to,
+        results: remote_res,
+    } = send_control_request(
+        &socket,
+        &ControlRequest::RemotePing {
+            from: "alice".into(),
+            to: bob_ip.to_string(),
+            count: 2,
+        },
+    )
+    .await
+    .expect("remote ping alice -> bob should succeed")
+    else {
+        panic!("expected RemotePing")
+    };
+    assert_eq!(from, "alice");
+    assert_eq!(to, bob_ip.to_string());
     assert_eq!(remote_res.len(), 2);
     assert!(remote_res[0].rtt_ms.is_some());
     assert!(remote_res[0].via_relay);
     assert_eq!(remote_res[0].path, vec!["alice", "relay", "bob"]);
 
-    // 6. Verify full N×N connectivity matrix in mesh_snapshot from Alice's perspective
-    let snap = relay_node.mesh_snapshot(Some("alice")).await;
+    let ControlResponse::MeshSnapshot(snap) = send_control_request(
+        &socket,
+        &ControlRequest::MeshSnapshot {
+            from: Some(alice_ip.to_string()),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected MeshSnapshot")
+    };
     assert_eq!(snap.view_name, "alice");
-    assert_eq!(snap.matrix.len(), 6); // 3 nodes => 3*2 directed pairs
-    let cell_ab = snap
+    assert_eq!(snap.local_name, "relay");
+    assert!(snap.can_invite);
+    assert!(snap.matrix.is_empty());
+    assert_eq!(snap.nodes.len(), 3);
+    assert!(snap
+        .nodes
+        .iter()
+        .any(|node| node.is_relay && node.capabilities.iter().any(|tag| tag == "Relay")));
+    assert!(snap
+        .edges
+        .iter()
+        .any(|edge| edge.direct && [edge.from_id, edge.to_id].contains(&alice_id)));
+    let route = snap
+        .routes
+        .iter()
+        .find(|route| route.dst_ip == bob_ip)
+        .unwrap();
+    assert_eq!(route.path, vec!["alice", "relay", "bob"]);
+    assert!(matches!(
+        send_control_request(
+            &socket,
+            &ControlRequest::MeshSnapshot {
+                from: Some("missing".into())
+            }
+        )
+        .await
+        .unwrap(),
+        ControlResponse::Error { .. }
+    ));
+
+    let ControlResponse::MeshMatrix(matrix) =
+        send_control_request(&socket, &ControlRequest::MeshMatrix)
+            .await
+            .unwrap()
+    else {
+        panic!("expected MeshMatrix")
+    };
+    assert_eq!(matrix.nodes.len(), 3);
+    assert_eq!(matrix.matrix.len(), 9);
+    assert_eq!(
+        matrix
+            .matrix
+            .iter()
+            .filter(|cell| cell.from_id == cell.to_id && cell.rtt_ms == Some(0))
+            .count(),
+        3
+    );
+    let cell_ab = matrix
         .matrix
         .iter()
         .find(|c| c.from_name == "alice" && c.to_name == "bob")
