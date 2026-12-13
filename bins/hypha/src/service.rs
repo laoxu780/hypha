@@ -1,10 +1,33 @@
-use std::net::SocketAddr;
+use std::fs;
 #[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
-use std::process::Command;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(all(unix, test, not(target_os = "linux")))]
+#[allow(dead_code)]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(windows, test))]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(windows)]
+use windows as platform;
+
+#[cfg(windows)]
+pub use platform::configure_dns;
+pub use platform::service_status;
 
 #[cfg(target_os = "macos")]
 pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
@@ -17,59 +40,160 @@ pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn reconcile_resolvers(dir: &std::path::Path, target: Option<(&str, SocketAddr)>) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-
-    const MARKER: &str = "# Managed by Hypha Mesh VPN";
-    let managed = |text: &str| text.lines().next() == Some(MARKER);
     if let Some((domain, address)) = target {
-        std::fs::create_dir_all(dir)?;
-        let destination = dir.join(domain);
-        match std::fs::symlink_metadata(&destination) {
-            Ok(metadata) => anyhow::ensure!(
-                metadata.is_file() && managed(&std::fs::read_to_string(&destination)?),
-                "user resolver already exists at {}",
-                destination.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
-        let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-        writeln!(
-            temporary,
-            "{MARKER}\nnameserver {}\nport {}",
+        let contents = format!(
+            "{RESOLVER_MARKER}\nnameserver {}\nport {}\n",
             address.ip(),
             address.port()
-        )?;
-        temporary
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(destination)?;
+        );
+        write_resolver(dir, domain, contents.as_bytes())?;
     }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if Some(entry.file_name().as_os_str())
-            == target.map(|(domain, _)| std::ffi::OsStr::new(domain))
-        {
-            continue;
-        }
-        if entry.file_type()?.is_file()
-            && std::fs::read_to_string(entry.path()).is_ok_and(|text| managed(&text))
-        {
-            std::fs::remove_file(entry.path())?;
+    for (domain, _) in managed_resolvers(dir)? {
+        if Some(domain.as_str()) != target.map(|(domain, _)| domain) {
+            fs::remove_file(dir.join(domain))?;
         }
     }
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+const RESOLVER_MARKER: &str = "# Managed by Hypha Mesh VPN";
+
+#[cfg(target_os = "macos")]
+fn is_managed_resolver(contents: &[u8]) -> bool {
+    contents.split(|byte| *byte == b'\n').next() == Some(RESOLVER_MARKER.as_bytes())
+}
+
+#[cfg(target_os = "macos")]
+fn managed_resolvers(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let mut managed = vec![];
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let bytes = fs::read(entry.path())?;
+            if is_managed_resolver(&bytes) {
+                managed.push((
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("invalid managed resolver name"))?,
+                    bytes,
+                ));
+            }
+        }
+    }
+    managed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(managed)
+}
+
+#[cfg(target_os = "macos")]
+fn write_resolver(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    ensure!(
+        Path::new(name)
+            .file_name()
+            .is_some_and(|value| value == name),
+        "invalid resolver file name"
+    );
+    fs::create_dir_all(dir)?;
+    let destination = dir.join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file() && is_managed_resolver(&fs::read(&destination)?),
+                "user resolver already exists at {}",
+                destination.display()
+            );
+            return write_definition(&destination, bytes, 0o644);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(bytes)?;
+    temporary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(&destination).with_context(|| {
+        format!(
+            "could not create managed resolver at {}",
+            destination.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn restore_resolvers(dir: &Path, snapshot: &[(String, Vec<u8>)]) -> Result<()> {
+    for (name, contents) in snapshot {
+        write_resolver(dir, name, contents)?;
+    }
+    for (name, _) in managed_resolvers(dir)? {
+        if !snapshot.iter().any(|(old, _)| *old == name) {
+            fs::remove_file(dir.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct DnsSnapshot {
+    #[cfg(target_os = "macos")]
+    resolvers: Vec<(String, Vec<u8>)>,
+    #[cfg(windows)]
+    rules: Vec<windows::NrptRule>,
+}
+
+impl DnsSnapshot {
+    pub(crate) fn capture() -> Result<Self> {
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            resolvers: managed_resolvers(Path::new("/etc/resolver"))?,
+            #[cfg(windows)]
+            rules: windows::nrpt_rules()?,
+        })
+    }
+
+    pub(crate) fn restore(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        return restore_resolvers(Path::new("/etc/resolver"), &self.resolvers);
+        #[cfg(windows)]
+        return windows::restore_nrpt_rules(&self.rules);
+        #[cfg(target_os = "linux")]
+        Ok(())
+    }
+}
+
+pub(crate) fn activate_dns(params: &ServiceInstallParams, ready: bool) -> Result<()> {
+    finish_dns(ready, || configure_dns(params), clear_dns)
+}
+
+fn finish_dns(
+    ready: bool,
+    configure: impl FnOnce() -> Result<()>,
+    clear: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if ready {
+        match configure() {
+            Ok(()) => return Ok(()),
+            Err(error) => eprintln!("Tunnel ready. MagicDNS resolver setup failed: {error:#}"),
+        }
+    }
+    clear().context("could not remove the previous Hypha MagicDNS resolver")
+}
+
 #[cfg(target_os = "linux")]
-pub fn configure_dns(_: &ServiceInstallParams) -> Result<()> {
+pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
+    if let Some(address) = params.dns_listen {
+        println!("MagicDNS: *.{} -> {address}", params.dns_domain);
+    }
     Ok(())
 }
 
@@ -120,447 +244,389 @@ fn build_daemon_args(p: &ServiceInstallParams) -> Vec<String> {
     args
 }
 
-#[cfg(target_os = "macos")]
-const MACOS_PLIST_PATH: &str = "/Library/LaunchDaemons/io.hypha.daemon.plist";
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Definition {
+    raw: Vec<u8>,
+    command: Vec<String>,
+    #[serde(default)]
+    security: String,
+}
 
-#[cfg(target_os = "macos")]
-pub fn install_service(params: &ServiceInstallParams) -> Result<()> {
-    // Install `hyphad` into `/usr/local/bin/hyphad` so macOS TCC never blocks launchd
-    // when the user launches `Hypha.app` from ~/Downloads, ~/Desktop, or ~/Documents.
-    let installed_bin = PathBuf::from("/usr/local/bin/hyphad");
-    std::fs::create_dir_all("/usr/local/bin")
-        .context("failed to create /usr/local/bin (run with administrator privileges)")?;
-    if params.hyphad_bin != installed_bin && params.hyphad_bin.exists() {
-        let _ = Command::new("launchctl")
-            .args(["bootout", "system", MACOS_PLIST_PATH])
-            .output();
-        std::fs::copy(&params.hyphad_bin, &installed_bin).with_context(|| {
-            format!(
-                "failed to copy {} to {}",
-                params.hyphad_bin.display(),
-                installed_bin.display()
-            )
-        })?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755));
-    }
-    let daemon_bin = if installed_bin.exists() {
-        installed_bin
-    } else {
-        params.hyphad_bin.clone()
-    };
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Registration {
+    definition: Option<Definition>,
+    loaded: bool,
+    enabled: bool,
+    #[serde(default)]
+    reload_pending: bool,
+    // An instance ID also detects a dependency or manager restart between observations.
+    instances: Vec<String>,
+}
 
-    let args = build_daemon_args(params);
-    let xml_escape = |value: &str| {
-        value
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
-    let mut prog_args = format!(
-        "        <string>{}</string>\n",
-        xml_escape(&daemon_bin.to_string_lossy())
-    );
-    for a in &args {
-        prog_args.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
+impl Registration {
+    fn matches_restored(&self, before: &Self) -> bool {
+        self.definition == before.definition
+            && self.loaded == before.loaded
+            && self.enabled == before.enabled
+            && !self.reload_pending
+            && self.instances.is_empty() == before.instances.is_empty()
     }
 
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>io.hypha.daemon</string>
-    <key>ProgramArguments</key>
-    <array>
-{prog_args}    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>/var/log/hypha.log</string>
-    <key>StandardErrorPath</key>
-    <string>/var/log/hypha.log</string>
-</dict>
-</plist>
-"#
-    );
-
-    // Unload previous daemon if present
-    let _ = Command::new("launchctl")
-        .args(["bootout", "system", MACOS_PLIST_PATH])
-        .output();
-
-    std::fs::write(MACOS_PLIST_PATH, plist).with_context(|| {
-        format!("failed to write {MACOS_PLIST_PATH} (run with `sudo hypha service install`)")
-    })?;
-
-    let status = Command::new("launchctl")
-        .args(["bootstrap", "system", MACOS_PLIST_PATH])
-        .status()
-        .context("failed to execute launchctl")?;
-    if !status.success() {
-        // Fallback for older macOS launchctl syntax
-        let fallback = Command::new("launchctl")
-            .args(["load", "-w", MACOS_PLIST_PATH])
-            .status()
-            .context("failed to execute launchctl load")?;
-        if !fallback.success() {
-            return Err(anyhow!(
-                "launchctl failed to load {MACOS_PLIST_PATH}; check `/var/log/hypha.log`"
-            ));
+    fn ensure_owner(&self, path: &Path) -> Result<()> {
+        ensure!(
+            !self.reload_pending,
+            "the system service definition requires a manager reload"
+        );
+        if let Some(definition) = &self.definition {
+            let owner = argument(&definition.command, "--config")
+                .map(Path::new)
+                .context("registered Hypha service has no explicit configuration path")?;
+            ensure!(
+                owner.is_absolute() && same_path(owner, path),
+                "registered Hypha service belongs to a different configuration: {}",
+                owner.display()
+            );
         }
+        Ok(())
     }
-
-    println!("Installed and started macOS LaunchDaemon: {MACOS_PLIST_PATH}");
-    println!("  Binary : {}", daemon_bin.display());
-    println!("  Config : {}", params.config_path.display());
-    println!("  Socket : {}", params.socket_path.display());
-    println!("  Logs   : /var/log/hypha.log");
-    println!("\nYou can now launch `hypha-tray` (or Hypha.app) as a normal user without sudo!");
-    Ok(())
 }
 
-#[cfg(target_os = "macos")]
-pub fn uninstall_service() -> Result<()> {
-    let _ = Command::new("launchctl")
-        .args(["bootout", "system", MACOS_PLIST_PATH])
-        .output();
-    if Path::new(MACOS_PLIST_PATH).exists() {
-        std::fs::remove_file(MACOS_PLIST_PATH).with_context(|| {
-            format!("failed to remove {MACOS_PLIST_PATH} (run with `sudo hypha service uninstall`)")
-        })?;
-    }
-    reconcile_resolvers(Path::new("/etc/resolver"), None)?;
-    println!("Uninstalled macOS LaunchDaemon: {MACOS_PLIST_PATH}");
-    Ok(())
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!((left.canonicalize(), right.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        || matches!((left.parent(), right.parent()), (Some(a), Some(b)) if left.file_name() == right.file_name()
+            && matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b))
 }
 
-#[cfg(target_os = "macos")]
-pub fn service_status() -> Result<()> {
-    let out = Command::new("launchctl")
-        .args(["print", "system/io.hypha.daemon"])
-        .output()
-        .context("failed to invoke launchctl")?;
-    if out.status.success() {
-        println!("Hypha macOS LaunchDaemon (io.hypha.daemon) is INSTALLED and LOADED.");
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("state =") || trimmed.starts_with("pid =") {
-                println!("  {trimmed}");
+fn argument<'a>(command: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut values = command
+        .iter()
+        .skip(1)
+        .enumerate()
+        .take_while(|(_, value)| *value != "--")
+        .filter_map(|(i, value)| {
+            if value == flag {
+                command.get(i + 2).map(String::as_str)
+            } else {
+                value.strip_prefix(flag)?.strip_prefix('=')
             }
-        }
-    } else {
-        println!("Hypha macOS LaunchDaemon (io.hypha.daemon) is NOT running.");
+        });
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Candidate {
+    marker: String,
+    command: Vec<String>,
+    raw: Vec<u8>,
+}
+
+impl Candidate {
+    fn matches(&self, definition: &Definition) -> bool {
+        definition.command == self.command
+            && String::from_utf8_lossy(&definition.raw).contains(&self.marker)
+            && (self.raw.is_empty() || definition.raw == self.raw)
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ServiceChange {
+    before: Registration,
+    candidate: Candidate,
+}
+
+impl ServiceChange {
+    pub(crate) fn previous_socket(&self) -> Option<PathBuf> {
+        Some(argument(&self.before.definition.as_ref()?.command, "--socket")?.into())
+    }
+
+    pub(crate) fn was_running(&self) -> bool {
+        !self.before.instances.is_empty()
+    }
+}
+
+trait ServiceManager {
+    fn observe(&self) -> Result<Registration>;
+    fn replace(&self, before: &Registration, candidate: &Candidate) -> Result<()>;
+    fn restore(&self, current: &Registration, before: &Registration) -> Result<()>;
+}
+
+fn apply(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
+    ensure!(
+        manager.observe()? == change.before,
+        "system service changed before replacement"
+    );
+    manager.replace(&change.before, &change.candidate)?;
+    let actual = manager.observe()?;
+    ensure!(
+        actual.loaded
+            && actual.enabled
+            && !actual.reload_pending
+            && actual
+                .definition
+                .as_ref()
+                .is_some_and(|definition| change.candidate.matches(definition)),
+        "system service did not register the expected definition"
+    );
     Ok(())
+}
+
+fn restore(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
+    let current = recovery_state(manager, change)?;
+    if current.matches_restored(&change.before) {
+        // The operation failed before any change, or the platform already restored it.
+        return Ok(());
+    }
+    manager.restore(&current, &change.before)?;
+    let restored = manager.observe()?;
+    ensure!(
+        restored.matches_restored(&change.before),
+        "system service recovery could not verify the original definition and running state"
+    );
+    Ok(())
+}
+
+fn recovery_state(manager: &impl ServiceManager, change: &ServiceChange) -> Result<Registration> {
+    let current = manager
+        .observe()
+        .context("system service replacement outcome is uncertain")?;
+    ensure!(
+        current.definition == change.before.definition
+            || current
+                .definition
+                .as_ref()
+                .is_some_and(|definition| change.candidate.matches(definition)),
+        "registered service does not match the original or this activation; recovery is pending"
+    );
+    Ok(current)
+}
+
+pub(crate) struct SystemService {
+    root: PathBuf,
+    _lock: fs::File,
+}
+
+impl SystemService {
+    pub(crate) fn lock() -> Result<Self> {
+        let root = platform::state_dir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+            match fs::DirBuilder::new().mode(0o700).create(&root) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => {
+                    return Err(error).context("cannot create system Hypha service state directory")
+                }
+            }
+            let metadata = fs::symlink_metadata(&root)?;
+            ensure!(
+                metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o077 == 0,
+                "unsafe system Hypha service state directory"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            fs::create_dir_all(&root)?;
+            let metadata = fs::symlink_metadata(&root)?;
+            ensure!(
+                metadata.is_dir() && metadata.file_attributes() & 0x400 == 0,
+                "unsafe system Hypha service state directory"
+            );
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("lock"))?;
+        lock.try_lock()
+            .context("another system service operation is in progress")?;
+        Ok(Self { root, _lock: lock })
+    }
+
+    pub(crate) fn journal(&self) -> PathBuf {
+        self.root.join("activation.json")
+    }
+
+    pub(crate) fn ensure_idle(&self) -> Result<()> {
+        ensure!(
+            !self.journal().try_exists()?,
+            "a desktop service activation still needs recovery"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_owner(&self, path: &Path) -> Result<()> {
+        platform::manager().observe()?.ensure_owner(path)
+    }
+
+    pub(crate) fn prepare(&self, params: &ServiceInstallParams) -> Result<ServiceChange> {
+        let before = platform::manager().observe()?;
+        before.ensure_owner(&params.config_path)?;
+        let marker = format!("Hypha activation {:032x}", rand::random::<u128>());
+        let candidate = platform::candidate(&self.root, params, marker)?;
+        Ok(ServiceChange { before, candidate })
+    }
+
+    pub(crate) fn apply(&self, change: &ServiceChange) -> Result<()> {
+        apply(&platform::manager(), change)
+    }
+
+    pub(crate) fn restore(&self, change: &ServiceChange) -> Result<()> {
+        restore(&platform::manager(), change)
+    }
+
+    pub(crate) fn check_recovery(&self, change: &ServiceChange) -> Result<()> {
+        recovery_state(&platform::manager(), change).map(|_| ())
+    }
+
+    pub(crate) fn uninstall(&self, path: &Path) -> Result<()> {
+        self.ensure_idle()?;
+        let manager = platform::manager();
+        let current = manager.observe()?;
+        current.ensure_owner(path)?;
+        if current.definition.is_some() {
+            manager.restore(
+                &current,
+                &Registration {
+                    definition: None,
+                    loaded: false,
+                    enabled: !cfg!(target_os = "linux") && !cfg!(windows),
+                    reload_pending: false,
+                    instances: vec![],
+                },
+            )?;
+            let remaining = manager.observe()?;
+            ensure!(
+                remaining.definition.is_none()
+                    && !remaining.loaded
+                    && remaining.instances.is_empty(),
+                "system service removal could not be verified"
+            );
+            clear_dns()?;
+        }
+        Ok(())
+    }
+}
+
+fn run_command(command: &mut Command) -> Result<Output> {
+    command
+        .output()
+        .with_context(|| format!("could not run {:?}", command.get_program()))
+}
+
+fn require_success(command: &mut Command) -> Result<Output> {
+    let output = run_command(command)?;
+    ensure!(
+        output.status.success(),
+        "{:?} failed ({}): {}",
+        command.get_program(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output)
+}
+
+#[cfg(unix)]
+fn read_definition(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "unexpected service definition at {}",
+                path.display()
+            );
+            Ok(Some(fs::read(path)?))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+fn write_definition(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let parent = path.parent().context("missing service directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn clear_dns() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    return reconcile_resolvers(Path::new("/etc/resolver"), None);
+    #[cfg(windows)]
+    return windows::clear_dns();
+    #[cfg(target_os = "linux")]
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_service_change() -> ServiceChange {
+    ServiceChange {
+        before: Registration {
+            definition: None,
+            loaded: false,
+            enabled: false,
+            reload_pending: false,
+            instances: vec![],
+        },
+        candidate: Candidate {
+            marker: "test activation".into(),
+            command: vec![],
+            raw: vec![],
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn windows_scheduler_uses_distinct_unicode_action_fields_and_updates_before_stopping() {
-        assert_eq!(
-            quote_windows_argument(r"C:\目录 with spaces\"),
-            r#""C:\目录 with spaces\\""#
-        );
-        assert_eq!(quote_windows_argument(r#"x\"y"#), r#""x\\\"y""#);
-        let script = WINDOWS_REGISTER_TASK;
-        assert!(script.contains("$exec.Path = $env:HYPHA_TASK_EXECUTABLE"));
-        assert!(script.contains("$exec.Arguments = $env:HYPHA_TASK_ARGUMENTS"));
-        assert!(
-            script.find("$folder.RegisterTaskDefinition").unwrap()
-                < script.find("$replacement.Stop").unwrap()
-        );
-        assert!(script.contains("$folder.RegisterTask($name, $oldXml"));
-        assert!(script.contains("$folder.DeleteTask($name, 0)"));
-    }
-
-    #[test]
     #[cfg(target_os = "macos")]
-    fn macos_dns_switch_preserves_user_resolvers_and_previous_suffix_on_failure() {
-        use std::fs;
+    #[test]
+    fn degraded_dns_commit_clears_old_suffix_and_preserves_user_resolver() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
-        let loopback = "127.0.0.1:15353".parse().unwrap();
-        reconcile_resolvers(dir, Some(("old.test", loopback))).unwrap();
-        fs::write(dir.join("user.test"), "nameserver 192.0.2.1\n").unwrap();
+        let address = "127.0.0.1:15353".parse().unwrap();
+        reconcile_resolvers(dir, Some(("old.test", address))).unwrap();
+        let original = managed_resolvers(dir).unwrap();
+        let user = dir.join("user.test");
+        fs::write(&user, "nameserver 192.0.2.1\n").unwrap();
         std::os::unix::fs::symlink(dir.join("old.test"), dir.join("alias.test")).unwrap();
-        assert!(reconcile_resolvers(dir, Some(("user.test", loopback))).is_err());
-        assert!(dir.join("old.test").is_file());
-        reconcile_resolvers(dir, Some(("new.test", loopback))).unwrap();
+
+        finish_dns(
+            false,
+            || unreachable!("DNS failed to bind"),
+            || reconcile_resolvers(dir, None),
+        )
+        .unwrap();
         assert!(!dir.join("old.test").exists());
+        restore_resolvers(dir, &original).unwrap();
+        assert_eq!(managed_resolvers(dir).unwrap(), original);
+
+        finish_dns(
+            true,
+            || reconcile_resolvers(dir, Some(("user.test", address))),
+            || reconcile_resolvers(dir, None),
+        )
+        .unwrap();
+        assert!(!dir.join("old.test").exists());
+        assert_eq!(fs::read_to_string(&user).unwrap(), "nameserver 192.0.2.1\n");
         assert!(dir.join("alias.test").is_symlink());
-        assert_eq!(
-            fs::read_to_string(dir.join("user.test")).unwrap(),
-            "nameserver 192.0.2.1\n"
-        );
-        reconcile_resolvers(dir, Some(("old.test", loopback))).unwrap();
+
+        reconcile_resolvers(dir, Some(("new.test", address))).unwrap();
+        restore_resolvers(dir, &original).unwrap();
         assert!(!dir.join("new.test").exists());
-        assert!(dir.join("old.test").exists());
+        assert_eq!(managed_resolvers(dir).unwrap(), original);
     }
-}
-
-#[cfg(target_os = "linux")]
-const LINUX_UNIT_PATH: &str = "/etc/systemd/system/hypha.service";
-
-#[cfg(target_os = "linux")]
-pub fn install_service(params: &ServiceInstallParams) -> Result<()> {
-    let exec = std::iter::once(params.hyphad_bin.display().to_string())
-        .chain(build_daemon_args(params))
-        .map(|arg| {
-            format!(
-                "\"{}\"",
-                arg.replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('%', "%%")
-                    .replace('\n', "\\n")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let unit = format!(
-        r#"[Unit]
-Description=Hypha Decentralized Mesh VPN Daemon
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=:{exec}
-Restart=always
-RestartSec=3
-LimitNOFILE=65536
-
-[Install]
-WantedBy=multi-user.target
-"#
-    );
-
-    std::fs::write(LINUX_UNIT_PATH, unit).with_context(|| {
-        format!("failed to write {LINUX_UNIT_PATH} (run with `sudo hypha service install`)")
-    })?;
-    let reload = Command::new("systemctl").arg("daemon-reload").status()?;
-    anyhow::ensure!(reload.success(), "systemctl daemon-reload failed");
-    let status = Command::new("systemctl")
-        .args(["enable", "hypha.service"])
-        .status()
-        .context("failed to run systemctl")?;
-    if !status.success() {
-        return Err(anyhow!("systemctl enable hypha.service failed"));
-    }
-    let start = Command::new("systemctl")
-        .args(["restart", "hypha.service"])
-        .status()?;
-    anyhow::ensure!(start.success(), "systemctl restart hypha.service failed");
-    println!("Installed and started systemd service: {LINUX_UNIT_PATH}");
-    if let Some(dns) = params.dns_listen {
-        println!("  MagicDNS : *.{} -> {dns}", params.dns_domain);
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub fn uninstall_service() -> Result<()> {
-    let _ = Command::new("systemctl")
-        .args(["disable", "--now", "hypha.service"])
-        .status();
-    if Path::new(LINUX_UNIT_PATH).exists() {
-        std::fs::remove_file(LINUX_UNIT_PATH)?;
-    }
-    let _ = Command::new("systemctl").arg("daemon-reload").status();
-    println!("Uninstalled systemd service: {LINUX_UNIT_PATH}");
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub fn service_status() -> Result<()> {
-    let _ = Command::new("systemctl")
-        .args(["status", "--no-pager", "hypha.service"])
-        .status();
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-const WIN_TASK_NAME: &str = "HyphaDaemon";
-
-#[cfg(any(windows, test))]
-fn quote_windows_argument(arg: &str) -> String {
-    let mut quoted = String::from("\"");
-    let mut backslashes = 0;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        quoted.extend(std::iter::repeat_n(
-            '\\',
-            if ch == '"' {
-                backslashes * 2 + 1
-            } else {
-                backslashes
-            },
-        ));
-        backslashes = 0;
-        quoted.push(ch);
-    }
-    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
-    quoted.push('"');
-    quoted
-}
-
-// Register through the Task Scheduler COM API. An update validates the replacement
-// before stopping any running instance. Retain the old XML and running state for rollback.
-#[cfg(any(windows, test))]
-const WINDOWS_REGISTER_TASK: &str = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
-$scheduler = New-Object -ComObject 'Schedule.Service'
-$scheduler.Connect()
-$folder = $scheduler.GetFolder('\')
-$name = $env:HYPHA_TASK_NAME
-$previous = $null
-try { $previous = $folder.GetTask($name) } catch {
-    if ($_.Exception.HResult -ne -2147024894 -and $_.Exception.InnerException.HResult -ne -2147024894) { throw }
-}
-$oldXml = $null
-$oldRunning = $false
-if ($null -ne $previous) {
-    $oldXml = $previous.Xml
-    $oldRunning = $previous.GetInstances(0).Count -gt 0
-}
-$task = $scheduler.NewTask(0)
-$task.Principal.UserId = 'SYSTEM'
-$task.Principal.LogonType = 5
-$task.Principal.RunLevel = 1
-$task.Settings.ExecutionTimeLimit = 'PT0S'
-$task.Settings.DisallowStartIfOnBatteries = $false
-$task.Settings.StopIfGoingOnBatteries = $false
-$null = $task.Triggers.Create(8)
-$exec = $task.Actions.Create(0)
-$exec.Path = $env:HYPHA_TASK_EXECUTABLE
-$exec.Arguments = $env:HYPHA_TASK_ARGUMENTS
-# TASK_CREATE_OR_UPDATE | TASK_IGNORE_REGISTRATION_TRIGGERS
-$replacement = $folder.RegisterTaskDefinition($name, $task, 38, 'SYSTEM', $null, 5, $null)
-try {
-    $replacement.Stop(0)
-    for ($i = 0; $replacement.GetInstances(0).Count -gt 0; $i++) {
-        if ($i -ge 50) { throw 'Previous task instance did not stop' }
-        Start-Sleep -Milliseconds 100
-    }
-    $null = $replacement.Run($null)
-} catch {
-    $failure = $_
-    try {
-        if ($null -ne $oldXml) {
-            $restored = $folder.RegisterTask($name, $oldXml, 38, 'SYSTEM', $null, 5, $null)
-            if ($oldRunning -and $restored.GetInstances(0).Count -eq 0) { $null = $restored.Run($null) }
-        } else {
-            $folder.DeleteTask($name, 0)
-        }
-    } catch { throw "Task replacement failed: $failure. Task restoration failed: $_" }
-    throw $failure
-}
-"#;
-
-#[cfg(target_os = "windows")]
-pub fn install_service(params: &ServiceInstallParams) -> Result<()> {
-    let mut daemon_args = build_daemon_args(params);
-    let log = params.config_path.with_file_name("hyphad.log");
-    daemon_args.extend(["--log-file".to_owned(), log.display().to_string()]);
-    let args = daemon_args
-        .iter()
-        .map(|arg| quote_windows_argument(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            WINDOWS_REGISTER_TASK,
-        ])
-        .env("HYPHA_TASK_NAME", WIN_TASK_NAME)
-        .env("HYPHA_TASK_EXECUTABLE", &params.hyphad_bin)
-        .env("HYPHA_TASK_ARGUMENTS", args)
-        .output()
-        .context("could not run Windows Task Scheduler registration")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "Windows Task Scheduler registration failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-
-    println!("Installed and started Windows SYSTEM background service '{WIN_TASK_NAME}'!");
-    println!("  Binary : {}", params.hyphad_bin.display());
-    println!("  Config : {}", params.config_path.display());
-    println!("  Socket : {}", params.socket_path.display());
-    println!("\nYou can now double-click `hypha-tray.exe` as a normal user (no UAC / no console window)!");
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
-    // Auto-configure Windows NRPT Split DNS rule for `.<dns_domain>` -> local MagicDNS IP (port 53)
-    if let Some(dns_addr) = params.dns_listen {
-        let domain = params.dns_domain.trim().trim_matches('.').to_lowercase();
-        if !domain.is_empty() && dns_addr.port() == 53 {
-            let ps = format!(
-                "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'Hypha MagicDNS' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; \
-                 Add-DnsClientNrptRule -Namespace '.{domain}' -NameServers '{}' -Comment 'Hypha MagicDNS' -ErrorAction Stop",
-                dns_addr.ip()
-            );
-            let result = Command::new("powershell")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-                .status();
-            if result.is_ok_and(|status| status.success()) {
-                println!(
-                    "  MagicDNS : *.{domain} -> {} (Windows NRPT)",
-                    dns_addr.ip()
-                );
-            } else {
-                eprintln!("MagicDNS resolver setup failed for *.{domain} (Windows NRPT)");
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-pub fn uninstall_service() -> Result<()> {
-    let _ = Command::new("schtasks")
-        .args(["/End", "/TN", WIN_TASK_NAME])
-        .output();
-    let _ = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            "Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'Hypha MagicDNS' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue",
-        ])
-        .output();
-    let status = Command::new("schtasks")
-        .args(["/Delete", "/F", "/TN", WIN_TASK_NAME])
-        .status()
-        .context("failed to delete scheduled task")?;
-    if !status.success() {
-        return Err(anyhow!("failed to remove '{WIN_TASK_NAME}'"));
-    }
-    println!("Uninstalled Windows background service '{WIN_TASK_NAME}'.");
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-pub fn service_status() -> Result<()> {
-    let _ = Command::new("schtasks")
-        .args(["/Query", "/TN", WIN_TASK_NAME, "/V", "/FO", "LIST"])
-        .status();
-    Ok(())
 }

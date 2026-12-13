@@ -1656,6 +1656,7 @@ dependencies = [
  "hypha-crypto",
  "hypha-protocol",
  "hypha-router",
+ "libc",
  "serde",
  "serde_json",
  "tao",

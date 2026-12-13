@@ -283,6 +283,7 @@ pub struct State {
     pub mesh_error: Option<String>,
     pub has_config: bool,
     pub has_pending: bool,
+    pub pending_error: Option<String>,
     pub recovery_needed: bool,
     pub initial: bool,
     pub warning: Option<String>,
@@ -309,10 +310,9 @@ pub async fn request(socket: &Path, request: ControlRequest) -> Result<ControlRe
 pub async fn query(paths: &Paths) -> State {
     let mut state = State {
         has_config: paths.config.is_file(),
-        has_pending: ActivationPaths(&paths.config).pending().is_file(),
-        recovery_needed: ActivationPaths(&paths.config).journal().is_file(),
         ..State::default()
     };
+    state.read_activation(paths);
     let configured_id = NodeConfig::load(&paths.config)
         .ok()
         .and_then(|config| config.cert().ok())
@@ -434,6 +434,7 @@ pub enum Action {
         use_saved: bool,
     },
     Recover,
+    DiscardPending,
     Upgrade,
 }
 
@@ -525,76 +526,101 @@ pub struct SetupInput {
     pub recover: bool,
 }
 
+impl State {
+    pub fn read_activation(&mut self, paths: &Paths) {
+        let activation = ActivationPaths(&paths.config);
+        let pending = activation.pending();
+        self.has_pending = pending.is_file();
+        self.pending_error = self
+            .has_pending
+            .then(|| validate_pending(&pending).err())
+            .flatten()
+            .map(|error| format!("待启用身份无法使用，请替换或放弃。{error:#}"));
+        self.recovery_needed = activation.journal().is_file();
+    }
+
+    pub fn activation_info(&self) -> Value {
+        json!({"has_pending": self.has_pending, "pending_error": self.pending_error, "recovery_needed": self.recovery_needed})
+    }
+}
+
+fn validate_pending(pending: &Path) -> Result<()> {
+    let config = NodeConfig::load(pending)?;
+    config.validate_identity().map_err(|error| {
+        if error
+            .downcast_ref::<hypha_crypto::CryptoError>()
+            .is_some_and(|e| matches!(e, hypha_crypto::CryptoError::Expired))
+        {
+            anyhow!("证书已过期")
+        } else {
+            error.context("待启用配置验证失败")
+        }
+    })
+}
+
+fn setup_lock(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = options.open(path)?;
+    lock.try_lock().context("另一操作正在启用网络")?;
+    Ok(lock)
+}
+
+fn ensure_can_stage(activation: &ActivationPaths<'_>) -> Result<()> {
+    ensure!(!activation.journal().try_exists()?, "请先恢复上次切换");
+    Ok(())
+}
+
+pub fn discard_pending(paths: &Paths) -> Result<()> {
+    let activation = ActivationPaths(&paths.config);
+    let _setup = setup_lock(&activation.lock())?;
+    let _operation = setup_lock(&activation.operation_lock())?;
+    ensure_can_stage(&activation)?;
+    match std::fs::remove_file(activation.pending()) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 pub async fn setup_service(
     paths: &Paths,
     setup: SetupInput,
     progress: impl Fn(u8),
 ) -> Result<Status> {
-    let hypha =
-        platform::find_sibling_binary("hypha").context("找不到同目录下的 hypha 管理工具")?;
-    let hyphad =
-        platform::find_sibling_binary("hyphad").context("找不到同目录下的 hyphad 后台程序")?;
     let config_path = paths.config.clone();
     let activation = ActivationPaths(&config_path);
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(activation.lock())?;
-    lock.try_lock().context("另一窗口正在启用网络")?;
+    let _setup_lock = setup_lock(&activation.lock())?;
+    let operation_lock = setup_lock(&activation.operation_lock())?;
     let pending = activation.pending();
     let interrupted = activation.journal().is_file();
+    let recover = setup.recover;
     if !setup.use_saved {
-        ensure!(
-            !pending.is_file() && !interrupted,
-            "请先启用已保存的新身份或恢复上次切换"
-        );
+        ensure_can_stage(&activation)?;
     }
     let socket = std::path::absolute(paths.socket())?;
 
     if !setup.use_saved {
-        ensure!(
-            setup.switching || !config_path.is_file(),
-            "已有配置，请从「切换网络」导入新配置，或使用已保存配置"
-        );
-        let importing = setup.config_toml.is_some();
-        let mut config = if let Some(toml) = setup.config_toml {
-            let config: NodeConfig = toml::from_str(&toml).context("无法读取离线 node.toml")?;
-            config.x25519_secret()?;
-            config.ed25519_secret()?;
-            config.ca_secret()?;
-            config
-        } else {
-            let token = invite_from_input(setup.input.as_deref().unwrap_or_default())?;
-            ensure!(
-                token.expires_at == 0 || token.expires_at > now_unix_secs(),
-                "邀请码已过期"
-            );
-            let name = setup
-                .name
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty());
-            validate_name(name.as_deref().unwrap_or(&token.node_name))?;
-            hypha_client::join_network(&token, "0.0.0.0:0".parse()?, name, Vec::new())
-                .await
-                .context("交换入网证书失败")?
-        };
-        hypha_crypto::verify_node_cert(&config.ca_pub()?, &config.cert()?, now_unix_secs())?;
-        config.dns_domain = hypha_config::normalize_dns_domain(&config.dns_domain)?;
-        config.control_socket = Some(socket.clone());
-        if !importing {
-            config.accept_routes = true;
-        }
-        config.save(&pending).context("无法保存待启用身份")?;
+        stage_identity(&activation, setup, &socket).await?;
+    } else if pending.is_file() && !interrupted && !recover {
+        validate_pending(&pending).context("请替换或放弃当前待启用身份")?;
     }
-    let mode = if setup.recover || interrupted {
+    let mode = if recover || interrupted {
         platform::InstallMode::Recover
     } else if pending.is_file() {
         platform::InstallMode::Pending
     } else {
         platform::InstallMode::Upgrade
     };
+    drop(operation_lock);
+    let hypha =
+        platform::find_sibling_binary("hypha").context("找不到同目录下的 hypha 管理工具")?;
+    let hyphad =
+        platform::find_sibling_binary("hyphad").context("找不到同目录下的 hyphad 后台程序")?;
     progress(1);
     let install_config = config_path.clone();
     let install_socket = socket.clone();
@@ -632,6 +658,44 @@ pub async fn setup_service(
         }
     }
     Ok(status)
+}
+
+async fn stage_identity(
+    activation: &ActivationPaths<'_>,
+    setup: SetupInput,
+    socket: &Path,
+) -> Result<()> {
+    ensure_can_stage(activation)?;
+    let pending = activation.pending();
+    ensure!(
+        setup.switching || pending.is_file() || !activation.0.is_file(),
+        "已有配置，请从「切换网络」导入新配置，或使用已保存配置"
+    );
+    let importing = setup.config_toml.is_some();
+    let mut config = if let Some(toml) = setup.config_toml {
+        toml::from_str::<NodeConfig>(&toml).context("无法读取离线 node.toml")?
+    } else {
+        let token = invite_from_input(setup.input.as_deref().unwrap_or_default())?;
+        ensure!(
+            token.expires_at == 0 || token.expires_at > now_unix_secs(),
+            "邀请码已过期"
+        );
+        let name = setup
+            .name
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        validate_name(name.as_deref().unwrap_or(&token.node_name))?;
+        hypha_client::join_network(&token, "0.0.0.0:0".parse()?, name, Vec::new())
+            .await
+            .context("交换入网证书失败")?
+    };
+    config.validate_identity()?;
+    config.dns_domain = hypha_config::normalize_dns_domain(&config.dns_domain)?;
+    config.control_socket = Some(socket.to_owned());
+    if !importing {
+        config.accept_routes = true;
+    }
+    config.save(&pending).context("无法保存待启用身份")
 }
 
 pub async fn verify_system_dns(status: &Status) -> Result<()> {
@@ -702,6 +766,110 @@ pub fn logs(paths: &Paths) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_identity_can_be_replaced_or_discarded_after_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: root.path().join("node.toml"),
+            explicit_socket: None,
+        };
+        let activation = ActivationPaths(&paths.config);
+        let make_config = |name: &str| {
+            NodeConfig::init_network(
+                name.into(),
+                "desktop".into(),
+                hypha_config::DEFAULT_CIDR.into(),
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                true,
+                None,
+            )
+            .unwrap()
+        };
+        let old = make_config("running");
+        let mut pending = make_config("expired");
+        let replacement = make_config("replacement");
+        let mut cert = pending.cert().unwrap();
+        cert.expires_at = now_unix_secs() - 1;
+        hypha_crypto::sign_node_cert(&pending.ca_secret().unwrap().unwrap(), &mut cert);
+        pending.cert_b64 = hypha_config::encode_cert_b64(&cert).unwrap();
+        old.save(&paths.config).unwrap();
+        std::fs::write(activation.backup(), b"original backup").unwrap();
+        pending.save(&activation.pending()).unwrap();
+        let mut state = State::default();
+        state.read_activation(&paths);
+        assert!(state
+            .pending_error
+            .as_deref()
+            .unwrap()
+            .contains("证书已过期"));
+
+        let input = |toml| SetupInput {
+            input: None,
+            name: None,
+            config_toml: Some(toml),
+            use_saved: false,
+            switching: false,
+            recover: false,
+        };
+        let socket = root.path().join("hypha.sock");
+        std::fs::write(activation.journal(), b"recovery record").unwrap();
+        assert!(discard_pending(&paths).is_err());
+        assert!(stage_identity(
+            &activation,
+            input(toml::to_string(&replacement).unwrap()),
+            &socket
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            NodeConfig::load(&activation.pending()).unwrap().cert_b64,
+            pending.cert_b64
+        );
+        assert_eq!(
+            std::fs::read(activation.journal()).unwrap(),
+            b"recovery record"
+        );
+        std::fs::remove_file(activation.journal()).unwrap();
+
+        let mut broken = replacement.clone();
+        broken.x25519_secret_hex = old.x25519_secret_hex;
+        assert!(stage_identity(
+            &activation,
+            input(toml::to_string(&broken).unwrap()),
+            &socket
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            NodeConfig::load(&activation.pending()).unwrap().cert_b64,
+            pending.cert_b64
+        );
+        stage_identity(
+            &activation,
+            input(toml::to_string(&replacement).unwrap()),
+            &socket,
+        )
+        .await
+        .unwrap();
+        state.read_activation(&paths);
+        assert!(state.has_pending && state.pending_error.is_none());
+        assert_eq!(
+            NodeConfig::load(&activation.pending()).unwrap().cert_b64,
+            replacement.cert_b64
+        );
+        discard_pending(&paths).unwrap();
+        assert!(!activation.pending().exists());
+        assert_eq!(
+            NodeConfig::load(&paths.config).unwrap().cert_b64,
+            old.cert_b64
+        );
+        assert_eq!(
+            std::fs::read(activation.backup()).unwrap(),
+            b"original backup"
+        );
+    }
 
     #[test]
     fn exit_description_distinguishes_requested_and_effective_routes() {

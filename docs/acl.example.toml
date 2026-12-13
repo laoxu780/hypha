@@ -5,7 +5,7 @@
 #      hypha-ca acl test --policy docs/acl.example.toml --from mac --to 192.168.16.1:22
 #   2. 使用离线 CA（或 ECS node.toml）签名：
 #      hypha-ca acl sign --from-node /etc/hypha/node.toml --policy docs/acl.example.toml --out acl.b64
-#   3. 推送到任意在线节点，几秒内全网 Gossip 同步生效并持久化为 acl.bin：
+#   3. 推送到任意在线节点，几秒内全网 Gossip 同步生效并按签名 CA 保存到 acl.<CA公钥>.bin：
 #      hypha acl apply acl.b64
 
 # 建议首次上线先用 mode = "audit"（仅记录日志不拦截），确认无误后再改为 "enforce"

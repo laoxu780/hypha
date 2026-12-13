@@ -22,7 +22,8 @@
       <input id="device-name" maxlength="63" placeholder="使用邀请中指定的名称">
       <details><summary>如何获取邀请码或导入配置</summary><p>请网络管理员在 CA 节点的「设备」页选择「邀请设备」，或运行 <code>hypha invite --name 设备名</code>。如果已有离线 CA 签发的 <code>node.toml</code>，可直接导入。</p><label class="file-button">导入 node.toml<input id="import-config" type="file" accept=".toml"></label><button type="button" class="quiet" id="clear-config" hidden>取消导入</button><p id="import-name" hidden></p></details>
       <p class="permissions">首次启用将请求 1 次管理员权限，用于安装并启动后台虚拟网卡服务。</p>
-      <div class="actions"><button id="join" class="primary" type="submit" disabled>入网并请求授权</button><button id="use-saved" type="button" hidden>使用已保存配置</button></div>
+      <p id="pending-status" class="banner warn" role="status" hidden></p>
+      <div class="actions"><button id="join" class="primary" type="submit" disabled>入网并请求授权</button><button id="use-saved" type="button" hidden>使用已保存配置</button><button id="discard-pending" type="button" hidden>放弃待启用身份</button></div>
     </form>
   </div>
   <section id="setup-progress" hidden aria-live="polite">

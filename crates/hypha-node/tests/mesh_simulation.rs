@@ -26,6 +26,189 @@ where
     false
 }
 
+#[tokio::test]
+async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas() {
+    use hypha_protocol::{AclAction, AclMode, AclPolicy, SignedAclPolicy};
+    use hypha_transport::udp::UdpTransport;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("node.toml");
+    let legacy = scratch.path().join("acl.bin");
+    let socket = scratch.path().join("hypha.sock");
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let options = || NodeOptions {
+        config_path: Some(path.clone()),
+        ..NodeOptions::fast_for_tests()
+    };
+    let config = |name: &str, addr| {
+        NodeConfig::init_network(
+            name.into(),
+            "seed".into(),
+            DEFAULT_CIDR.into(),
+            addr,
+            vec![addr],
+            true,
+            None,
+        )
+        .unwrap()
+    };
+    let sign = |cfg: &NodeConfig, seq| {
+        let mut signed = SignedAclPolicy {
+            seq,
+            issued_at: 0,
+            mode: AclMode::Enforce,
+            policy: AclPolicy {
+                default_action: AclAction::Deny,
+                groups: Default::default(),
+                rules: vec![],
+            },
+            ca_signature: vec![],
+        };
+        hypha_crypto::sign_acl_policy(&cfg.ca_secret().unwrap().unwrap(), &mut signed);
+        signed
+    };
+    let old_transport = Arc::new(UdpTransport::bind(listen).await.unwrap());
+    let new_transport = Arc::new(UdpTransport::bind(listen).await.unwrap());
+    let old = config("old", old_transport.local_addr());
+    let new = config("new", new_transport.local_addr());
+    let old_path = scratch
+        .path()
+        .join(format!("acl.{}.bin", hex::encode(old.ca_pub().unwrap())));
+    let new_path = scratch
+        .path()
+        .join(format!("acl.{}.bin", hex::encode(new.ca_pub().unwrap())));
+    let old_policy = sign(&old, 7);
+    std::fs::write(&legacy, bincode::serialize(&old_policy).unwrap()).unwrap();
+    let old_seed = HyphaNode::new(
+        old.clone(),
+        old_transport,
+        None,
+        NodeOptions::fast_for_tests(),
+    )
+    .unwrap()
+    .spawn()
+    .await
+    .unwrap();
+    let new_seed = HyphaNode::new(
+        new.clone(),
+        new_transport,
+        None,
+        NodeOptions::fast_for_tests(),
+    )
+    .unwrap()
+    .spawn()
+    .await
+    .unwrap();
+    let (old_invite, _) = old_seed
+        .create_invite("desktop".into(), None, false, 600)
+        .await
+        .unwrap();
+    let (new_invite, _) = new_seed
+        .create_invite("desktop".into(), None, false, 600)
+        .await
+        .unwrap();
+    let mut old_config = hypha_client::join_network(&old_invite, listen, None, vec![])
+        .await
+        .unwrap();
+    let mut new_config = hypha_client::join_network(&new_invite, listen, None, vec![])
+        .await
+        .unwrap();
+    old_config.control_socket = Some(socket.clone());
+    new_config.control_socket = Some(socket.clone());
+
+    // The candidate starts first and cannot claim the legacy file signed by the old CA.
+    new_config.save(&path).unwrap();
+    let node = HyphaNode::new(
+        new_config.clone(),
+        Arc::new(UdpTransport::bind(listen).await.unwrap()),
+        None,
+        options(),
+    )
+    .unwrap()
+    .spawn()
+    .await
+    .unwrap();
+    assert_eq!(node.acl_status().seq, None);
+    assert!(!new_path.exists());
+    node.shutdown();
+    node.wait_stopped().await.unwrap();
+
+    old_config.save(&path).unwrap();
+    let node = HyphaNode::new(
+        old_config.clone(),
+        Arc::new(UdpTransport::bind(listen).await.unwrap()),
+        None,
+        options(),
+    )
+    .unwrap()
+    .spawn()
+    .await
+    .unwrap();
+    assert_eq!(node.acl_status().seq, Some(7));
+    assert!(old_path.is_file());
+    assert_eq!(
+        std::fs::read(&legacy).unwrap(),
+        bincode::serialize(&old_policy).unwrap()
+    );
+    old_seed.apply_acl_policy(sign(&old, 19)).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            node.acl_status().seq == Some(19)
+        })
+        .await
+    );
+    node.shutdown();
+    node.wait_stopped().await.unwrap();
+
+    for seq in [3, 44] {
+        new_config.save(&path).unwrap();
+        let node = HyphaNode::new(
+            new_config.clone(),
+            Arc::new(UdpTransport::bind(listen).await.unwrap()),
+            None,
+            options(),
+        )
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
+        new_seed.apply_acl_policy(sign(&new, seq)).await.unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                node.acl_status().seq == Some(seq)
+            })
+            .await
+        );
+        assert!(new_path.is_file());
+        node.shutdown();
+        node.wait_stopped().await.unwrap();
+
+        old_config.save(&path).unwrap();
+        let node = HyphaNode::new(
+            old_config.clone(),
+            Arc::new(UdpTransport::bind(listen).await.unwrap()),
+            None,
+            options(),
+        )
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
+        let response = send_control_request(&socket, &ControlRequest::AclStatus)
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, ControlResponse::AclStatus { seq: Some(19), mode: Some(ref mode), .. } if mode == "enforce")
+        );
+        node.shutdown();
+        node.wait_stopped().await.unwrap();
+    }
+    for seed in [old_seed, new_seed] {
+        seed.shutdown();
+        seed.wait_stopped().await.unwrap();
+    }
+}
+
 /// Tests full zero-config onboarding (`init` -> `invite` -> `join`), Gossip discovery,
 /// and end-to-end Noise-encrypted multi-hop IPv4 tunneling when direct connectivity is blocked.
 #[tokio::test]

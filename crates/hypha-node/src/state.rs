@@ -402,8 +402,14 @@ pub(crate) struct SharedNode {
 }
 
 impl SharedNode {
-    pub(crate) fn acl_persist_path(config_path: Option<&PathBuf>) -> Option<PathBuf> {
-        config_path.and_then(|p| p.parent().map(|dir| dir.join("acl.bin")))
+    pub(crate) fn acl_persist_path(
+        config_path: Option<&PathBuf>,
+        ca_pub: &[u8; 32],
+    ) -> Option<PathBuf> {
+        config_path.and_then(|p| {
+            p.parent()
+                .map(|dir| dir.join(format!("acl.{}.bin", hex::encode(ca_pub))))
+        })
     }
 
     /// Atomically pushes the latest Dijkstra routing table, LPM remote subnets, Exit Node route,

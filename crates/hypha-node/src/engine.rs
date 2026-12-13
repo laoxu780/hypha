@@ -173,7 +173,8 @@ impl HyphaNode {
             cert.name.clone(),
             cert.virtual_ip,
         ));
-        if let Some(acl_path) = SharedNode::acl_persist_path(options.config_path.as_ref()) {
+        if let Some(acl_path) = SharedNode::acl_persist_path(options.config_path.as_ref(), &ca_pub)
+        {
             acl.load_persisted(&acl_path, &ca_pub);
         }
         let puncher = HolePuncher::new(options.punch_cooldown);
@@ -592,7 +593,7 @@ impl HyphaNodeHandle {
             let ctrl = self.shared.control.read().await;
             (
                 ctrl.ca_pub,
-                SharedNode::acl_persist_path(ctrl.config_path.as_ref()),
+                SharedNode::acl_persist_path(ctrl.config_path.as_ref(), &ctrl.ca_pub),
             )
         };
         let applied = self.shared.acl.ingest_signed_policy(

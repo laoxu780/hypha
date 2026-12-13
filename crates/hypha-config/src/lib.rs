@@ -110,6 +110,9 @@ impl ActivationPaths<'_> {
     pub fn lock(&self) -> PathBuf {
         self.0.with_extension("toml.setup-lock")
     }
+    pub fn operation_lock(&self) -> PathBuf {
+        self.0.with_extension("toml.activation-lock")
+    }
 }
 
 pub fn default_config_dir() -> PathBuf {
@@ -336,6 +339,18 @@ impl NodeConfig {
 
     pub fn cert(&self) -> Result<NodeCert> {
         decode_cert_b64(&self.cert_b64)
+    }
+
+    pub fn validate_identity(&self) -> Result<()> {
+        let cert = self.cert()?;
+        hypha_crypto::verify_node_cert(&self.ca_pub()?, &cert, now_unix_secs())?;
+        anyhow::ensure!(
+            hypha_crypto::verify_node_keys(&cert, &self.ed25519_secret()?, &self.x25519_secret()?),
+            "node keys do not match the signed certificate"
+        );
+        self.ca_secret()?;
+        normalize_dns_domain(&self.dns_domain)?;
+        Ok(())
     }
 
     pub fn ca_pub(&self) -> Result<[u8; 32]> {

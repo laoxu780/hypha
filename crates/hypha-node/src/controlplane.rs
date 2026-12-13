@@ -167,7 +167,7 @@ pub(crate) async fn handle_gossip_fetch(
 }
 
 /// Decentralized ACL synchronization handler: verifies CA signature & monotonic `seq`,
-/// installs & persists `acl.bin`, and floods the signed policy to all other direct peers.
+/// persists the policy for its signing CA and floods it to all other direct peers.
 pub(crate) async fn handle_acl_sync(
     shared: &SharedNode,
     transport: &Arc<dyn Transport>,
@@ -184,7 +184,7 @@ pub(crate) async fn handle_acl_sync(
         }
         (
             ctrl.ca_pub,
-            SharedNode::acl_persist_path(ctrl.config_path.as_ref()),
+            SharedNode::acl_persist_path(ctrl.config_path.as_ref(), &ctrl.ca_pub),
         )
     };
 

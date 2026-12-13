@@ -300,8 +300,11 @@ impl App {
                 Value::Null
             }
             (Page::Setup, Action::Ready) => {
-                let activation = hypha_config::ActivationPaths(&self.paths.config);
-                json!({"switching": self.setup_switching, "has_config": self.paths.config.is_file(), "has_pending": activation.pending().is_file(), "recovery_needed": activation.journal().is_file()})
+                self.state.read_activation(&self.paths);
+                let mut info = self.state.activation_info();
+                info["switching"] = json!(self.setup_switching);
+                info["has_config"] = json!(self.paths.config.is_file());
+                info
             }
             (Page::Setup, Action::OpenMain) => {
                 self.open_main(event_loop, false)?;
@@ -321,6 +324,11 @@ impl App {
                 Value::Null
             }
             (Page::Setup, Action::Preview { input }) => desktop::preview(&input)?,
+            (Page::Setup, Action::DiscardPending) if !self.setup_running && !self.mutating => {
+                desktop::discard_pending(&self.paths)?;
+                self.state.read_activation(&self.paths);
+                self.state.activation_info()
+            }
             (
                 Page::Setup,
                 Action::Setup {
@@ -534,7 +542,8 @@ fn main() -> Result<()> {
                     app.state = *state;
                     app.refresh();
                     if app.first_poll
-                        && (app.state.has_pending || app.state.recovery_needed
+                        && (app.state.has_pending
+                            || app.state.recovery_needed
                             || (app.state.status.is_none() && !app.preferences.offered_setup))
                     {
                         app.preferences.offered_setup = true;
@@ -577,7 +586,7 @@ fn main() -> Result<()> {
                 app.state = *state;
                 app.refresh();
                 if let Some(setup) = &app.setup {
-                    setup.send("activation", &json!({"has_pending": app.state.has_pending, "recovery_needed": app.state.recovery_needed}));
+                    setup.send("activation", &app.state.activation_info());
                 }
                 app.next_poll = Instant::now();
                 app.result(

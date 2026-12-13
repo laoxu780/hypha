@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,27 @@ const MAX_CONNTRACK_ENTRIES: usize = 16_384;
 const TCP_CONNTRACK_TTL: Duration = Duration::from_secs(300);
 const UDP_CONNTRACK_TTL: Duration = Duration::from_secs(60);
 const ICMP_CONNTRACK_TTL: Duration = Duration::from_secs(15);
+
+fn persist_policy(path: &Path, policy: &SignedAclPolicy, migrate: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(&bincode::serialize(policy)?)?;
+    file.as_file().sync_all()?;
+    if migrate {
+        match file.persist_noclobber(path) {
+            Ok(_) => (),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        file.persist(path)?;
+    }
+    Ok(())
+}
 
 pub use hypha_protocol::{evaluate_policy_offline, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
 
@@ -255,16 +277,13 @@ impl AclEngine {
     ) -> Result<bool> {
         verify_acl_policy(ca_pub, &signed)
             .map_err(|e| anyhow!("ACL CA signature verification failed: {e}"))?;
-        let cur_seq = self.current_seq();
-        if signed.seq <= cur_seq {
+        let mut policy = self.policy.write().unwrap();
+        if signed.seq <= policy.as_ref().map_or(0, |current| current.signed.seq) {
             return Ok(false);
         }
         if let Some(path) = persist_path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(bytes) = bincode::serialize(&signed) {
-                let _ = std::fs::write(path, bytes);
+            if let Err(error) = persist_policy(path, &signed, false) {
+                tracing::warn!(?path, %error, "could not persist verified Mesh ACL policy");
             }
         }
         tracing::info!(
@@ -275,18 +294,39 @@ impl AclEngine {
             "installed CA-signed Mesh ACL policy"
         );
         let compiled = compile_policy(signed);
-        *self.policy.write().unwrap() = Some(compiled);
+        *policy = Some(compiled);
         Ok(true)
     }
 
     pub fn load_persisted(&self, path: &Path, ca_pub: &[u8; 32]) {
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
+        let (bytes, migrate) = match std::fs::read(path) {
+            Ok(bytes) => (bytes, false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Keep the shared legacy file for older binaries and for its signing CA.
+                let Ok(bytes) = std::fs::read(path.with_file_name("acl.bin")) else {
+                    return;
+                };
+                (bytes, true)
+            }
+            Err(error) => {
+                tracing::warn!(?path, %error, "could not read saved Mesh ACL policy");
+                return;
+            }
         };
         let Ok(signed) = bincode::deserialize::<SignedAclPolicy>(&bytes) else {
             return;
         };
-        let _ = self.ingest_signed_policy(signed, ca_pub, None);
+        if self
+            .ingest_signed_policy(signed, ca_pub, None)
+            .is_ok_and(|applied| applied)
+            && migrate
+        {
+            if let Some(verified) = self.signed_policy() {
+                if let Err(error) = persist_policy(path, &verified, true) {
+                    tracing::warn!(?path, %error, "could not migrate the verified legacy Mesh ACL policy");
+                }
+            }
+        }
     }
 
     /// Egress hook: checks outbound IPv4 packet before encrypting & transmitting.

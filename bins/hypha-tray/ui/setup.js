@@ -7,20 +7,25 @@ let stage = 0;
 let joining = false;
 let lastInput;
 let pendingActivation = false;
+let pendingError = null;
 let recovery = false;
 let hasConfig = false;
 let isSwitching = false;
 
 function activation(update) {
-  ({ has_pending: pendingActivation, recovery_needed: recovery } = update);
-  $('use-saved').hidden = !(pendingActivation || recovery || (hasConfig && !isSwitching));
+  ({ has_pending: pendingActivation, pending_error: pendingError, recovery_needed: recovery } = update);
+  $('use-saved').hidden = !(recovery || (pendingActivation ? !pendingError : hasConfig && !isSwitching));
   $('use-saved').textContent = recovery ? '恢复上次切换' : pendingActivation ? '启用已保存的新身份' : '使用已保存配置';
+  $('discard-pending').hidden = !pendingActivation || recovery;
+  $('join').textContent = pendingActivation ? '替换身份并请求授权' : '入网并请求授权';
+  showText($('pending-status'), recovery ? '请先恢复上次切换。' : pendingError || (pendingActivation ? '可启用已保存的身份，或用新邀请码或离线配置替换。' : ''));
   readyToJoin();
 }
 onNative('activation', activation);
 
 function readyToJoin() {
-  $('join').disabled = joining || pendingActivation || recovery || !(imported || (preview && !preview.expired && (!preview.expires_at || preview.expires_at * 1000 > Date.now())));
+  $('join').disabled = joining || recovery || (hasConfig && !isSwitching && !pendingActivation) || !(imported || (preview && !preview.expired && (!preview.expires_at || preview.expires_at * 1000 > Date.now())));
+  $('discard-pending').disabled = joining;
 }
 
 function updatePreview() {
@@ -124,12 +129,15 @@ async function setup(input) {
     }
   } catch (error) {
     showText($('setup-error'), error.message);
-    $('retry').hidden = $('back').hidden = false;
+    $('retry').hidden = !!pendingError && !recovery;
+    $('back').hidden = false;
     $('retry').textContent = stage >= 1 ? '重新请求授权 / 重试' : '重试';
     if (pendingActivation || recovery) {
       $('token').value = '';
       $('import-config').value = '';
       imported = lastInput = preview = null;
+      $('import-name').hidden = $('clear-config').hidden = $('preview').hidden = true;
+      $('device-name').disabled = $('token').disabled = false;
     }
   } finally { joining = false; readyToJoin(); }
 }
@@ -141,6 +149,14 @@ $('join-form').addEventListener('submit', event => {
   setup({ input: imported ? null : $('token').value.trim(), config_toml: imported ?? null, name: $('device-name').value.trim() || null, use_saved: false });
 });
 $('use-saved').addEventListener('click', useSaved);
+$('discard-pending').addEventListener('click', async () => {
+  if (joining || recovery || !pendingActivation) return;
+  joining = true;
+  readyToJoin();
+  try { activation(await rpc('discard_pending')); }
+  catch (error) { showText($('pending-status'), error.message); }
+  finally { joining = false; readyToJoin(); }
+});
 $('retry').addEventListener('click', () => pendingActivation || recovery || stage >= 1 ? useSaved() : setup(lastInput));
 $('back').addEventListener('click', () => { $('setup-progress').hidden = true; $('setup-start').hidden = false; });
 $('open-main').addEventListener('click', () => rpc('open_main').catch(error => showText($('done-feedback'), error.message)));

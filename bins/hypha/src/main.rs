@@ -15,7 +15,7 @@ use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState, InviteToken
 use tracing_subscriber::EnvFilter;
 
 use crate::service::{
-    install_service, resolve_hyphad_path, service_status, uninstall_service, ServiceInstallParams,
+    resolve_hyphad_path, service_status, DnsSnapshot, ServiceInstallParams, SystemService,
 };
 
 #[derive(Parser)]
@@ -711,6 +711,10 @@ async fn main() -> Result<()> {
                     return result;
                 }
                 let mut cfg = NodeConfig::load(&config_path)?;
+                let config_path = config_path.canonicalize()?;
+                let system = SystemService::lock()?;
+                system.ensure_idle()?;
+                system.check_owner(&config_path)?;
                 let sock_path = std::path::absolute(resolve_socket_path(cli.socket, Some(&cfg)))?;
                 let hyphad_bin = resolve_hyphad_path(hyphad)?;
                 let virtual_ip = cfg.cert()?.virtual_ip;
@@ -725,13 +729,18 @@ async fn main() -> Result<()> {
                         Some(SocketAddr::from((virtual_ip, 53)))
                     }
                 });
-                if cfg.control_socket.as_ref() != Some(&sock_path)
+                let config_changed = cfg.control_socket.as_ref() != Some(&sock_path)
                     || accept_routes
                     || !advertise_routes.is_empty()
                     || tcp_listen.is_some()
                     || !tcp_fallback.is_empty()
-                    || !tcp_public_endpoints.is_empty()
-                {
+                    || !tcp_public_endpoints.is_empty();
+                let previous_config = if config_changed {
+                    Some(NodeConfig::load(&config_path)?)
+                } else {
+                    None
+                };
+                if config_changed {
                     cfg.control_socket = Some(sock_path.clone());
                     cfg.accept_routes |= accept_routes;
                     if !advertise_routes.is_empty() {
@@ -746,9 +755,7 @@ async fn main() -> Result<()> {
                     if !tcp_public_endpoints.is_empty() {
                         cfg.tcp_public_endpoints = tcp_public_endpoints;
                     }
-                    cfg.save(&config_path)?;
                 }
-                let config_path = config_path.canonicalize()?;
                 let params = ServiceInstallParams {
                     hyphad_bin,
                     config_path,
@@ -757,35 +764,73 @@ async fn main() -> Result<()> {
                     dns_listen: effective_dns,
                     dns_domain,
                 };
-                install_service(&params)?;
-                if no_wait {
-                    // Keep the existing fast registration behavior for explicit CLI callers.
-                    // Desktop activation always checks readiness before changing resolvers.
-                    service::configure_dns(&params)?;
-                    return Ok(());
+                let change = system.prepare(&params)?;
+                let dns = DnsSnapshot::capture()?;
+                if config_changed {
+                    cfg.save(&params.config_path)?;
                 }
-                match activation::wait_for_identity(&params.config_path, &cfg, false).await? {
-                    ControlResponse::Status {
-                        readiness: Some(state),
-                        ..
-                    } => {
-                        anyhow::ensure!(
-                            state.tunnel_ready,
-                            "system service is running but the tunnel is inactive"
-                        );
-                        if let Some(error) = state.dns_error {
-                            eprintln!("Tunnel ready. MagicDNS unavailable: {error}");
-                        } else {
-                            if state.dns_addr.is_some() {
-                                service::configure_dns(&params)?;
-                            }
-                            println!("Tunnel ready.");
-                        }
+                let mut dns_started = false;
+                let result = async {
+                    system.apply(&change)?;
+                    if no_wait {
+                        dns_started = true;
+                        return service::configure_dns(&params);
                     }
-                    _ => println!("Daemon answered local control requests."),
+                    match activation::wait_for_identity_at(
+                        &params.config_path,
+                        &cfg,
+                        &sock_path,
+                        false,
+                    )
+                    .await?
+                    {
+                        ControlResponse::Status {
+                            readiness: Some(state),
+                            ..
+                        } => {
+                            anyhow::ensure!(
+                                state.tunnel_ready,
+                                "system service is running but the tunnel is inactive"
+                            );
+                            if let Some(ref error) = state.dns_error {
+                                eprintln!("Tunnel ready. MagicDNS unavailable: {error}");
+                            } else {
+                                println!("Tunnel ready.");
+                            }
+                            dns_started = true;
+                            service::activate_dns(
+                                &params,
+                                state.dns_addr.is_some() && state.dns_error.is_none(),
+                            )?;
+                        }
+                        _ => println!("Daemon answered local control requests."),
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = result {
+                    let restored = (|| -> Result<()> {
+                        system.check_recovery(&change)?;
+                        if let Some(previous) = previous_config {
+                            previous.save(&params.config_path)?;
+                        }
+                        system.restore(&change)?;
+                        if dns_started {
+                            dns.restore()?;
+                        }
+                        Ok(())
+                    })();
+                    return Err(match restored {
+                        Ok(()) => error,
+                        Err(restore) => {
+                            error.context(format!("system service recovery failed: {restore:#}"))
+                        }
+                    });
                 }
             }
-            ServiceCommands::Uninstall => uninstall_service()?,
+            ServiceCommands::Uninstall => {
+                SystemService::lock()?.uninstall(&std::path::absolute(config_path)?)?
+            }
             ServiceCommands::Status => service_status()?,
         },
 

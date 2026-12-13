@@ -62,6 +62,16 @@ pub fn verify_node_cert(
         .map_err(|_| CryptoError::InvalidSignature)
 }
 
+pub fn verify_node_keys(
+    cert: &NodeCert,
+    ed25519_secret: &[u8; 32],
+    x25519_secret: &[u8; 32],
+) -> bool {
+    let ed = SigningKey::from_bytes(ed25519_secret).verifying_key();
+    let x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*x25519_secret));
+    ed.as_bytes() == &cert.ed25519_pub && x.as_bytes() == &cert.x25519_pub
+}
+
 pub fn sign_invite_token(ca_secret: &[u8; 32], token: &mut InviteToken) {
     let signing = SigningKey::from_bytes(ca_secret);
     let msg = token.signing_bytes();

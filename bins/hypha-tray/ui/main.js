@@ -48,7 +48,7 @@ async function change(action, fields, success) {
   render();
   try {
     const value = await rpc(action, fields);
-    notice(success);
+    notice(success ?? value);
     return value;
   } catch (error) { notice(error.message, true); }
   finally { temporaryBusy = false; render(); }

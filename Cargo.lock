@@ -967,9 +967,13 @@ dependencies = [
  "hypha-node",
  "hypha-protocol",
  "libc",
+ "rand",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "toml",
  "tracing-subscriber",
  "windows-sys 0.61.2",
 ]

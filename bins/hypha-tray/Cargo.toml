@@ -21,3 +21,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"
 tray-icon = { version = "0.19", default-features = false }
 tao = "0.31"
 wry = { version = "0.50.5", default-features = false, features = ["protocol", "os-webview"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

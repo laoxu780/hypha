@@ -17,6 +17,10 @@ tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+toml.workspace = true
+rand.workspace = true
+sha2 = "0.10"
 tracing-subscriber.workspace = true
 tempfile.workspace = true
 
@@ -24,4 +28,4 @@ tempfile.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_UI_Shell"] }
