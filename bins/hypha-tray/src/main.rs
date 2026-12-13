@@ -52,7 +52,7 @@ enum UserEvent {
     Result(Page, u64, Result<Value>),
     Mutation(Option<(Page, u64)>, Result<(String, Box<State>)>),
     SetupProgress(u8),
-    SetupResult(Page, u64, Result<Status>),
+    SetupResult(Page, u64, Result<Status>, Box<State>),
 }
 
 struct App {
@@ -121,6 +121,9 @@ impl App {
             "busy": self.mutating || self.setup_running,
             "exit_description": exit.and_then(Status::exit_description),
             "requested_exit": exit.and_then(Status::requested_exit),
+            "exit_off": exit.is_some_and(Status::exit_off),
+            "can_close_exit": exit.is_some_and(Status::can_close_exit),
+            "accept_routes_description": exit.map(Status::accept_routes_description),
         });
         if let Some(main) = &self.main {
             main.send("state", &data);
@@ -209,10 +212,28 @@ impl App {
         let proxy = self.proxy.clone();
         let paths = self.paths.clone();
         self.runtime.spawn(async move {
+            let accept_routes = matches!(request, ControlRequest::SetAcceptRoutes { .. });
             let response = desktop::request(&socket, request).await;
             let result = match response {
                 Ok(ControlResponse::Ok { message }) => {
-                    Ok((message, Box::new(desktop::query(&paths).await)))
+                    let state = desktop::query(&paths).await;
+                    let message = if accept_routes {
+                        let detail = state.status.as_ref().map(Status::accept_routes_description);
+                        match detail {
+                            Some(detail)
+                                if state
+                                    .status
+                                    .as_ref()
+                                    .is_some_and(|status| status.accept_routes_mode.is_some()) =>
+                            {
+                                format!("已接受请求 · {detail}")
+                            }
+                            _ => message,
+                        }
+                    } else {
+                        message
+                    };
+                    Ok((message, Box::new(state)))
                 }
                 Ok(_) => Err(anyhow::anyhow!("后台服务返回了无法识别的结果")),
                 Err(error) => Err(error),
@@ -255,7 +276,8 @@ impl App {
                 let _ = proxy.send_event(UserEvent::SetupProgress(stage));
             })
             .await;
-            let _ = proxy.send_event(UserEvent::SetupResult(page, id, result));
+            let state = desktop::query(&paths).await;
+            let _ = proxy.send_event(UserEvent::SetupResult(page, id, result, Box::new(state)));
         });
         Ok(())
     }
@@ -278,7 +300,8 @@ impl App {
                 Value::Null
             }
             (Page::Setup, Action::Ready) => {
-                json!({"switching": self.setup_switching, "has_config": self.paths.config.is_file()})
+                let activation = hypha_config::ActivationPaths(&self.paths.config);
+                json!({"switching": self.setup_switching, "has_config": self.paths.config.is_file(), "has_pending": activation.pending().is_file(), "recovery_needed": activation.journal().is_file()})
             }
             (Page::Setup, Action::OpenMain) => {
                 self.open_main(event_loop, false)?;
@@ -316,10 +339,11 @@ impl App {
                         config_toml,
                         use_saved,
                         switching: self.setup_switching,
+                        recover: false,
                     },
                 );
             }
-            (Page::Main, Action::Upgrade) => {
+            (Page::Main, Action::Upgrade) | (Page::Setup, Action::Recover) => {
                 return self.begin_setup(
                     page,
                     id,
@@ -329,6 +353,7 @@ impl App {
                         config_toml: None,
                         use_saved: true,
                         switching: false,
+                        recover: matches!(page, Page::Setup),
                     },
                 );
             }
@@ -509,8 +534,8 @@ fn main() -> Result<()> {
                     app.state = *state;
                     app.refresh();
                     if app.first_poll
-                        && app.state.status.is_none()
-                        && !app.preferences.offered_setup
+                        && (app.state.has_pending || app.state.recovery_needed
+                            || (app.state.status.is_none() && !app.preferences.offered_setup))
                     {
                         app.preferences.offered_setup = true;
                         if let Err(error) = app
@@ -534,8 +559,12 @@ fn main() -> Result<()> {
                 app.next_poll = Instant::now();
                 if let Some((page, id)) = reply {
                     app.result(page, id, result);
-                } else if let Err(error) = result {
-                    App::notify_error(&error);
+                } else {
+                    match result {
+                        Ok(Value::String(message)) => platform::notify("Hypha", &message),
+                        Err(error) => App::notify_error(&error),
+                        _ => (),
+                    }
                 }
             }
             Event::UserEvent(UserEvent::SetupProgress(stage)) => {
@@ -543,11 +572,13 @@ fn main() -> Result<()> {
                     setup.send("progress", &json!(stage));
                 }
             }
-            Event::UserEvent(UserEvent::SetupResult(page, id, result)) => {
+            Event::UserEvent(UserEvent::SetupResult(page, id, result, state)) => {
                 app.setup_running = false;
-                app.state = State::default();
-                app.state.has_config = app.paths.config.is_file();
+                app.state = *state;
                 app.refresh();
+                if let Some(setup) = &app.setup {
+                    setup.send("activation", &json!({"has_pending": app.state.has_pending, "recovery_needed": app.state.recovery_needed}));
+                }
                 app.next_poll = Instant::now();
                 app.result(
                     page,

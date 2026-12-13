@@ -43,6 +43,7 @@
       <div class="page-heading"><div><h1>路由与出口</h1><p>管理互联网出口与远端局域网访问</p></div></div>
       <h2>全局出口节点</h2><div id="exit-list" class="card list"></div>
       <div class="section-heading"><h2>局域网子网路由</h2><label class="toggle"><input id="accept" type="checkbox" disabled>接收远端子网路由</label></div>
+      <p id="accept-mode" class="muted small" hidden></p>
       <div id="subnet-list" class="card list"></div>
       <form id="advertise-form" class="card editor"><h2>本机通告子网</h2><label for="advertised">IPv4 CIDR，可用逗号或换行分隔</label><div class="line"><textarea id="advertised" rows="2" placeholder="192.168.40.0/24"></textarea><button id="advertise-save" type="submit" disabled>保存通告</button></div></form>
     </section>

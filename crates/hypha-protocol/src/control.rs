@@ -122,6 +122,15 @@ pub struct ExitNodeStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptRoutesMode {
+    Off,
+    Unavailable,
+    TunnelOnly,
+    System,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlResponse {
     Status {
@@ -138,6 +147,8 @@ pub enum ControlResponse {
         paused: bool,
         #[serde(default)]
         accept_routes: bool,
+        #[serde(default)]
+        accept_routes_mode: Option<AcceptRoutesMode>,
         #[serde(default)]
         advertised_routes: Vec<String>,
         #[serde(default)]

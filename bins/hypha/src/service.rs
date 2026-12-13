@@ -6,6 +6,73 @@ use std::process::Command;
 
 use anyhow::{anyhow, Context, Result};
 
+#[cfg(target_os = "macos")]
+pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
+    let domain = hypha_config::normalize_dns_domain(&params.dns_domain)?;
+    reconcile_resolvers(
+        Path::new("/etc/resolver"),
+        params.dns_listen.map(|address| (domain.as_str(), address)),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn reconcile_resolvers(dir: &std::path::Path, target: Option<(&str, SocketAddr)>) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    const MARKER: &str = "# Managed by Hypha Mesh VPN";
+    let managed = |text: &str| text.lines().next() == Some(MARKER);
+    if let Some((domain, address)) = target {
+        std::fs::create_dir_all(dir)?;
+        let destination = dir.join(domain);
+        match std::fs::symlink_metadata(&destination) {
+            Ok(metadata) => anyhow::ensure!(
+                metadata.is_file() && managed(&std::fs::read_to_string(&destination)?),
+                "user resolver already exists at {}",
+                destination.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(
+            temporary,
+            "{MARKER}\nnameserver {}\nport {}",
+            address.ip(),
+            address.port()
+        )?;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(destination)?;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if Some(entry.file_name().as_os_str())
+            == target.map(|(domain, _)| std::ffi::OsStr::new(domain))
+        {
+            continue;
+        }
+        if entry.file_type()?.is_file()
+            && std::fs::read_to_string(entry.path()).is_ok_and(|text| managed(&text))
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn configure_dns(_: &ServiceInstallParams) -> Result<()> {
+    Ok(())
+}
+
 pub struct ServiceInstallParams {
     pub hyphad_bin: PathBuf,
     pub config_path: PathBuf,
@@ -147,29 +214,6 @@ pub fn install_service(params: &ServiceInstallParams) -> Result<()> {
         }
     }
 
-    // Auto-configure macOS Split DNS via `/etc/resolver/<dns_domain>` (zero impact on other domains)
-    if let Some(dns_addr) = params.dns_listen {
-        let domain = params.dns_domain.trim().trim_matches('.').to_lowercase();
-        if !domain.is_empty() {
-            let resolver_file = format!("/etc/resolver/{domain}");
-            let _ = std::fs::create_dir_all("/etc/resolver");
-            let content = format!(
-                "# Managed by Hypha Mesh VPN\nnameserver {}\nport {}\n",
-                dns_addr.ip(),
-                dns_addr.port()
-            );
-            match std::fs::write(&resolver_file, content) {
-                Ok(()) => println!(
-                    "  MagicDNS : *.{domain} -> {} (via {resolver_file})",
-                    dns_addr
-                ),
-                Err(error) => {
-                    eprintln!("MagicDNS resolver setup failed at {resolver_file}: {error}")
-                }
-            }
-        }
-    }
-
     println!("Installed and started macOS LaunchDaemon: {MACOS_PLIST_PATH}");
     println!("  Binary : {}", daemon_bin.display());
     println!("  Config : {}", params.config_path.display());
@@ -189,17 +233,7 @@ pub fn uninstall_service() -> Result<()> {
             format!("failed to remove {MACOS_PLIST_PATH} (run with `sudo hypha service uninstall`)")
         })?;
     }
-    // Clean up any Hypha-managed `/etc/resolver/*` Split DNS files
-    if let Ok(entries) = std::fs::read_dir("/etc/resolver") {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                if text.contains("# Managed by Hypha Mesh VPN") {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
-    }
+    reconcile_resolvers(Path::new("/etc/resolver"), None)?;
     println!("Uninstalled macOS LaunchDaemon: {MACOS_PLIST_PATH}");
     Ok(())
 }
@@ -223,6 +257,53 @@ pub fn service_status() -> Result<()> {
         println!("Hypha macOS LaunchDaemon (io.hypha.daemon) is NOT running.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_scheduler_uses_distinct_unicode_action_fields_and_updates_before_stopping() {
+        assert_eq!(
+            quote_windows_argument(r"C:\目录 with spaces\"),
+            r#""C:\目录 with spaces\\""#
+        );
+        assert_eq!(quote_windows_argument(r#"x\"y"#), r#""x\\\"y""#);
+        let script = WINDOWS_REGISTER_TASK;
+        assert!(script.contains("$exec.Path = $env:HYPHA_TASK_EXECUTABLE"));
+        assert!(script.contains("$exec.Arguments = $env:HYPHA_TASK_ARGUMENTS"));
+        assert!(
+            script.find("$folder.RegisterTaskDefinition").unwrap()
+                < script.find("$replacement.Stop").unwrap()
+        );
+        assert!(script.contains("$folder.RegisterTask($name, $oldXml"));
+        assert!(script.contains("$folder.DeleteTask($name, 0)"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_dns_switch_preserves_user_resolvers_and_previous_suffix_on_failure() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let loopback = "127.0.0.1:15353".parse().unwrap();
+        reconcile_resolvers(dir, Some(("old.test", loopback))).unwrap();
+        fs::write(dir.join("user.test"), "nameserver 192.0.2.1\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("old.test"), dir.join("alias.test")).unwrap();
+        assert!(reconcile_resolvers(dir, Some(("user.test", loopback))).is_err());
+        assert!(dir.join("old.test").is_file());
+        reconcile_resolvers(dir, Some(("new.test", loopback))).unwrap();
+        assert!(!dir.join("old.test").exists());
+        assert!(dir.join("alias.test").is_symlink());
+        assert_eq!(
+            fs::read_to_string(dir.join("user.test")).unwrap(),
+            "nameserver 192.0.2.1\n"
+        );
+        reconcile_resolvers(dir, Some(("old.test", loopback))).unwrap();
+        assert!(!dir.join("new.test").exists());
+        assert!(dir.join("old.test").exists());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -308,53 +389,123 @@ pub fn service_status() -> Result<()> {
 #[cfg(target_os = "windows")]
 const WIN_TASK_NAME: &str = "HyphaDaemon";
 
+#[cfg(any(windows, test))]
+fn quote_windows_argument(arg: &str) -> String {
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        quoted.extend(std::iter::repeat_n(
+            '\\',
+            if ch == '"' {
+                backslashes * 2 + 1
+            } else {
+                backslashes
+            },
+        ));
+        backslashes = 0;
+        quoted.push(ch);
+    }
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+// Register through the Task Scheduler COM API. An update validates the replacement
+// before stopping any running instance. Retain the old XML and running state for rollback.
+#[cfg(any(windows, test))]
+const WINDOWS_REGISTER_TASK: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+$scheduler = New-Object -ComObject 'Schedule.Service'
+$scheduler.Connect()
+$folder = $scheduler.GetFolder('\')
+$name = $env:HYPHA_TASK_NAME
+$previous = $null
+try { $previous = $folder.GetTask($name) } catch {
+    if ($_.Exception.HResult -ne -2147024894 -and $_.Exception.InnerException.HResult -ne -2147024894) { throw }
+}
+$oldXml = $null
+$oldRunning = $false
+if ($null -ne $previous) {
+    $oldXml = $previous.Xml
+    $oldRunning = $previous.GetInstances(0).Count -gt 0
+}
+$task = $scheduler.NewTask(0)
+$task.Principal.UserId = 'SYSTEM'
+$task.Principal.LogonType = 5
+$task.Principal.RunLevel = 1
+$task.Settings.ExecutionTimeLimit = 'PT0S'
+$task.Settings.DisallowStartIfOnBatteries = $false
+$task.Settings.StopIfGoingOnBatteries = $false
+$null = $task.Triggers.Create(8)
+$exec = $task.Actions.Create(0)
+$exec.Path = $env:HYPHA_TASK_EXECUTABLE
+$exec.Arguments = $env:HYPHA_TASK_ARGUMENTS
+# TASK_CREATE_OR_UPDATE | TASK_IGNORE_REGISTRATION_TRIGGERS
+$replacement = $folder.RegisterTaskDefinition($name, $task, 38, 'SYSTEM', $null, 5, $null)
+try {
+    $replacement.Stop(0)
+    for ($i = 0; $replacement.GetInstances(0).Count -gt 0; $i++) {
+        if ($i -ge 50) { throw 'Previous task instance did not stop' }
+        Start-Sleep -Milliseconds 100
+    }
+    $null = $replacement.Run($null)
+} catch {
+    $failure = $_
+    try {
+        if ($null -ne $oldXml) {
+            $restored = $folder.RegisterTask($name, $oldXml, 38, 'SYSTEM', $null, 5, $null)
+            if ($oldRunning -and $restored.GetInstances(0).Count -eq 0) { $null = $restored.Run($null) }
+        } else {
+            $folder.DeleteTask($name, 0)
+        }
+    } catch { throw "Task replacement failed: $failure. Task restoration failed: $_" }
+    throw $failure
+}
+"#;
+
 #[cfg(target_os = "windows")]
 pub fn install_service(params: &ServiceInstallParams) -> Result<()> {
     let mut daemon_args = build_daemon_args(params);
     let log = params.config_path.with_file_name("hyphad.log");
     daemon_args.extend(["--log-file".to_owned(), log.display().to_string()]);
     let args = daemon_args
-        .into_iter()
-        .map(|a| format!("\"{a}\""))
+        .iter()
+        .map(|arg| quote_windows_argument(arg))
         .collect::<Vec<_>>()
         .join(" ");
-    let tr = format!("\"{}\" {}", params.hyphad_bin.display(), args);
-
-    let _ = Command::new("schtasks")
-        .args(["/End", "/TN", WIN_TASK_NAME])
-        .output();
-
-    let status = Command::new("schtasks")
+    let output = Command::new("powershell.exe")
         .args([
-            "/Create",
-            "/F",
-            "/SC",
-            "ONSTART",
-            "/RU",
-            "SYSTEM",
-            "/RL",
-            "HIGHEST",
-            "/TN",
-            WIN_TASK_NAME,
-            "/TR",
-            &tr,
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            WINDOWS_REGISTER_TASK,
         ])
-        .status()
-        .context("failed to run schtasks (run PowerShell as Administrator)")?;
-    if !status.success() {
-        return Err(anyhow!(
-            "failed to register Windows background task '{WIN_TASK_NAME}' (run as Administrator)"
-        ));
-    }
-
-    let start = Command::new("schtasks")
-        .args(["/Run", "/TN", WIN_TASK_NAME])
-        .status()?;
+        .env("HYPHA_TASK_NAME", WIN_TASK_NAME)
+        .env("HYPHA_TASK_EXECUTABLE", &params.hyphad_bin)
+        .env("HYPHA_TASK_ARGUMENTS", args)
+        .output()
+        .context("could not run Windows Task Scheduler registration")?;
     anyhow::ensure!(
-        start.success(),
-        "failed to start Windows background task '{WIN_TASK_NAME}'"
+        output.status.success(),
+        "Windows Task Scheduler registration failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
     );
 
+    println!("Installed and started Windows SYSTEM background service '{WIN_TASK_NAME}'!");
+    println!("  Binary : {}", params.hyphad_bin.display());
+    println!("  Config : {}", params.config_path.display());
+    println!("  Socket : {}", params.socket_path.display());
+    println!("\nYou can now double-click `hypha-tray.exe` as a normal user (no UAC / no console window)!");
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
     // Auto-configure Windows NRPT Split DNS rule for `.<dns_domain>` -> local MagicDNS IP (port 53)
     if let Some(dns_addr) = params.dns_listen {
         let domain = params.dns_domain.trim().trim_matches('.').to_lowercase();
@@ -378,11 +529,6 @@ pub fn install_service(params: &ServiceInstallParams) -> Result<()> {
         }
     }
 
-    println!("Installed and started Windows SYSTEM background service '{WIN_TASK_NAME}'!");
-    println!("  Binary : {}", params.hyphad_bin.display());
-    println!("  Config : {}", params.config_path.display());
-    println!("  Socket : {}", params.socket_path.display());
-    println!("\nYou can now double-click `hypha-tray.exe` as a normal user (no UAC / no console window)!");
     Ok(())
 }
 
@@ -390,9 +536,6 @@ pub fn install_service(params: &ServiceInstallParams) -> Result<()> {
 pub fn uninstall_service() -> Result<()> {
     let _ = Command::new("schtasks")
         .args(["/End", "/TN", WIN_TASK_NAME])
-        .output();
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", "hyphad.exe"])
         .output();
     let _ = Command::new("powershell")
         .args([

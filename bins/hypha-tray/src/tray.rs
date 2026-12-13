@@ -121,7 +121,12 @@ impl Tray {
     }
 
     pub fn update(&mut self, state: &State, copy: CopyPreference, working: bool) {
-        let (visual, description) = appearance(state, working);
+        let (visual, mut description) = appearance(state, working);
+        if state.recovery_needed {
+            description.push_str(" · 上次切换待恢复");
+        } else if state.has_pending {
+            description.push_str(" · 新身份待启用");
+        }
         if self.visual != visual {
             let _ = self.icon.set_icon(Some(build_tray_icon(visual)));
             self.visual = visual;
@@ -139,16 +144,27 @@ impl Tray {
         self.status.set_text(&description);
         let repair = state.status.is_some() || state.has_config;
         self.fix.set_enabled(
-            !state.initial && !working && (state.warning.is_some() || state.status.is_none()),
+            !state.initial
+                && !working
+                && (state.warning.is_some()
+                    || state.status.is_none()
+                    || state.has_pending
+                    || state.recovery_needed),
         );
-        self.fix.set_text(if repair {
+        self.fix.set_text(if state.recovery_needed {
+            "恢复上次切换…"
+        } else if state.has_pending {
+            "启用已保存的新身份…"
+        } else if repair {
             "查看异常与修复…"
         } else {
             "加入 Hypha 网络…"
         });
         self.actions.insert(
             self.fix.id().clone(),
-            if repair {
+            if state.has_pending || state.recovery_needed {
+                TrayAction::Setup
+            } else if repair {
                 TrayAction::Repair
             } else {
                 TrayAction::Setup
@@ -223,11 +239,15 @@ impl Tray {
         );
         let mut rows = vec![(
             "off".into(),
-            format!("{} 直接上网", if requested.is_none() { '✓' } else { ' ' }),
+            if status.exit_off() {
+                "✓ 直接上网".into()
+            } else {
+                "关闭出口".into()
+            },
             Some(TrayAction::Change(ControlRequest::SetExitNode {
                 target: None,
             })),
-            !working && requested.is_some(),
+            !working && status.can_close_exit(),
         )];
         for peer in peers.into_iter().filter(|peer| {
             peer.is_exit_node
@@ -258,12 +278,11 @@ impl Tray {
 
         let mut rows = vec![(
             "accept".into(),
-            if status.accept_routes {
-                "✓ 接收远端子网路由"
-            } else {
-                "   接收远端子网路由"
-            }
-            .into(),
+            format!(
+                "{} 接收远端子网路由 · {}",
+                if status.accept_routes { "✓" } else { " " },
+                status.accept_routes_description()
+            ),
             Some(TrayAction::Change(ControlRequest::SetAcceptRoutes {
                 enabled: !status.accept_routes,
             })),
@@ -380,7 +399,10 @@ fn appearance(state: &State, working: bool) -> (TrayVisualState, String) {
         (Disconnected, "已暂停")
     } else if state.warning.is_some() {
         (DegradedWarning, "连接异常")
-    } else if status.active_exit_node.is_some() || relayed(status) {
+    } else if (status.exit_node_status.state == hypha_protocol::ExitNodeState::Active
+        && status.readiness.as_ref().is_some_and(|r| r.tunnel_ready))
+        || relayed(status)
+    {
         (ConnectedRelayOrExit, "已连接")
     } else {
         (ConnectedDirect, "已连接")
@@ -395,4 +417,46 @@ fn appearance(state: &State, working: bool) -> (TrayVisualState, String) {
 fn relayed(status: &Status) -> bool {
     status.peers.iter().any(|peer| link_rank(peer) == 1)
         && !status.peers.iter().any(|peer| link_rank(peer) == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use hypha_protocol::ControlResponse;
+
+    use super::*;
+
+    #[test]
+    fn tray_presentation_from_ipc_status() {
+        let Some(path) = std::env::var_os("HYPHA_TRAY_STATUS_FIXTURE") else {
+            return;
+        };
+        let response: ControlResponse =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let status = Status::try_from(response).unwrap();
+        let explanation = status.exit_description().unwrap();
+        assert!(explanation.contains("接管失败"));
+        assert!(explanation.contains("no TUN device"));
+        assert!(!status.readiness.as_ref().unwrap().tunnel_ready);
+        assert!(status.can_close_exit());
+        assert!(!status.exit_off());
+        println!("main bridge exit_description: {explanation}");
+        println!("main bridge can_close_exit: {}", status.can_close_exit());
+        println!(
+            "main bridge accept_routes_description: {}",
+            status.accept_routes_description()
+        );
+        println!(
+            "main bridge editable LAN routes: {}",
+            status.advertised_routes.join(", ")
+        );
+        let mut state = State {
+            status: Some(status),
+            ..State::default()
+        };
+        state.update_warning();
+        let (_, tooltip) = appearance(&state, false);
+        assert!(tooltip.contains(&explanation));
+        assert!(!tooltip.contains("全局出口"));
+        println!("native tray tooltip: {tooltip}");
+    }
 }

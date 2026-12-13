@@ -201,8 +201,6 @@ impl DataPlaneState {
                     self.id_to_route.get(&entry.dst_id) == Some(entry)
                         && self.exit_peers.contains(&entry.dst_id)
                         && self.exit_scope != SplitDefaults::default()
-                        && (self.confirmed_exit == Some(entry.dst_id)
-                            || desired.exit == Some(*entry))
                 });
             }
             ExitRouting::TunnelOnly => {
@@ -219,7 +217,14 @@ impl DataPlaneState {
         requested: bool,
     ) -> (Option<NodeId>, ExitNodeStatus) {
         use ExitNodeState::*;
-        let active = self.exit_route.map(|route| route.dst_id);
+        let forwarding = self.exit_route.map(|route| route.dst_id);
+        let active = if mode == ExitRouting::System && !self.system_exit.ready {
+            // An endpoint which passed bypass verification can drain a partially installed
+            // split. Only the completed takeover is reported as active.
+            forwarding.filter(|id| self.confirmed_exit == Some(*id))
+        } else {
+            forwarding
+        };
         let (state, error) = match mode {
             ExitRouting::System if self.system_exit.ready && active.is_some() => (Active, None),
             ExitRouting::System

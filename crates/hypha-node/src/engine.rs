@@ -308,7 +308,9 @@ impl HyphaNode {
             .control_socket
             .clone();
         let ipc = match control_socket {
-            Some(path) => Some(ControlListener::bind(&path).await?),
+            Some(path) => {
+                Some(ControlListener::bind(&path, self.options.config_path.as_deref()).await?)
+            }
             None => None,
         };
         let mut tasks = JoinSet::new();
@@ -823,6 +825,15 @@ impl HyphaNodeHandle {
             peers,
             paused: ctrl.paused,
             accept_routes: ctrl.accept_routes,
+            accept_routes_mode: Some(if !ctrl.accept_routes {
+                hypha_protocol::AcceptRoutesMode::Off
+            } else if ctrl.paused || !ctrl.readiness().tunnel_ready {
+                hypha_protocol::AcceptRoutesMode::Unavailable
+            } else if self.shared.exit_routing == ExitRouting::System {
+                hypha_protocol::AcceptRoutesMode::System
+            } else {
+                hypha_protocol::AcceptRoutesMode::TunnelOnly
+            }),
             advertised_routes: ctrl.router.local_advertised_routes().to_vec(),
             subnet_routes,
             api_addr: ctrl.api_bound_addr,
@@ -1174,10 +1185,12 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
         ControlRequest::SetAcceptRoutes { enabled } => {
             match handle.set_accept_routes(enabled).await {
                 Ok(()) => ControlResponse::Ok {
-                    message: if enabled && !supports_system_routes() {
-                        "accept_routes enabled for TUN traffic. Automatic system route installation is unavailable on this platform.".into()
+                    message: if enabled && !handle.readiness().await.tunnel_ready {
+                        "Accept Routes requested. The tunnel is unavailable.".into()
+                    } else if enabled && !supports_system_routes() {
+                        "Accept Routes requested. Only traffic already entering TUN can use remote subnets. System routes are not installed.".into()
                     } else {
-                        format!("accept_routes set to {enabled}")
+                        format!("Accept Routes requested: {enabled}")
                     },
                 },
                 Err(e) => ControlResponse::Error {

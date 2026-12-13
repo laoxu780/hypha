@@ -5,6 +5,9 @@ let autostart = false;
 let busy = false;
 let exitDescription = null;
 let requestedExit = null;
+let exitOff = false;
+let canCloseExit = false;
+let acceptRoutesDescription;
 let page = 'devices';
 let peerView = null;
 let viewpoint;
@@ -34,7 +37,7 @@ function notice(text, error = false) {
 async function run(action, fields, success) {
   try {
     const value = await rpc(action, fields);
-    if (success) notice(success);
+    if (success) notice(success ?? value);
     return value;
   } catch (error) { notice(error.message, true); }
 }
@@ -72,6 +75,7 @@ function render() {
   const status = state.status;
   const disabled = busy || temporaryBusy || !status;
   const warning = state.warning;
+  const activation = state.recovery_needed ? '上次切换待恢复' : state.has_pending ? '新网络身份待启用' : null;
   $('network').textContent = status?.network_name ?? 'Mesh VPN';
   $('connection-label').textContent = status?.paused ? '连接已暂停' : !status && (busy || state.initial) ? '连接中' : warning ? '连接异常' : status ? '已连接' : state.has_config ? '后台服务离线' : '尚未连接';
   $('connection-dot').className = `dot ${warning ? 'warning' : status && !status.paused ? 'good' : ''}`;
@@ -81,12 +85,12 @@ function render() {
   setDisabled('pause', disabled);
   $('exit-banner').hidden = !exitDescription;
   $('exit-banner-text').textContent = exitDescription ?? '';
-  $('exit-off').hidden = !requestedExit;
+  $('exit-off').hidden = !canCloseExit;
   setDisabled('exit-off', disabled);
-  showText($('warning'), warning ? `${warning}。可在「设置与安全」查看后台日志。` : state.mesh_error);
+  showText($('warning'), [activation, warning && `${warning}。可在「设置与安全」查看后台日志。`, !warning && state.mesh_error].filter(Boolean).join(' · '));
   $('offline').hidden = !!status;
   $('offline-label').textContent = state.has_config ? '后台服务尚未连接' : '加入网络后可查看设备和路由';
-  $('device-setup').textContent = state.has_config ? '连接后台服务' : '加入网络';
+  $('device-setup').textContent = activation ?? (state.has_config ? '连接后台服务' : '加入网络');
   $('device-content').hidden = !status;
   $('device-count').textContent = status ? `${nodes().filter(node => node.online).length} 台在线 / ${nodes().length} 台设备` : '通过本机后台服务访问 Mesh';
   setDisabled('invite-open', disabled || !state.mesh?.can_invite);
@@ -100,6 +104,7 @@ function render() {
   }
   setDisabled('accept', disabled);
   $('accept').checked = !!status?.accept_routes;
+  showText($('accept-mode'), acceptRoutesDescription);
   setDisabled('advertised', disabled);
   setDisabled('advertise-save', disabled);
   if (!advertisedDirty) $('advertised').value = status?.advertised_routes.join(', ') ?? '';
@@ -132,7 +137,7 @@ function selectPage(name) {
 document.querySelectorAll('.nav').forEach(tab => tab.addEventListener('click', () => selectPage(tab.dataset.page)));
 onNative('settings', () => selectPage('settings'));
 onNative('state', update => {
-  ({ state, preferences, autostart, busy, exit_description: exitDescription, requested_exit: requestedExit } = update);
+  ({ state, preferences, autostart, busy, exit_description: exitDescription, requested_exit: requestedExit, exit_off: exitOff, can_close_exit: canCloseExit, accept_routes_description: acceptRoutesDescription } = update);
   const network = state.status && `${state.status.network_name}/${state.status.self_ip}`;
   if (network !== lastNetwork) {
     lastNetwork = network;
@@ -175,9 +180,9 @@ function renderDevices() {
 function renderRoutes(disabled) {
   const status = state.status;
   const exits = nodes().filter(node => node.is_exit_node || status.exit_nodes.includes(node.name)).sort(compareNodes);
-  renderChanged('routes', [disabled, requestedExit, exits.map(n => [n.name,n.virtual_ip,n.online,n.direct,n.rtt_ms]), status?.subnet_routes], () => {
+  renderChanged('routes', [disabled, requestedExit, exitOff, canCloseExit, exits.map(n => [n.name,n.virtual_ip,n.online,n.direct,n.rtt_ms]), status?.subnet_routes], () => {
     const requested = requestedExit;
-    const options = [[null, '直接上网', '使用本机网络', false], ...exits.map(node => [node.virtual_ip, node.name, `${node.virtual_ip} · ${link(node)}`, !node.online])];
+    const options = [[null, exitOff ? '直接上网' : '关闭出口', exitOff ? '使用本机网络' : '请求撤销出口路由', !canCloseExit], ...exits.map(node => [node.virtual_ip, node.name, `${node.virtual_ip} · ${link(node)}`, !node.online])];
     $('exit-list').replaceChildren(...options.map(([target, name, detail, offline]) => {
       const row = element('label', null, 'route-option');
       const label = element('span');
@@ -186,7 +191,7 @@ function renderRoutes(disabled) {
       radio.type = 'radio';
       radio.name = 'exit-node';
       radio.setAttribute('aria-label', name);
-      radio.checked = target ? requested === target || requested?.toLowerCase() === name.toLowerCase() : !requested;
+      radio.checked = target ? requested === target || requested?.toLowerCase() === name.toLowerCase() : exitOff;
       radio.disabled = disabled || offline;
       radio.addEventListener('change', () => change('exit_node', { target }, target ? `已请求切换至出口 ${name}` : '已请求关闭出口'));
       row.append(label, radio);
@@ -358,7 +363,7 @@ $('copy-domain').addEventListener('click', () => copy($('copy-domain').textConte
 $('copy-ip').addEventListener('click', () => copy($('copy-ip').textContent));
 $('pause').addEventListener('click', () => { const paused = !state.status.paused; change('pause', { paused }, paused ? '连接已暂停' : '连接已恢复'); });
 $('exit-off').addEventListener('click', () => change('exit_node', { target: null }, '已请求关闭出口'));
-$('accept').addEventListener('change', () => { const enabled = $('accept').checked; $('accept').checked = !!state.status?.accept_routes; change('accept_routes', { enabled }, enabled ? '已开启接收远端子网路由' : '已关闭接收远端子网路由'); });
+$('accept').addEventListener('change', () => { const enabled = $('accept').checked; $('accept').checked = !!state.status?.accept_routes; change('accept_routes', { enabled }); });
 $('advertised').addEventListener('input', () => { advertisedDirty = true; });
 $('advertise-form').addEventListener('submit', async event => {
   event.preventDefault();

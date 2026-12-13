@@ -17,6 +17,7 @@ ADVERTISE_ROUTES=""
 ACCEPT_ROUTES="0"
 ENABLE_MASQUERADE="1"
 DNS_LISTEN=""
+API_LISTEN=""
 TCP_FALLBACK=""
 
 if [ -f "${CFG_FILE}" ]; then
@@ -111,6 +112,9 @@ start_hypha() {
     fi
     if [ "${ACCEPT_ROUTES}" = "1" ]; then
         args+=("--accept-routes")
+    fi
+    if [ -n "${API_LISTEN}" ]; then
+        args+=("--api-listen" "${API_LISTEN}")
     fi
     if [ -n "${DNS_LISTEN}" ]; then
         args+=("--dns-listen" "${DNS_LISTEN}")

@@ -144,6 +144,13 @@ pub fn notify(title: &str, body: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum InstallMode {
+    Upgrade,
+    Pending,
+    Recover,
+}
+
 /// One-click elevated service installation (Tailscale-style single OS permission prompt).
 /// Copies/registers `hyphad` as a persistent OS background service and starts it immediately.
 pub fn install_service_elevated(
@@ -151,12 +158,18 @@ pub fn install_service_elevated(
     hyphad_bin: &Path,
     config_path: &Path,
     socket_path: &Path,
+    mode: InstallMode,
 ) -> Result<()> {
+    let flags = match mode {
+        InstallMode::Upgrade => "",
+        InstallMode::Pending => "--activate-pending",
+        InstallMode::Recover => "--recover",
+    };
     #[cfg(target_os = "macos")]
     {
         let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
         let shell_cmd = format!(
-            "{} --config {} --socket {} service install --no-wait --hyphad {}",
+            "{} --config {} --socket {} service install {flags} --hyphad {}",
             q(hypha_bin),
             q(config_path),
             q(socket_path),
@@ -176,12 +189,14 @@ pub fn install_service_elevated(
 
     #[cfg(target_os = "windows")]
     {
+        let result_file = tempfile::NamedTempFile::new()?;
         let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let args = format!(
-            "--config \"{}\" --socket \"{}\" service install --no-wait --hyphad \"{}\"",
+            "--config \"{}\" --socket \"{}\" service install {flags} --hyphad \"{}\" --activation-error-file \"{}\"",
             config_path.display(),
             socket_path.display(),
-            hyphad_bin.display()
+            hyphad_bin.display(),
+            result_file.path().display(),
         );
         let ps = format!(
             "$p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode",
@@ -193,9 +208,14 @@ pub fn install_service_elevated(
             .output()
             .context("failed to trigger Windows UAC elevation")?;
         if !out.status.success() {
+            let detail = std::fs::read_to_string(result_file.path()).unwrap_or_default();
             return Err(anyhow!(
                 "UAC 授权取消或服务安装失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                if detail.is_empty() {
+                    String::from_utf8_lossy(&out.stderr).trim().to_owned()
+                } else {
+                    detail
+                }
             ));
         }
         Ok(())
@@ -203,21 +223,22 @@ pub fn install_service_elevated(
 
     #[cfg(target_os = "linux")]
     {
-        let out = Command::new("pkexec")
-            .args([
-                &hypha_bin.display().to_string(),
-                "--config",
-                &config_path.display().to_string(),
-                "--socket",
-                &socket_path.display().to_string(),
-                "service",
-                "install",
-                "--no-wait",
-                "--hyphad",
-                &hyphad_bin.display().to_string(),
-            ])
-            .output()
-            .context("failed to invoke pkexec")?;
+        let mut command = Command::new("pkexec");
+        command.args([
+            &hypha_bin.display().to_string(),
+            "--config",
+            &config_path.display().to_string(),
+            "--socket",
+            &socket_path.display().to_string(),
+            "service",
+            "install",
+            "--hyphad",
+            &hyphad_bin.display().to_string(),
+        ]);
+        if !flags.is_empty() {
+            command.arg(flags);
+        }
+        let out = command.output().context("failed to invoke pkexec")?;
         if !out.status.success() {
             return Err(anyhow!(
                 "系统授权已取消或服务启动失败（{}）{}",

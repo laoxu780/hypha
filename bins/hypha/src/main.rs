@@ -1,3 +1,4 @@
+mod activation;
 mod service;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -197,6 +198,18 @@ enum ServiceCommands {
         #[arg(long)]
         no_wait: bool,
 
+        /// Activate the desktop's saved pending configuration, with rollback on failure.
+        #[arg(long, conflicts_with = "no_wait")]
+        activate_pending: bool,
+
+        /// Recover the prior service after an interrupted desktop activation.
+        #[arg(long, conflicts_with_all = ["no_wait", "activate_pending"])]
+        recover: bool,
+
+        /// Report the activation error to the desktop across Windows elevation.
+        #[arg(long, hide = true)]
+        activation_error_file: Option<PathBuf>,
+
         /// Optional MagicDNS listen address (e.g. 127.0.0.1:5353)
         #[arg(long)]
         dns_listen: Option<SocketAddr>,
@@ -378,6 +391,7 @@ async fn main() -> Result<()> {
                     exit_node_status,
                     exit_nodes,
                     readiness,
+                    ..
                 } => {
                     println!(
                         "Hypha Mesh: {network_name}  |  Self: {self_name}.{dns_domain} ({self_ip}, id={self_id:08x}{}{})",
@@ -654,6 +668,9 @@ async fn main() -> Result<()> {
                 hyphad,
                 api_listen,
                 no_wait,
+                activate_pending,
+                recover,
+                activation_error_file,
                 dns_listen,
                 accept_routes,
                 advertise_routes,
@@ -661,6 +678,38 @@ async fn main() -> Result<()> {
                 tcp_fallback,
                 tcp_public_endpoints,
             } => {
+                if activate_pending || recover {
+                    let absolute = std::path::absolute(&config_path)?;
+                    let hyphad_bin = resolve_hyphad_path(hyphad)?;
+                    let runtime = tokio::runtime::Handle::current();
+                    let result = tokio::task::spawn_blocking(move || {
+                        activation::run(&absolute, &hyphad_bin, recover, &runtime)
+                    })
+                    .await?;
+                    #[cfg(windows)]
+                    if let (Err(error), Some(path)) = (&result, activation_error_file) {
+                        use std::io::Write;
+                        use std::os::windows::fs::OpenOptionsExt;
+                        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                        if let Ok(mut file) = std::fs::OpenOptions::new()
+                            .append(true)
+                            .read(true)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                            .open(path)
+                        {
+                            if file.metadata().is_ok_and(|m| {
+                                use std::os::windows::fs::MetadataExt;
+                                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                                m.is_file() && m.len() == 0 && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                            }) {
+                                let _ = writeln!(file, "{error:#}");
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    let _ = activation_error_file;
+                    return result;
+                }
                 let mut cfg = NodeConfig::load(&config_path)?;
                 let sock_path = std::path::absolute(resolve_socket_path(cli.socket, Some(&cfg)))?;
                 let hyphad_bin = resolve_hyphad_path(hyphad)?;
@@ -700,20 +749,22 @@ async fn main() -> Result<()> {
                     cfg.save(&config_path)?;
                 }
                 let config_path = config_path.canonicalize()?;
-                install_service(&ServiceInstallParams {
+                let params = ServiceInstallParams {
                     hyphad_bin,
                     config_path,
                     socket_path: sock_path.clone(),
                     api_listen,
                     dns_listen: effective_dns,
                     dns_domain,
-                })?;
+                };
+                install_service(&params)?;
                 if no_wait {
+                    // Keep the existing fast registration behavior for explicit CLI callers.
+                    // Desktop activation always checks readiness before changing resolvers.
+                    service::configure_dns(&params)?;
                     return Ok(());
                 }
-                match hypha_client::wait_for_daemon(&sock_path, std::time::Duration::from_secs(8))
-                    .await?
-                {
+                match activation::wait_for_identity(&params.config_path, &cfg, false).await? {
                     ControlResponse::Status {
                         readiness: Some(state),
                         ..
@@ -725,6 +776,9 @@ async fn main() -> Result<()> {
                         if let Some(error) = state.dns_error {
                             eprintln!("Tunnel ready. MagicDNS unavailable: {error}");
                         } else {
+                            if state.dns_addr.is_some() {
+                                service::configure_dns(&params)?;
+                            }
                             println!("Tunnel ready.");
                         }
                     }

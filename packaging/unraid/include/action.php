@@ -29,6 +29,7 @@ function hypha_load_cfg($cfgFile) {
         'ADVERTISE_ROUTES'  => '',
         'ACCEPT_ROUTES'     => '0',
         'ENABLE_MASQUERADE' => '1',
+        'API_LISTEN'        => '',
         'DNS_LISTEN'        => '',
         'TCP_FALLBACK'      => '',
     ];

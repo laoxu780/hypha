@@ -94,6 +94,24 @@ pub fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+/// Paths next to the active configuration used by desktop service activation.
+pub struct ActivationPaths<'a>(pub &'a Path);
+
+impl ActivationPaths<'_> {
+    pub fn pending(&self) -> PathBuf {
+        self.0.with_extension("toml.pending")
+    }
+    pub fn backup(&self) -> PathBuf {
+        self.0.with_extension("toml.bak")
+    }
+    pub fn journal(&self) -> PathBuf {
+        self.0.with_extension("toml.activating")
+    }
+    pub fn lock(&self) -> PathBuf {
+        self.0.with_extension("toml.setup-lock")
+    }
+}
+
 pub fn default_config_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))

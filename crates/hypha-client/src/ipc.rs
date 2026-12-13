@@ -64,19 +64,7 @@ async fn request(socket_path: &Path, req: &ControlRequest) -> Result<ControlResp
     {
         match open_control_pipe(socket_path).await {
             Ok(stream) => return exchange(stream, req).await,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Allow updated clients to talk to an older daemon during upgrades.
-                let endpoint = std::fs::read_to_string(socket_path).with_context(|| {
-                    format!("could not find Hypha IPC at {}", socket_path.display())
-                })?;
-                let address: std::net::SocketAddr = endpoint.trim().parse()?;
-                anyhow::ensure!(
-                    address.ip().is_loopback(),
-                    "legacy IPC endpoint must be local"
-                );
-                return exchange(tokio::net::TcpStream::connect(address).await?, req).await;
-            }
-            Err(error) => return Err(error).context("could not open the Hypha named pipe"),
+            Err(error) => return Err(error).context("could not open the Hypha named pipe; upgrade older loopback IPC services with `hypha service install`"),
         }
     }
     #[cfg(unix)]

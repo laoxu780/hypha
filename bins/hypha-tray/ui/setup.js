@@ -6,9 +6,21 @@ let imported;
 let stage = 0;
 let joining = false;
 let lastInput;
+let pendingActivation = false;
+let recovery = false;
+let hasConfig = false;
+let isSwitching = false;
+
+function activation(update) {
+  ({ has_pending: pendingActivation, recovery_needed: recovery } = update);
+  $('use-saved').hidden = !(pendingActivation || recovery || (hasConfig && !isSwitching));
+  $('use-saved').textContent = recovery ? '恢复上次切换' : pendingActivation ? '启用已保存的新身份' : '使用已保存配置';
+  readyToJoin();
+}
+onNative('activation', activation);
 
 function readyToJoin() {
-  $('join').disabled = joining || !(imported || (preview && !preview.expired && (!preview.expires_at || preview.expires_at * 1000 > Date.now())));
+  $('join').disabled = joining || pendingActivation || recovery || !(imported || (preview && !preview.expired && (!preview.expires_at || preview.expires_at * 1000 > Date.now())));
 }
 
 function updatePreview() {
@@ -91,7 +103,7 @@ async function setup(input) {
   $('setup-progress').hidden = false;
   setStage(input.use_saved ? 1 : 0);
   try {
-    const status = await rpc('setup', input, 15 * 60 * 1000);
+    const status = await rpc(recovery ? 'recover' : 'setup', recovery ? {} : input, 15 * 60 * 1000);
     setStage(3);
     $('setup-progress').hidden = true;
     $('setup-done').hidden = false;
@@ -100,8 +112,8 @@ async function setup(input) {
     imported = lastInput = preview = null;
     const dns = `${status.self_name}.${status.dns_domain}`;
     const warning = status.readiness?.dns_error || (!status.readiness?.dns_addr && 'MagicDNS 未启用');
-    $('done-title').textContent = warning ? '隧道已通 · MagicDNS 不可用' : '连接就绪';
-    showText($('done-warning'), warning);
+    $('done-title').textContent = status.paused ? '已恢复原网络 · 连接已暂停' : warning ? '隧道已通 · MagicDNS 不可用' : '连接就绪';
+    showText($('done-warning'), status.paused ? '' : warning);
     $('done-ip').textContent = status.self_ip;
     $('done-domain').textContent = dns;
     for (const [id, text] of [['done-ip', status.self_ip], ['done-domain', dns]]) {
@@ -114,7 +126,11 @@ async function setup(input) {
     showText($('setup-error'), error.message);
     $('retry').hidden = $('back').hidden = false;
     $('retry').textContent = stage >= 1 ? '重新请求授权 / 重试' : '重试';
-    if (stage >= 1) $('use-saved').hidden = false;
+    if (pendingActivation || recovery) {
+      $('token').value = '';
+      $('import-config').value = '';
+      imported = lastInput = preview = null;
+    }
   } finally { joining = false; readyToJoin(); }
 }
 
@@ -125,14 +141,15 @@ $('join-form').addEventListener('submit', event => {
   setup({ input: imported ? null : $('token').value.trim(), config_toml: imported ?? null, name: $('device-name').value.trim() || null, use_saved: false });
 });
 $('use-saved').addEventListener('click', useSaved);
-$('retry').addEventListener('click', () => stage >= 1 ? useSaved() : setup(lastInput));
+$('retry').addEventListener('click', () => pendingActivation || recovery || stage >= 1 ? useSaved() : setup(lastInput));
 $('back').addEventListener('click', () => { $('setup-progress').hidden = true; $('setup-start').hidden = false; });
 $('open-main').addEventListener('click', () => rpc('open_main').catch(error => showText($('done-feedback'), error.message)));
 $('hide-setup').addEventListener('click', () => rpc('hide').catch(error => showText($('done-feedback'), error.message)));
-rpc('ready').then(({ switching, has_config }) => {
-  $('use-saved').hidden = !has_config || switching;
-  if (switching) {
+rpc('ready').then(update => {
+  ({ switching: isSwitching, has_config: hasConfig } = update);
+  if (isSwitching) {
     $('setup-title').textContent = '切换 Hypha 网络';
-    $('setup-intro').textContent = '覆盖前会把当前配置备份为 node.toml.bak。';
+    $('setup-intro').textContent = '新身份先保存，授权后再启用。切换失败时可恢复原网络。';
   }
+  activation(update);
 }).catch(error => showText($('setup-intro'), error.message));

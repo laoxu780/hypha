@@ -637,10 +637,45 @@ fn cancelled_takeover_never_reports_direct_while_a_split_can_still_land() {
     assert_eq!(status.state, ExitNodeState::Cleaning);
     assert_eq!(status.remaining_split_routes, ["0.0.0.0/1"]);
     assert_eq!(active, None);
-    assert_eq!(dp.borrow().lookup_route_for_ip(LOWER), None);
+    assert_eq!(dp.borrow().lookup_route_for_ip(LOWER), Some((out, true)));
+    assert_eq!(dp.borrow().lookup_route_for_ip(UPPER), None);
     reconcile_exit(&mut worker, &dp, None);
     assert_eq!(
         dp.borrow().exit_status(ExitRouting::System, false).1.state,
         ExitNodeState::Off
     );
+}
+
+#[test]
+fn failed_first_takeover_drains_a_residual_split_until_the_endpoint_disappears() {
+    let mut installer = installer();
+    let dp = RefCell::new(DataPlaneState::new(1, [0; 32], 1380));
+    let out = exit(PEER);
+    dp.borrow_mut().set_exit_peers(&[out]);
+    installer.backend.failed_add = Some(SPLIT_DEFAULTS[1]);
+    installer
+        .backend
+        .failed_delete
+        .extend([SPLIT_DEFAULTS[0]; 2]);
+    reconcile_exit(&mut installer, &dp, Some(PEER));
+    assert_eq!(dp.borrow().lookup_route_for_ip(LOWER), Some((out, true)));
+    assert_eq!(dp.borrow().lookup_route_for_ip(UPPER), None);
+    let (active, status) = dp.borrow().exit_status(ExitRouting::System, true);
+    assert_eq!(active, None);
+    assert_eq!(status.state, ExitNodeState::Cleaning);
+
+    dp.borrow_mut().set_exit_peers(&[]);
+    installer.backend.entries.remove(&(PEER, 32));
+    reconcile_exit(&mut installer, &dp, None);
+    assert_eq!(dp.borrow().lookup_route_for_ip(LOWER), None);
+    assert_eq!(
+        dp.borrow().exit_status(ExitRouting::System, false).1.state,
+        ExitNodeState::Cleaning
+    );
+    reconcile_exit(&mut installer, &dp, None);
+    assert_eq!(
+        dp.borrow().exit_status(ExitRouting::System, false).1.state,
+        ExitNodeState::Off
+    );
+    assert!(installer.backend.entries.is_empty());
 }

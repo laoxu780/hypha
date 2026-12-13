@@ -77,16 +77,19 @@ impl OsRouteInstaller {
         mut shutdown: watch::Receiver<bool>,
         shared: SharedNode,
     ) -> Result<()> {
-        let mut retry = tokio::time::interval(Duration::from_secs(5));
-        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !*shutdown.borrow() {
+            let retry = if !self.exit_ready && !self.splits.is_empty() {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(5)
+            };
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
                 result = desired.changed() => {
                     if result.is_err() { break; }
                 }
-                _ = retry.tick() => {}
+                _ = tokio::time::sleep(retry) => {}
             }
             let target = desired.borrow_and_update().clone();
             if target == DesiredOsRoutes::default() && self.is_clean() && self.exit_error.is_none()
@@ -289,8 +292,14 @@ impl<B: RouteBackend> Installer<B> {
             self.ensure_bypass(host, &tun)?;
         }
         self.check_bypasses(required, &tun)?;
+        // Publish a verified forwarding candidate as soon as a split starts capturing
+        // traffic. It remains useful during rollback even if the request has changed.
         self.fallback = Some(exit);
-        self.fallback_usable = true;
+        self.recheck_fallback();
+        ensure!(
+            self.fallback_usable,
+            "Exit Node endpoint has no verified physical bypass"
+        );
         for prefix in SPLIT_DEFAULTS {
             ensure!(
                 is_current(),
@@ -310,6 +319,11 @@ impl<B: RouteBackend> Installer<B> {
         // A policy route or a concurrent change may make a /32 ineffective once the
         // split defaults are present. Recheck before keeping the new default routes.
         self.check_bypasses(required, &tun)?;
+        self.recheck_fallback();
+        ensure!(
+            self.fallback_usable,
+            "Exit Node endpoint lost its verified physical bypass"
+        );
         ensure!(
             is_current(),
             "Exit Node routing changed while installing the split defaults"

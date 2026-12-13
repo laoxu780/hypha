@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use hypha_client::send_control_request;
-use hypha_config::{now_unix_secs, NodeConfig};
+use hypha_config::{now_unix_secs, ActivationPaths, NodeConfig};
 use hypha_protocol::{
-    ControlRequest, ControlResponse, ExitNodeState, ExitNodeStatus, InviteToken, MeshSnapshot,
-    NodeReadiness, PeerStatusInfo, SubnetRouteStatusInfo,
+    AcceptRoutesMode, ControlRequest, ControlResponse, ExitNodeState, ExitNodeStatus, InviteToken,
+    MeshSnapshot, NodeReadiness, PeerStatusInfo, SubnetRouteStatusInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -101,6 +101,7 @@ pub struct Status {
     pub external_addr: Option<std::net::SocketAddr>,
     pub paused: bool,
     pub accept_routes: bool,
+    pub accept_routes_mode: Option<AcceptRoutesMode>,
     pub advertised_routes: Vec<String>,
     pub subnet_routes: Vec<SubnetRouteStatusInfo>,
     pub active_exit_node: Option<String>,
@@ -118,9 +119,36 @@ impl Status {
 
     pub fn requested_exit(&self) -> Option<&str> {
         if self.exit_node_status.state == ExitNodeState::Unknown {
-            self.active_exit_node.as_deref()
+            self.requested_exit_node
+                .as_deref()
+                .or(self.active_exit_node.as_deref())
         } else {
             self.requested_exit_node.as_deref()
+        }
+    }
+
+    pub fn exit_off(&self) -> bool {
+        self.exit_node_status.state == ExitNodeState::Off
+            && self.exit_node_status.remaining_split_routes.is_empty()
+    }
+
+    pub fn can_close_exit(&self) -> bool {
+        self.requested_exit().is_some()
+            || self.active_exit_node.is_some()
+            || self.exit_node_status.state == ExitNodeState::Cleaning
+            || !self.exit_node_status.remaining_split_routes.is_empty()
+    }
+
+    pub fn accept_routes_description(&self) -> &str {
+        match self.accept_routes_mode {
+            Some(AcceptRoutesMode::Off) => "接收远端子网路由已关闭",
+            Some(AcceptRoutesMode::Unavailable) => "已请求接收远端子网路由 · 隧道当前不可用",
+            Some(AcceptRoutesMode::TunnelOnly) => {
+                "仅已进入隧道的流量可使用远端子网 · 不会安装系统路由"
+            }
+            Some(AcceptRoutesMode::System) => "已请求接收远端子网路由 · 系统路由由后台协调",
+            None if self.accept_routes => "已选接收远端子网路由 · 后台未报告生效范围",
+            None => "后台未报告子网路由生效范围",
         }
     }
 
@@ -128,22 +156,51 @@ impl Status {
         let requested = self.requested_exit();
         let active = self.active_exit_node.as_deref();
         let status = &self.exit_node_status;
+        if status.state == ExitNodeState::Cleaning
+            || (status.state != ExitNodeState::Active && !status.remaining_split_routes.is_empty())
+        {
+            let mut text = "正在清理出口路由".to_owned();
+            if !status.remaining_split_routes.is_empty() {
+                text.push_str(&format!(
+                    " · 剩余 {}",
+                    status.remaining_split_routes.join(", ")
+                ));
+            }
+            if let Some(node) = active {
+                text.push_str(&format!(" · 剩余流量经 {node} 转发"));
+            }
+            return Some(text);
+        }
         match status.state {
             ExitNodeState::Off => None,
-            ExitNodeState::Unknown => active.map(|node| format!("出口节点 · {node}")),
-            ExitNodeState::Active => active.map(|node| format!("全局出口 · {node}")),
+            ExitNodeState::Unknown => Some(requested.map_or_else(
+                || "出口生效状态未知".into(),
+                |node| format!("已选出口 · {node} · 生效状态未知"),
+            )),
+            ExitNodeState::Active
+                if self.readiness.as_ref().is_some_and(|r| r.tunnel_ready) && !self.paused =>
+            {
+                active.map(|node| format!("全局出口 · {node}"))
+            }
+            ExitNodeState::Active => Some("出口生效状态无法确认 · 隧道未就绪".into()),
             ExitNodeState::Waiting => requested.map(|node| format!("等待出口接管 · {node}")),
-            ExitNodeState::Cleaning => Some(match active {
-                Some(node) => format!("正在清理出口路由 · 仍经 {node} 转发"),
-                None => "正在清理出口路由".into(),
-            }),
-            ExitNodeState::Failed => Some(
-                status
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "出口节点接管失败".into()),
-            ),
-            ExitNodeState::TunnelOnly => active.map(|node| format!("隧道出口 · {node}")),
+            ExitNodeState::Cleaning => unreachable!(),
+            ExitNodeState::Failed => {
+                let mut text = requested.map_or_else(
+                    || "出口接管失败".into(),
+                    |node| format!("已选出口 · {node} · 接管失败"),
+                );
+                if let Some(error) = &status.error {
+                    text.push_str(&format!(" · {error}"));
+                }
+                Some(text)
+            }
+            ExitNodeState::TunnelOnly
+                if self.readiness.as_ref().is_some_and(|r| r.tunnel_ready) && !self.paused =>
+            {
+                active.map(|node| format!("仅隧道流量使用出口 · {node}"))
+            }
+            ExitNodeState::TunnelOnly => Some("出口生效状态无法确认 · 隧道未就绪".into()),
         }
     }
 
@@ -177,6 +234,7 @@ impl TryFrom<ControlResponse> for Status {
                 external_addr,
                 paused,
                 accept_routes,
+                accept_routes_mode,
                 advertised_routes,
                 subnet_routes,
                 active_exit_node,
@@ -195,7 +253,14 @@ impl TryFrom<ControlResponse> for Status {
                 external_addr,
                 paused,
                 accept_routes,
-                advertised_routes,
+                accept_routes_mode,
+                advertised_routes: advertised_routes
+                    .into_iter()
+                    .filter(|route| {
+                        hypha_router::parse_ipv4_cidr(route)
+                            .is_some_and(|(_, prefix, _)| prefix > 0)
+                    })
+                    .collect(),
                 subnet_routes,
                 active_exit_node,
                 requested_exit_node,
@@ -217,6 +282,8 @@ pub struct State {
     pub mesh: Option<Box<MeshSnapshot>>,
     pub mesh_error: Option<String>,
     pub has_config: bool,
+    pub has_pending: bool,
+    pub recovery_needed: bool,
     pub initial: bool,
     pub warning: Option<String>,
 }
@@ -242,6 +309,8 @@ pub async fn request(socket: &Path, request: ControlRequest) -> Result<ControlRe
 pub async fn query(paths: &Paths) -> State {
     let mut state = State {
         has_config: paths.config.is_file(),
+        has_pending: ActivationPaths(&paths.config).pending().is_file(),
+        recovery_needed: ActivationPaths(&paths.config).journal().is_file(),
         ..State::default()
     };
     let configured_id = NodeConfig::load(&paths.config)
@@ -364,6 +433,7 @@ pub enum Action {
         config_toml: Option<String>,
         use_saved: bool,
     },
+    Recover,
     Upgrade,
 }
 
@@ -452,6 +522,7 @@ pub struct SetupInput {
     pub config_toml: Option<String>,
     pub use_saved: bool,
     pub switching: bool,
+    pub recover: bool,
 }
 
 pub async fn setup_service(
@@ -464,6 +535,22 @@ pub async fn setup_service(
     let hyphad =
         platform::find_sibling_binary("hyphad").context("找不到同目录下的 hyphad 后台程序")?;
     let config_path = paths.config.clone();
+    let activation = ActivationPaths(&config_path);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(activation.lock())?;
+    lock.try_lock().context("另一窗口正在启用网络")?;
+    let pending = activation.pending();
+    let interrupted = activation.journal().is_file();
+    if !setup.use_saved {
+        ensure!(
+            !pending.is_file() && !interrupted,
+            "请先启用已保存的新身份或恢复上次切换"
+        );
+    }
     let socket = std::path::absolute(paths.socket())?;
 
     if !setup.use_saved {
@@ -499,53 +586,44 @@ pub async fn setup_service(
         if !importing {
             config.accept_routes = true;
         }
-        if config_path.is_file() {
-            ensure!(
-                setup.switching,
-                "node.toml 已由另一进程创建，请使用已保存配置"
-            );
-            let bytes = std::fs::read(&config_path).context("无法读取旧配置进行备份")?;
-            let backup = config_path.with_file_name("node.toml.bak");
-            write_private(&backup, &bytes).context("无法备份旧配置")?;
-        }
-        config.save(&config_path).context("无法写入 node.toml")?;
+        config.save(&pending).context("无法保存待启用身份")?;
     }
-
-    let config = NodeConfig::load(&config_path)?;
-    let expected = config.cert()?;
+    let mode = if setup.recover || interrupted {
+        platform::InstallMode::Recover
+    } else if pending.is_file() {
+        platform::InstallMode::Pending
+    } else {
+        platform::InstallMode::Upgrade
+    };
     progress(1);
     let install_config = config_path.clone();
     let install_socket = socket.clone();
-    tokio::task::spawn_blocking(move || {
-        platform::install_service_elevated(&hypha, &hyphad, &install_config, &install_socket)
+    let result = tokio::task::spawn_blocking(move || {
+        platform::install_service_elevated(&hypha, &hyphad, &install_config, &install_socket, mode)
     })
-    .await??;
-
-    progress(2);
-    let mut status = tokio::time::timeout(Duration::from_secs(22), async {
-        loop {
-            let response = tokio::time::timeout(
-                Duration::from_millis(600),
-                request(&socket, ControlRequest::Status),
-            )
-            .await;
-            if let Ok(Ok(response @ ControlResponse::Status { self_id, .. })) = response {
-                if self_id == expected.node_id {
-                    let status = Status::try_from(response)?;
-                    if status
-                        .readiness
-                        .as_ref()
-                        .is_some_and(|ready| ready.tunnel_ready)
-                    {
-                        return Ok::<_, anyhow::Error>(status);
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+    .await?;
+    if let Err(error) = result {
+        if pending.is_file() && !activation.journal().is_file() {
+            return Err(error.context("新身份已保存，可直接重试启用"));
         }
-    })
-    .await
-    .context("等待新配置的隧道就绪超时，请查看后台日志")??;
+        return Err(error);
+    }
+    if matches!(mode, platform::InstallMode::Recover) && pending.is_file() {
+        bail!("已恢复中断前的状态，新身份仍待启用");
+    }
+    progress(2);
+    let mut status = query(paths)
+        .await
+        .status
+        .context("后台服务未返回匹配身份")?;
+    ensure!(
+        status.paused
+            || status
+                .readiness
+                .as_ref()
+                .is_some_and(|ready| ready.tunnel_ready),
+        "已保存配置的隧道尚未就绪"
+    );
     if status.warning().is_none() {
         if let Err(error) = verify_system_dns(&status).await {
             if let Some(ready) = &mut status.readiness {
@@ -637,19 +715,35 @@ mod tests {
         assert_eq!(status.requested_exit(), Some("new"));
         assert_eq!(
             status.exit_description().as_deref(),
-            Some("正在清理出口路由 · 仍经 old 转发")
+            Some("正在清理出口路由 · 剩余 0.0.0.0/1 · 剩余流量经 old 转发")
         );
+        assert!(!status.exit_off());
+        assert!(status.can_close_exit());
 
         status.active_exit_node = None;
+        status.exit_node_status.remaining_split_routes.clear();
         status.exit_node_status.state = ExitNodeState::Failed;
         status.exit_node_status.error = Some("系统路由不可用".into());
         assert_eq!(status.requested_exit(), Some("new"));
-        assert_eq!(status.exit_description().as_deref(), Some("系统路由不可用"));
+        assert_eq!(
+            status.exit_description().as_deref(),
+            Some("已选出口 · new · 接管失败 · 系统路由不可用")
+        );
+
+        status.exit_node_status.state = ExitNodeState::Waiting;
+        assert_eq!(
+            status.exit_description().as_deref(),
+            Some("等待出口接管 · new")
+        );
+        status.exit_node_status.state = ExitNodeState::Unknown;
+        assert!(status.exit_description().unwrap().contains("生效状态未知"));
 
         status.requested_exit_node = None;
         status.exit_node_status.state = ExitNodeState::Off;
         assert_eq!(status.requested_exit(), None);
         assert_eq!(status.exit_description(), None);
+        assert!(status.exit_off());
+        assert!(!status.can_close_exit());
     }
 
     #[test]
