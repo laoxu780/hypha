@@ -203,6 +203,7 @@ impl HyphaNodeHandle {
         let (total_rx_bytes, total_tx_bytes, peer_stats_snap) = self.shared.traffic.snapshot();
         let acl_snap = self.shared.acl.status_snapshot();
         let ctrl = self.shared.control.read().await;
+        let (active_exit_node, exit_node_status) = self.shared.exit_status(&ctrl).await;
         let local_cert = ctrl.router.local_cert();
         let local_id = local_cert.node_id;
 
@@ -430,7 +431,9 @@ impl HyphaNodeHandle {
             listen_v6_addr: self.transport.local_v6_addr(),
             external_addr: ctrl.puncher.external_addr(),
             uptime_secs: ctrl.started_at.elapsed().as_secs(),
-            active_exit_node: ctrl.exit_node.clone(),
+            active_exit_node,
+            requested_exit_node: ctrl.exit_node.clone(),
+            exit_node_status,
             total_rx_bytes,
             total_tx_bytes,
             total_rx_bps: last_sample.map(|s| s.rx_bps).unwrap_or(0),

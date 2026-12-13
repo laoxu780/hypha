@@ -3,6 +3,8 @@ let state = {};
 let preferences = {};
 let autostart = false;
 let busy = false;
+let exitDescription = null;
+let requestedExit = null;
 let page = 'devices';
 let peerView = null;
 let viewpoint;
@@ -77,9 +79,9 @@ function render() {
   $('connection-rate').textContent = status && state.mesh ? `↓ ${bytes(state.mesh.total_rx_bps, true)}  ↑ ${bytes(state.mesh.total_tx_bps, true)}` : '';
   $('pause').textContent = status?.paused ? '恢复连接' : '暂停连接';
   setDisabled('pause', disabled);
-  $('exit-banner').hidden = !status?.active_exit_node || status.paused;
-  const exitName = status?.peers.find(peer => peer.virtual_ip === status.active_exit_node)?.name || status?.active_exit_node || '';
-  $('exit-banner-text').textContent = `全局出口已启用 · ${exitName}`;
+  $('exit-banner').hidden = !exitDescription;
+  $('exit-banner-text').textContent = exitDescription ?? '';
+  $('exit-off').hidden = !requestedExit;
   setDisabled('exit-off', disabled);
   showText($('warning'), warning ? `${warning}。可在「设置与安全」查看后台日志。` : state.mesh_error);
   $('offline').hidden = !!status;
@@ -130,7 +132,7 @@ function selectPage(name) {
 document.querySelectorAll('.nav').forEach(tab => tab.addEventListener('click', () => selectPage(tab.dataset.page)));
 onNative('settings', () => selectPage('settings'));
 onNative('state', update => {
-  ({ state, preferences, autostart, busy } = update);
+  ({ state, preferences, autostart, busy, exit_description: exitDescription, requested_exit: requestedExit } = update);
   const network = state.status && `${state.status.network_name}/${state.status.self_ip}`;
   if (network !== lastNetwork) {
     lastNetwork = network;
@@ -173,8 +175,8 @@ function renderDevices() {
 function renderRoutes(disabled) {
   const status = state.status;
   const exits = nodes().filter(node => node.is_exit_node || status.exit_nodes.includes(node.name)).sort(compareNodes);
-  renderChanged('routes', [disabled, status?.active_exit_node, exits.map(n => [n.name,n.virtual_ip,n.online,n.direct,n.rtt_ms]), status?.subnet_routes], () => {
-    const active = status?.active_exit_node;
+  renderChanged('routes', [disabled, requestedExit, exits.map(n => [n.name,n.virtual_ip,n.online,n.direct,n.rtt_ms]), status?.subnet_routes], () => {
+    const requested = requestedExit;
     const options = [[null, '直接上网', '使用本机网络', false], ...exits.map(node => [node.virtual_ip, node.name, `${node.virtual_ip} · ${link(node)}`, !node.online])];
     $('exit-list').replaceChildren(...options.map(([target, name, detail, offline]) => {
       const row = element('label', null, 'route-option');
@@ -184,9 +186,9 @@ function renderRoutes(disabled) {
       radio.type = 'radio';
       radio.name = 'exit-node';
       radio.setAttribute('aria-label', name);
-      radio.checked = target ? active === target || active?.toLowerCase() === name.toLowerCase() : !active;
+      radio.checked = target ? requested === target || requested?.toLowerCase() === name.toLowerCase() : !requested;
       radio.disabled = disabled || offline;
-      radio.addEventListener('change', () => change('exit_node', { target }, target ? `已切换至出口 ${name}` : '已关闭全局出口'));
+      radio.addEventListener('change', () => change('exit_node', { target }, target ? `已请求切换至出口 ${name}` : '已请求关闭出口'));
       row.append(label, radio);
       return row;
     }));
@@ -355,7 +357,7 @@ $('search').addEventListener('input', renderDevices);
 $('copy-domain').addEventListener('click', () => copy($('copy-domain').textContent));
 $('copy-ip').addEventListener('click', () => copy($('copy-ip').textContent));
 $('pause').addEventListener('click', () => { const paused = !state.status.paused; change('pause', { paused }, paused ? '连接已暂停' : '连接已恢复'); });
-$('exit-off').addEventListener('click', () => change('exit_node', { target: null }, '已关闭全局出口'));
+$('exit-off').addEventListener('click', () => change('exit_node', { target: null }, '已请求关闭出口'));
 $('accept').addEventListener('change', () => { const enabled = $('accept').checked; $('accept').checked = !!state.status?.accept_routes; change('accept_routes', { enabled }, enabled ? '已开启接收远端子网路由' : '已关闭接收远端子网路由'); });
 $('advertised').addEventListener('input', () => { advertisedDirty = true; });
 $('advertise-form').addEventListener('submit', async event => {

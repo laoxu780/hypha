@@ -222,6 +222,15 @@ impl SessionManager {
         self.sessions.write().unwrap().remove(&peer_id);
     }
 
+    pub fn retain_pending_packets(&self, peer_id: NodeId, mut keep: impl FnMut(&[u8]) -> bool) {
+        if let Some(peer) = self.get_peer(peer_id) {
+            peer.lock()
+                .unwrap()
+                .pending_packets
+                .retain(|packet| keep(packet));
+        }
+    }
+
     /// Handles a cryptographically verified `SessionReset` from `peer_id`.
     /// Drops `active` if it matches `unknown_session_id` (preventing delayed stale drops)
     /// and returns `true` if a stale active session was cleared.

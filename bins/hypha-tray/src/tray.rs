@@ -133,12 +133,7 @@ impl Tray {
                 .status
                 .as_ref()
                 .filter(|status| !status.paused)
-                .and_then(|status| {
-                    status
-                        .active_exit_node
-                        .as_deref()
-                        .map(|exit| exit_label(status, exit))
-                })
+                .and_then(Status::exit_description)
                 .map(|exit| format!("⚠ {exit}")),
         );
         self.status.set_text(&description);
@@ -220,18 +215,19 @@ impl Tray {
         ));
         sync_rows(&self.devices, &mut self.peers, rows, &mut self.actions);
 
-        let active = status.active_exit_node.as_deref();
-        self.exits.set_text(match active {
-            Some(node) => format!("⚠ 出口节点 · {node}"),
-            None => "出口节点".into(),
-        });
+        let requested = status.requested_exit();
+        self.exits.set_text(
+            status
+                .exit_description()
+                .unwrap_or_else(|| "出口节点".into()),
+        );
         let mut rows = vec![(
             "off".into(),
-            format!("{} 直接上网", if active.is_none() { '✓' } else { ' ' }),
+            format!("{} 直接上网", if requested.is_none() { '✓' } else { ' ' }),
             Some(TrayAction::Change(ControlRequest::SetExitNode {
                 target: None,
             })),
-            !working && active.is_some(),
+            !working && requested.is_some(),
         )];
         for peer in peers.into_iter().filter(|peer| {
             peer.is_exit_node
@@ -242,7 +238,7 @@ impl Tray {
         }) {
             let ip = peer.virtual_ip.to_string();
             let selected =
-                active.is_some_and(|name| name.eq_ignore_ascii_case(&peer.name) || name == ip);
+                requested.is_some_and(|name| name.eq_ignore_ascii_case(&peer.name) || name == ip);
             let title = format!(
                 "{} {} · {}",
                 if selected { '✓' } else { ' ' },
@@ -389,26 +385,11 @@ fn appearance(state: &State, working: bool) -> (TrayVisualState, String) {
     } else {
         (ConnectedDirect, "已连接")
     };
-    let text = match &status.active_exit_node {
-        Some(exit) if !status.paused => format!(
-            "⚠ Hypha · 全局出口 {} · {}",
-            exit_label(status, exit),
-            detail.1
-        ),
-        _ => format!("Hypha · {} · {}", detail.1, status.network_name),
+    let text = match status.exit_description().filter(|_| !status.paused) {
+        Some(exit) => format!("⚠ Hypha · {exit} · {}", detail.1),
+        None => format!("Hypha · {} · {}", detail.1, status.network_name),
     };
     (detail.0, text)
-}
-
-fn exit_label<'a>(status: &'a Status, exit: &'a str) -> &'a str {
-    let Ok(ip) = exit.parse::<std::net::Ipv4Addr>() else {
-        return exit;
-    };
-    status
-        .peers
-        .iter()
-        .find(|peer| peer.virtual_ip == ip)
-        .map_or(exit, |peer| peer.name.as_str())
 }
 
 fn relayed(status: &Status) -> bool {

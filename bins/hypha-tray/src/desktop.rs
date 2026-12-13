@@ -6,8 +6,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use hypha_client::send_control_request;
 use hypha_config::{now_unix_secs, NodeConfig};
 use hypha_protocol::{
-    ControlRequest, ControlResponse, InviteToken, MeshSnapshot, NodeReadiness, PeerStatusInfo,
-    SubnetRouteStatusInfo,
+    ControlRequest, ControlResponse, ExitNodeState, ExitNodeStatus, InviteToken, MeshSnapshot,
+    NodeReadiness, PeerStatusInfo, SubnetRouteStatusInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -104,6 +104,8 @@ pub struct Status {
     pub advertised_routes: Vec<String>,
     pub subnet_routes: Vec<SubnetRouteStatusInfo>,
     pub active_exit_node: Option<String>,
+    pub requested_exit_node: Option<String>,
+    pub exit_node_status: ExitNodeStatus,
     pub exit_nodes: Vec<String>,
     pub readiness: Option<NodeReadiness>,
     pub peers: Vec<PeerStatusInfo>,
@@ -112,6 +114,37 @@ pub struct Status {
 impl Status {
     pub fn domain(&self, name: &str) -> String {
         format!("{name}.{}", self.dns_domain)
+    }
+
+    pub fn requested_exit(&self) -> Option<&str> {
+        if self.exit_node_status.state == ExitNodeState::Unknown {
+            self.active_exit_node.as_deref()
+        } else {
+            self.requested_exit_node.as_deref()
+        }
+    }
+
+    pub fn exit_description(&self) -> Option<String> {
+        let requested = self.requested_exit();
+        let active = self.active_exit_node.as_deref();
+        let status = &self.exit_node_status;
+        match status.state {
+            ExitNodeState::Off => None,
+            ExitNodeState::Unknown => active.map(|node| format!("出口节点 · {node}")),
+            ExitNodeState::Active => active.map(|node| format!("全局出口 · {node}")),
+            ExitNodeState::Waiting => requested.map(|node| format!("等待出口接管 · {node}")),
+            ExitNodeState::Cleaning => Some(match active {
+                Some(node) => format!("正在清理出口路由 · 仍经 {node} 转发"),
+                None => "正在清理出口路由".into(),
+            }),
+            ExitNodeState::Failed => Some(
+                status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "出口节点接管失败".into()),
+            ),
+            ExitNodeState::TunnelOnly => active.map(|node| format!("隧道出口 · {node}")),
+        }
     }
 
     pub fn warning(&self) -> Option<&str> {
@@ -147,6 +180,8 @@ impl TryFrom<ControlResponse> for Status {
                 advertised_routes,
                 subnet_routes,
                 active_exit_node,
+                requested_exit_node,
+                exit_node_status,
                 exit_nodes,
                 readiness,
                 peers,
@@ -163,6 +198,8 @@ impl TryFrom<ControlResponse> for Status {
                 advertised_routes,
                 subnet_routes,
                 active_exit_node,
+                requested_exit_node,
+                exit_node_status,
                 exit_nodes,
                 readiness,
                 peers,
@@ -587,6 +624,33 @@ pub fn logs(paths: &Paths) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_description_distinguishes_requested_and_effective_routes() {
+        let response: ControlResponse = serde_json::from_value(json!({"Status": {
+            "network_name": "mesh", "self_id": 1, "self_name": "local", "self_ip": "100.64.0.1",
+            "listen_addr": "127.0.0.1:51820", "is_relay": false, "dns_domain": "hypha", "peers": [],
+            "active_exit_node": "old", "requested_exit_node": "new",
+            "exit_node_status": {"state": "cleaning", "remaining_split_routes": ["0.0.0.0/1"], "error": null}
+        }})).unwrap();
+        let mut status = Status::try_from(response).unwrap();
+        assert_eq!(status.requested_exit(), Some("new"));
+        assert_eq!(
+            status.exit_description().as_deref(),
+            Some("正在清理出口路由 · 仍经 old 转发")
+        );
+
+        status.active_exit_node = None;
+        status.exit_node_status.state = ExitNodeState::Failed;
+        status.exit_node_status.error = Some("系统路由不可用".into());
+        assert_eq!(status.requested_exit(), Some("new"));
+        assert_eq!(status.exit_description().as_deref(), Some("系统路由不可用"));
+
+        status.requested_exit_node = None;
+        status.exit_node_status.state = ExitNodeState::Off;
+        assert_eq!(status.requested_exit(), None);
+        assert_eq!(status.exit_description(), None);
+    }
 
     #[test]
     fn previews_signed_invites_and_blocks_expired_tokens() {

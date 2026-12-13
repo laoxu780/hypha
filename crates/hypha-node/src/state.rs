@@ -7,21 +7,21 @@ use std::time::Instant;
 
 use hypha_crypto::SessionManager;
 use hypha_nat::HolePuncher;
-use hypha_protocol::{NodeId, NodeReadiness, PingResult};
+use hypha_protocol::{ExitNodeState, ExitNodeStatus, NodeId, NodeReadiness, PingResult};
 use hypha_router::MeshRouter;
 use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
 use crate::acl::{AclEngine, PeerAclIdentity};
 use crate::config::{now_unix_secs, NodeConfig};
 use crate::onboarding::PendingInvite;
-use crate::os_route::DesiredOsRoutes;
+use crate::os_route::{DesiredOsRoutes, SplitDefaults, SystemExitRoutes};
 
 pub(crate) struct PendingPingWaiter {
     pub(crate) tx: oneshot::Sender<(f64, bool)>,
     pub(crate) sent_at: Instant,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FastRouteEntry {
     pub(crate) dst_id: NodeId,
     pub(crate) next_addr: SocketAddr,
@@ -33,6 +33,13 @@ pub(crate) struct FastSubnetRoute {
     pub(crate) network_u32: u32,
     pub(crate) mask: u32,
     pub(crate) route: FastRouteEntry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitRouting {
+    System,
+    TunnelOnly,
+    Unavailable(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -126,7 +133,11 @@ pub(crate) struct DataPlaneState {
     pub(crate) tun_mtu: u16,
     pub(crate) ip_to_route: HashMap<Ipv4Addr, FastRouteEntry>,
     pub(crate) subnet_routes: Vec<FastSubnetRoute>,
-    pub(crate) exit_route: Option<FastRouteEntry>,
+    exit_route: Option<FastRouteEntry>,
+    exit_scope: SplitDefaults,
+    system_exit: SystemExitRoutes,
+    confirmed_exit: Option<NodeId>,
+    exit_peers: Vec<NodeId>,
     pub(crate) id_to_route: HashMap<NodeId, FastRouteEntry>,
     pub(crate) peer_x25519_pubs: HashMap<NodeId, [u8; 32]>,
     pub(crate) peer_ed25519_pubs: HashMap<NodeId, [u8; 32]>,
@@ -142,6 +153,10 @@ impl DataPlaneState {
             ip_to_route: HashMap::new(),
             subnet_routes: Vec::new(),
             exit_route: None,
+            exit_scope: SplitDefaults::default(),
+            system_exit: SystemExitRoutes::default(),
+            confirmed_exit: None,
+            exit_peers: Vec::new(),
             id_to_route: HashMap::new(),
             peer_x25519_pubs: HashMap::new(),
             peer_ed25519_pubs: HashMap::new(),
@@ -163,7 +178,8 @@ impl DataPlaneState {
             }
         }
         if let Some(exit) = self.exit_route {
-            if !dst_ip.is_loopback()
+            if self.exit_scope.contains(dst_ip)
+                && !dst_ip.is_loopback()
                 && !dst_ip.is_link_local()
                 && !dst_ip.is_multicast()
                 && !dst_ip.is_broadcast()
@@ -173,6 +189,87 @@ impl DataPlaneState {
             }
         }
         None
+    }
+
+    fn update_exit_route(&mut self, mode: ExitRouting, desired: &DesiredOsRoutes) {
+        match mode {
+            ExitRouting::System => {
+                self.exit_scope = self.system_exit.splits;
+                // The selected physical bypass was verified for this endpoint. A mesh update
+                // can revoke the peer, withdraw its advertisement, or change its next hop.
+                self.exit_route = self.system_exit.fallback.filter(|entry| {
+                    self.id_to_route.get(&entry.dst_id) == Some(entry)
+                        && self.exit_peers.contains(&entry.dst_id)
+                        && self.exit_scope != SplitDefaults::default()
+                        && (self.confirmed_exit == Some(entry.dst_id)
+                            || desired.exit == Some(*entry))
+                });
+            }
+            ExitRouting::TunnelOnly => {
+                self.exit_scope = SplitDefaults::ALL;
+                self.exit_route = desired.exit;
+            }
+            ExitRouting::Unavailable(_) => self.exit_route = None,
+        }
+    }
+
+    pub(crate) fn exit_status(
+        &self,
+        mode: ExitRouting,
+        requested: bool,
+    ) -> (Option<NodeId>, ExitNodeStatus) {
+        use ExitNodeState::*;
+        let active = self.exit_route.map(|route| route.dst_id);
+        let (state, error) = match mode {
+            ExitRouting::System if self.system_exit.ready && active.is_some() => (Active, None),
+            ExitRouting::System
+                if self.system_exit.cleaning || (!requested && self.system_exit.installing) =>
+            {
+                (Cleaning, self.system_exit.error.clone())
+            }
+            ExitRouting::System if requested && self.system_exit.error.is_some() => {
+                (Failed, self.system_exit.error.clone())
+            }
+            ExitRouting::TunnelOnly if active.is_some() => (TunnelOnly, None),
+            ExitRouting::Unavailable(reason) if requested => (Failed, Some(reason.into())),
+            _ if requested => (Waiting, None),
+            _ => (Off, None),
+        };
+        (
+            active,
+            ExitNodeStatus {
+                state,
+                remaining_split_routes: self.system_exit.splits.cidrs(),
+                error,
+            },
+        )
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn apply_system_exit(
+        &mut self,
+        desired: &DesiredOsRoutes,
+        applied: &DesiredOsRoutes,
+        mut routes: SystemExitRoutes,
+    ) {
+        if !desired.same_exit(applied) {
+            routes.ready = false;
+            routes.cleaning |= routes.installing || routes.splits != SplitDefaults::default();
+            routes.error = None;
+        }
+        if routes.splits == SplitDefaults::default() {
+            self.confirmed_exit = None;
+        } else if routes.ready {
+            self.confirmed_exit = routes.fallback.map(|route| route.dst_id);
+        }
+        self.system_exit = routes;
+        self.update_exit_route(ExitRouting::System, desired);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_exit_peers(&mut self, routes: &[FastRouteEntry]) {
+        self.exit_peers = routes.iter().map(|route| route.dst_id).collect();
+        self.id_to_route = routes.iter().map(|route| (route.dst_id, *route)).collect();
     }
 
     /// Updates a directly connected peer's hot-path `SocketAddr` in-place upon authenticated
@@ -296,6 +393,7 @@ pub(crate) struct SharedNode {
     pub(crate) control: Arc<RwLock<ControlPlaneState>>,
     pub(crate) route_publish: Arc<Mutex<()>>,
     pub(crate) os_routes: watch::Sender<DesiredOsRoutes>,
+    pub(crate) exit_routing: ExitRouting,
 }
 
 impl SharedNode {
@@ -311,12 +409,12 @@ impl SharedNode {
         let (
             ip_to_route,
             subnet_routes,
-            exit_route,
             id_to_route,
             peer_x_pubs,
             peer_ed_pubs,
             acl_peers,
             revoked_ids,
+            exit_peers,
             desired,
         ) = {
             let ctrl = self.control.read().await;
@@ -337,6 +435,7 @@ impl SharedNode {
                     is_exit_node: ctrl.router.is_exit_node(peer_id),
                 });
             }
+            let mut exit_peers = Vec::new();
             for (&dst_id, route) in ctrl.router.routes() {
                 let entry = FastRouteEntry {
                     dst_id,
@@ -346,6 +445,12 @@ impl SharedNode {
                 id_map.insert(dst_id, entry);
                 if let Some(cert) = ctrl.router.lookup_peer_cert(dst_id) {
                     ip_map.insert(cert.virtual_ip, entry);
+                }
+                if dst_id != ctrl.router.local_id()
+                    && ctrl.router.is_exit_node(dst_id)
+                    && !ctrl.router.is_revoked(dst_id)
+                {
+                    exit_peers.push(dst_id);
                 }
             }
 
@@ -365,23 +470,20 @@ impl SharedNode {
                 }
             }
 
-            // Resolve active Exit Node (only if explicitly selected, reachable, and advertising 0.0.0.0/0)
-            let mut resolved_exit: Option<FastRouteEntry> = None;
-            if !is_paused {
-                if let Some(target) = ctrl.exit_node.as_deref() {
-                    if let Some(exit_id) = ctrl.resolve_target(target) {
-                        if exit_id != ctrl.router.local_id() && ctrl.router.is_exit_node(exit_id) {
-                            if let Some(&entry) = id_map.get(&exit_id) {
-                                resolved_exit = Some(entry);
-                            }
-                        }
-                    }
-                }
-            }
+            let resolved_exit = ctrl
+                .exit_node
+                .as_deref()
+                .filter(|_| !is_paused)
+                .and_then(|target| ctrl.resolve_target(target))
+                .filter(|exit_id| exit_peers.contains(exit_id))
+                .and_then(|exit_id| id_map.get(&exit_id).copied());
 
             // Collect physical bypass IPv4 addresses for all direct/bootstrap peers when Exit Node is active
             let mut bypass_ips = Vec::new();
-            if resolved_exit.is_some() {
+            if let Some(exit) = resolved_exit {
+                if let IpAddr::V4(v4) = exit.next_addr.ip() {
+                    bypass_ips.push(v4);
+                }
                 for link in ctrl.router.direct_links().values() {
                     if let IpAddr::V4(v4) = link.addr.ip() {
                         bypass_ips.push(v4);
@@ -400,7 +502,6 @@ impl SharedNode {
                 ip_map.clear();
                 id_map.clear();
                 fast_subnets.clear();
-                resolved_exit = None;
             }
 
             let revoked: Vec<NodeId> = ctrl
@@ -411,13 +512,13 @@ impl SharedNode {
             (
                 ip_map,
                 fast_subnets,
-                resolved_exit,
                 id_map,
                 x_pub_map,
                 ed_pub_map,
                 acl_identities,
                 revoked,
-                DesiredOsRoutes::new(os_desired, resolved_exit.is_some(), bypass_ips),
+                exit_peers,
+                DesiredOsRoutes::new(os_desired, resolved_exit, bypass_ips),
             )
         };
 
@@ -429,11 +530,17 @@ impl SharedNode {
         let mut dp = self.data.write().await;
         dp.ip_to_route = ip_to_route;
         dp.subnet_routes = subnet_routes;
-        dp.exit_route = exit_route;
         dp.id_to_route = id_to_route;
+        dp.exit_peers = exit_peers;
         dp.peer_x25519_pubs = peer_x_pubs;
         dp.peer_ed25519_pubs = peer_ed_pubs;
-        drop(dp);
+        if !self.os_routes.borrow().same_exit(&desired) {
+            dp.system_exit.ready = false;
+            dp.system_exit.cleaning |=
+                dp.system_exit.installing || dp.system_exit.splits != SplitDefaults::default();
+            dp.system_exit.error = None;
+        }
+        dp.update_exit_route(self.exit_routing, &desired);
         self.os_routes.send_if_modified(|current| {
             if *current == desired {
                 return false;
@@ -441,6 +548,47 @@ impl SharedNode {
             *current = desired;
             true
         });
+    }
+
+    /// Called by the blocking installer after each /1 change. Even an obsolete attempt
+    /// changes which traffic reaches the TUN, but only the current request may be ready.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_system_exit(&self, applied: &DesiredOsRoutes, routes: SystemExitRoutes) {
+        let mut dp = self.data.blocking_write();
+        let desired = self.os_routes.borrow();
+        dp.apply_system_exit(&desired, applied, routes);
+    }
+
+    pub(crate) async fn exit_status(
+        &self,
+        ctrl: &ControlPlaneState,
+    ) -> (Option<String>, ExitNodeStatus) {
+        let dp = self.data.read().await;
+        let (mut active, mut status) = dp.exit_status(self.exit_routing, ctrl.exit_node.is_some());
+        if active.is_some_and(|id| {
+            ctrl.paused
+                || ctrl.router.is_revoked(id)
+                || !ctrl.router.is_exit_node(id)
+                || ctrl.router.lookup_route(id).is_none()
+        }) {
+            active = None;
+        }
+        let requested = ctrl
+            .exit_node
+            .as_deref()
+            .and_then(|name| ctrl.resolve_target(name));
+        if active.is_none() || active != requested {
+            status.state = match status.state {
+                ExitNodeState::Active => ExitNodeState::Cleaning,
+                ExitNodeState::TunnelOnly if ctrl.exit_node.is_some() => ExitNodeState::Waiting,
+                ExitNodeState::TunnelOnly => ExitNodeState::Off,
+                state => state,
+            };
+            if self.exit_routing == ExitRouting::TunnelOnly {
+                active = None;
+            }
+        }
+        (active.map(|id| ctrl.router.peer_name(id)), status)
     }
 
     /// Samples lock-free atomic data-plane counters into throughput rates (bytes/sec)

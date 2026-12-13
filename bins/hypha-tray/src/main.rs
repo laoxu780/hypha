@@ -113,7 +113,15 @@ impl App {
             self.preferences.copy,
             self.setup_running || self.mutating,
         );
-        let data = json!({"state": &self.state, "preferences": &self.preferences, "autostart": self.autostart, "busy": self.mutating || self.setup_running});
+        let exit = self.state.status.as_ref();
+        let data = json!({
+            "state": &self.state,
+            "preferences": &self.preferences,
+            "autostart": self.autostart,
+            "busy": self.mutating || self.setup_running,
+            "exit_description": exit.and_then(Status::exit_description),
+            "requested_exit": exit.and_then(Status::requested_exit),
+        });
         if let Some(main) = &self.main {
             main.send("state", &data);
         }

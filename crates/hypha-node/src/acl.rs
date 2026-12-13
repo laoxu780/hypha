@@ -295,6 +295,7 @@ impl AclEngine {
         let Some(pkt) = ParsedIpPacket::parse(raw_ip) else {
             return true;
         };
+        let dir = self.peers.read().unwrap();
         let policy_guard = self.policy.read().unwrap();
         let Some(ref compiled) = *policy_guard else {
             // No ACL loaded yet: still track outbound flows so hot-applying an ACL doesn't break active sessions!
@@ -304,39 +305,12 @@ impl AclEngine {
         };
 
         // Check if this outbound packet is itself return traffic for an inbound session we accepted
-        if self.conntrack.lock().unwrap().check_return_traffic(&pkt) {
+        if !is_exit_traffic && self.conntrack.lock().unwrap().check_return_traffic(&pkt) {
             self.allowed_packets.fetch_add(1, Ordering::Relaxed);
             return true;
         }
 
-        let dir = self.peers.read().unwrap();
-        let dst_peer_name = dir
-            .by_id
-            .get(&dst_peer_id)
-            .map(|p| p.name.to_lowercase())
-            .unwrap_or_default();
-        let dst_name = dir
-            .ip_to_name_lower
-            .get(&pkt.dst_ip)
-            .cloned()
-            .unwrap_or_default();
-        let exit_name = if is_exit_traffic {
-            Some(dst_peer_name.as_str())
-        } else {
-            None
-        };
-
-        let (action, _) = eval_compiled(
-            compiled,
-            &dir.local_name_lower,
-            pkt.src_ip,
-            &dst_name,
-            pkt.dst_ip,
-            pkt.proto,
-            pkt.dst_port,
-            is_exit_traffic,
-            exit_name,
-        );
+        let action = Self::egress_action(compiled, &dir, &pkt, dst_peer_id, is_exit_traffic);
 
         match action {
             AclAction::Allow => {
@@ -368,6 +342,49 @@ impl AclEngine {
                 }
             }
         }
+    }
+
+    pub(crate) fn permits_exit_egress(&self, raw_ip: &[u8], dst_peer_id: NodeId) -> bool {
+        let Some(pkt) = ParsedIpPacket::parse(raw_ip) else {
+            return false;
+        };
+        let dir = self.peers.read().unwrap();
+        self.policy.read().unwrap().as_ref().is_none_or(|compiled| {
+            compiled.signed.mode == AclMode::Audit
+                || Self::egress_action(compiled, &dir, &pkt, dst_peer_id, true) == AclAction::Allow
+        })
+    }
+
+    fn egress_action(
+        compiled: &CompiledPolicy,
+        dir: &PeerDirectory,
+        pkt: &ParsedIpPacket,
+        dst_peer_id: NodeId,
+        is_exit_traffic: bool,
+    ) -> AclAction {
+        let exit_name = is_exit_traffic.then(|| {
+            dir.by_id
+                .get(&dst_peer_id)
+                .map(|peer| peer.name.to_lowercase())
+                .unwrap_or_default()
+        });
+        let dst_name = dir
+            .ip_to_name_lower
+            .get(&pkt.dst_ip)
+            .map(String::as_str)
+            .unwrap_or_default();
+        eval_compiled(
+            compiled,
+            &dir.local_name_lower,
+            pkt.src_ip,
+            dst_name,
+            pkt.dst_ip,
+            pkt.proto,
+            pkt.dst_port,
+            is_exit_traffic,
+            exit_name.as_deref(),
+        )
+        .0
     }
 
     /// Ingress hook (true zero-trust security boundary):
@@ -485,11 +502,11 @@ impl AclEngine {
 
     /// Checks whether `src_id` is authorized to access this node's legacy HTTP API or diagnostic RPC (`tcp:8081` by default).
     pub fn check_control_access(&self, src_id: NodeId, api_port: u16) -> bool {
+        let dir = self.peers.read().unwrap();
         let policy_guard = self.policy.read().unwrap();
         let Some(ref compiled) = *policy_guard else {
             return true;
         };
-        let dir = self.peers.read().unwrap();
         if src_id == dir.local_id {
             return true;
         }
@@ -675,6 +692,15 @@ mod tests {
             22,
         );
         assert!(unraid_acl.check_ingress(4, &guest_jellyfin));
+        // The reverse flow is tracked, but Conntrack cannot authorize public exit use.
+        let guest_reply = make_tcp_ipv4(
+            Ipv4Addr::new(100, 64, 0, 3),
+            8096,
+            Ipv4Addr::new(100, 64, 0, 4),
+            40000,
+        );
+        assert!(unraid_acl.check_egress(&guest_reply, 4, false));
+        assert!(!unraid_acl.check_egress(&guest_reply, 4, true));
         assert!(!unraid_acl.check_ingress(4, &guest_ssh));
     }
 }

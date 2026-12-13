@@ -35,11 +35,15 @@ use crate::dns::MiniDnsServer;
 use crate::ipc::{ControlListener, ControlStream};
 use crate::matrix::MatrixCache;
 use crate::onboarding::build_invite_token;
-use crate::os_route::{DesiredOsRoutes, OsRouteInstaller};
+#[cfg(target_os = "linux")]
+use crate::os_route::OsRouteInstaller;
+use crate::os_route::{supports_system_routes, DesiredOsRoutes};
 use crate::rpc::{
     execute_ping_by_id, handle_join_request, handle_remote_ping_req, handle_remote_ping_resp,
 };
-use crate::state::{AtomicTrafficCounters, ControlPlaneState, DataPlaneState, SharedNode};
+use crate::state::{
+    AtomicTrafficCounters, ControlPlaneState, DataPlaneState, ExitRouting, SharedNode,
+};
 use crate::tun_dev::TunDevice;
 
 #[derive(Debug, Clone)]
@@ -97,6 +101,7 @@ pub struct HyphaNode {
     transport: Arc<dyn Transport>,
     tun: Option<Arc<dyn TunDevice>>,
     options: NodeOptions,
+    #[cfg(target_os = "linux")]
     os_routes: Option<OsRouteInstaller>,
 }
 
@@ -183,15 +188,26 @@ impl HyphaNode {
         let exit_node = config.exit_node.clone();
         let tun_if_name = tun.as_ref().and_then(|t| t.if_name());
         let tun_if_index = tun.as_ref().and_then(|t| t.if_index());
-        let os_routes = if tun_if_name.is_some() || tun_if_index.is_some() {
-            Some(OsRouteInstaller::new(
-                tun_if_name.clone(),
-                tun_if_index,
-                cert.virtual_ip,
-            ))
-        } else {
-            None
+        let exit_routing = match tun.as_deref() {
+            None => ExitRouting::Unavailable("no TUN device"),
+            Some(tun) if !tun.is_system() && tun_if_name.is_none() && tun_if_index.is_none() => {
+                ExitRouting::TunnelOnly
+            }
+            Some(_) if !supports_system_routes() => {
+                if accept_routes {
+                    tracing::warn!(
+                        "automatic subnet route installation is unavailable on this platform"
+                    );
+                }
+                ExitRouting::Unavailable("this platform cannot safely withdraw Hypha system routes")
+            }
+            Some(_) if tun_if_name.is_none() => {
+                ExitRouting::Unavailable("could not identify the system TUN")
+            }
+            Some(_) => ExitRouting::System,
         };
+        #[cfg(target_os = "linux")]
+        let os_routes = tun_if_name.and_then(|name| OsRouteInstaller::new(name, cert.virtual_ip));
 
         let ctrl = ControlPlaneState {
             config,
@@ -234,6 +250,7 @@ impl HyphaNode {
             control: Arc::new(RwLock::new(ctrl)),
             route_publish: Arc::new(Mutex::new(())),
             os_routes: watch::channel(DesiredOsRoutes::default()).0,
+            exit_routing,
         };
 
         Ok(Self {
@@ -241,6 +258,7 @@ impl HyphaNode {
             transport,
             tun,
             options,
+            #[cfg(target_os = "linux")]
             os_routes,
         })
     }
@@ -334,8 +352,13 @@ impl HyphaNode {
         }
 
         self.shared.sync_fast_routes().await;
+        #[cfg(target_os = "linux")]
         let route_worker = self.os_routes.map(|installer| {
-            tokio::spawn(installer.run(self.shared.os_routes.subscribe(), shutdown_rx.clone()))
+            tokio::spawn(installer.run(
+                self.shared.os_routes.subscribe(),
+                shutdown_rx.clone(),
+                self.shared.clone(),
+            ))
         });
 
         // 1. Transport ingress loop (dispatches hot-path Data/Forwarding vs cold-path Control/RPC)
@@ -448,6 +471,7 @@ impl HyphaNode {
             tasks.shutdown().await;
             transport.request_shutdown();
             transport.wait_shutdown().await;
+            #[cfg(target_os = "linux")]
             if let Some(worker) = route_worker {
                 match worker.await {
                     Ok(Ok(())) => {}
@@ -651,6 +675,9 @@ impl HyphaNodeHandle {
             ctrl.accept_routes = enabled;
         }
         self.shared.sync_fast_routes().await;
+        if enabled && !supports_system_routes() {
+            tracing::warn!("automatic subnet route installation is unavailable on this platform");
+        }
         Ok(())
     }
 
@@ -682,7 +709,7 @@ impl HyphaNodeHandle {
         Ok(())
     }
 
-    /// Hot-switches the active Exit Node (`None` disables Exit Node and restores normal internet).
+    /// Updates the requested Exit Node. System routing reconciles asynchronously.
     pub async fn set_exit_node(&self, target: Option<String>) -> Result<()> {
         {
             let mut ctrl = self.shared.control.write().await;
@@ -721,6 +748,7 @@ impl HyphaNodeHandle {
         };
 
         let ctrl = self.shared.control.read().await;
+        let (active_exit_node, exit_node_status) = self.shared.exit_status(&ctrl).await;
         let local_cert = ctrl.router.local_cert();
         let mut peers = Vec::new();
 
@@ -798,7 +826,9 @@ impl HyphaNodeHandle {
             advertised_routes: ctrl.router.local_advertised_routes().to_vec(),
             subnet_routes,
             api_addr: ctrl.api_bound_addr,
-            active_exit_node: ctrl.exit_node.clone(),
+            active_exit_node,
+            requested_exit_node: ctrl.exit_node.clone(),
+            exit_node_status,
             exit_nodes,
             readiness: Some(ctrl.readiness()),
         }
@@ -1144,7 +1174,11 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
         ControlRequest::SetAcceptRoutes { enabled } => {
             match handle.set_accept_routes(enabled).await {
                 Ok(()) => ControlResponse::Ok {
-                    message: format!("accept_routes set to {enabled}"),
+                    message: if enabled && !supports_system_routes() {
+                        "accept_routes enabled for TUN traffic. Automatic system route installation is unavailable on this platform.".into()
+                    } else {
+                        format!("accept_routes set to {enabled}")
+                    },
                 },
                 Err(e) => ControlResponse::Error {
                     message: e.to_string(),
@@ -1161,19 +1195,22 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
                 },
             }
         }
-        ControlRequest::SetExitNode { target } => {
-            match handle.set_exit_node(target.clone()).await {
-                Ok(()) => ControlResponse::Ok {
-                    message: match target {
-                        Some(t) if !t.trim().is_empty() => format!("exit node set to '{t}'"),
-                        _ => "exit node disabled (direct internet)".into(),
-                    },
+        ControlRequest::SetExitNode { target } => match handle.set_exit_node(target.clone()).await {
+            Ok(()) => ControlResponse::Ok {
+                message: match target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(t) => format!(
+                        "requested Exit Node '{t}'. Check `hypha status` for the routing state."
+                    ),
+                    None => {
+                        "requested Exit Node shutdown. Check `hypha status` for the routing state."
+                            .into()
+                    }
                 },
-                Err(e) => ControlResponse::Error {
-                    message: e.to_string(),
-                },
-            }
-        }
+            },
+            Err(e) => ControlResponse::Error {
+                message: e.to_string(),
+            },
+        },
         ControlRequest::ApplyAcl { policy_b64 } => {
             match handle.apply_acl_policy_b64(&policy_b64).await {
                 Ok(true) => {
