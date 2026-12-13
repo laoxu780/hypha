@@ -978,6 +978,15 @@ async fn test_exit_node_selection_and_traffic_counters() {
     assert!(client_snap.total_tx_bytes >= pkt.len() as u64);
     assert!(exit_snap.total_rx_bytes >= pkt.len() as u64);
 
+    client_node.set_exit_node(None).await.unwrap();
+    client_tun_handle.inject_outbound_ip(pkt);
+    assert!(tokio::time::timeout(
+        Duration::from_millis(200),
+        exit_tun_handle.recv_delivered_ip()
+    )
+    .await
+    .is_err());
+
     client_node.shutdown();
     exit_node.shutdown();
 }

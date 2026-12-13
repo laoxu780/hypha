@@ -180,14 +180,27 @@ pub(crate) async fn handle_data_packet(
             };
 
             if need_roam {
-                let did_roam = shared.data.write().await.roam_peer_endpoint(src_id, from);
-                if did_roam {
-                    shared
+                // Check the new underlay endpoint before activating the system exit fallback.
+                if shared.system_routes {
+                    let changed = shared
                         .control
                         .write()
                         .await
                         .router
                         .roam_direct_link(src_id, from);
+                    if changed {
+                        shared.sync_fast_routes().await;
+                    }
+                } else {
+                    let did_roam = shared.data.write().await.roam_peer_endpoint(src_id, from);
+                    if did_roam {
+                        shared
+                            .control
+                            .write()
+                            .await
+                            .router
+                            .roam_direct_link(src_id, from);
+                    }
                 }
             }
 

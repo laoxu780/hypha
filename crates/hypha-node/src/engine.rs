@@ -234,6 +234,7 @@ impl HyphaNode {
             control: Arc::new(RwLock::new(ctrl)),
             route_publish: Arc::new(Mutex::new(())),
             os_routes: watch::channel(DesiredOsRoutes::default()).0,
+            system_routes: os_routes.is_some(),
         };
 
         Ok(Self {
@@ -329,7 +330,11 @@ impl HyphaNode {
 
         self.shared.sync_fast_routes().await;
         let route_worker = self.os_routes.map(|installer| {
-            tokio::spawn(installer.run(self.shared.os_routes.subscribe(), shutdown_rx.clone()))
+            tokio::spawn(installer.run(
+                self.shared.os_routes.subscribe(),
+                shutdown_rx.clone(),
+                self.shared.clone(),
+            ))
         });
 
         // 1. Transport ingress loop (dispatches hot-path Data/Forwarding vs cold-path Control/RPC)

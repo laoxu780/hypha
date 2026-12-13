@@ -22,7 +22,7 @@ pub(crate) struct PendingPingWaiter {
     pub(crate) sent_at: Instant,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FastRouteEntry {
     pub(crate) dst_id: NodeId,
     pub(crate) next_addr: SocketAddr,
@@ -298,6 +298,7 @@ pub(crate) struct SharedNode {
     pub(crate) control: Arc<RwLock<ControlPlaneState>>,
     pub(crate) route_publish: Arc<Mutex<()>>,
     pub(crate) os_routes: watch::Sender<DesiredOsRoutes>,
+    pub(crate) system_routes: bool,
 }
 
 impl SharedNode {
@@ -313,7 +314,6 @@ impl SharedNode {
         let (
             ip_to_route,
             subnet_routes,
-            exit_route,
             id_to_route,
             peer_x_pubs,
             peer_ed_pubs,
@@ -383,7 +383,10 @@ impl SharedNode {
 
             // Collect physical bypass IPv4 addresses for all direct/bootstrap peers when Exit Node is active
             let mut bypass_ips = Vec::new();
-            if resolved_exit.is_some() {
+            if let Some(exit) = resolved_exit {
+                if let IpAddr::V4(v4) = exit.next_addr.ip() {
+                    bypass_ips.push(v4);
+                }
                 for link in ctrl.router.direct_links().values() {
                     if let IpAddr::V4(v4) = link.addr.ip() {
                         bypass_ips.push(v4);
@@ -413,13 +416,12 @@ impl SharedNode {
             (
                 ip_map,
                 fast_subnets,
-                resolved_exit,
                 id_map,
                 x_pub_map,
                 ed_pub_map,
                 acl_identities,
                 revoked,
-                DesiredOsRoutes::new(os_desired, resolved_exit.is_some(), bypass_ips),
+                DesiredOsRoutes::new(os_desired, resolved_exit, bypass_ips),
             )
         };
 
@@ -431,7 +433,13 @@ impl SharedNode {
         let mut dp = self.data.write().await;
         dp.ip_to_route = ip_to_route;
         dp.subnet_routes = subnet_routes;
-        dp.exit_route = exit_route;
+        if !self.system_routes || *self.os_routes.borrow() != desired {
+            dp.exit_route = if self.system_routes {
+                None
+            } else {
+                desired.exit
+            };
+        }
         dp.id_to_route = id_to_route;
         dp.peer_x25519_pubs = peer_x_pubs;
         dp.peer_ed25519_pubs = peer_ed_pubs;
@@ -443,6 +451,14 @@ impl SharedNode {
             *current = desired;
             true
         });
+    }
+
+    /// System routing and the TUN fallback are enabled for the same current snapshot.
+    pub(crate) async fn publish_system_exit(&self, applied: &DesiredOsRoutes, active: bool) {
+        let _publish = self.route_publish.lock().await;
+        if *self.os_routes.borrow() == *applied {
+            self.data.write().await.exit_route = if active { applied.exit } else { None };
+        }
     }
 
     /// Samples lock-free atomic data-plane counters into throughput rates (bytes/sec)
