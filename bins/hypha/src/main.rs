@@ -814,7 +814,7 @@ async fn main() -> Result<()> {
                         if let Some(previous) = previous_config {
                             previous.save(&params.config_path)?;
                         }
-                        system.restore(&change)?;
+                        system.restore(&change, config_changed)?;
                         if dns_started {
                             dns.restore()?;
                         }

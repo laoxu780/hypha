@@ -200,6 +200,7 @@ impl ServiceManager for Manager {
             enabled,
             instances,
             reload_pending: false,
+            unique_instances: true,
         })
     }
 

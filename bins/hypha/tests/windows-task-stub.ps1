@@ -16,7 +16,7 @@ function Make-Task($description, $executable, $arguments, $xml, $security, $runn
         Actions = $actions; Principal = [pscustomobject]@{ UserId = 'SYSTEM'; LogonType = 5 }
         RegistrationInfo = [pscustomobject]@{ Description = $description }
     }
-    $task = [pscustomobject]@{ Xml = $xml; Enabled = $true; Running = $running; Definition = $definition; Security = $security }
+    $task = [pscustomobject]@{ Xml = $xml; Enabled = $true; Running = $running; Definition = $definition; Security = $security; Identity = 'original identity' }
     $task | Add-Member ScriptMethod GetSecurityDescriptor { param($flags) return $this.Security }
     $task | Add-Member ScriptMethod GetInstances {
         param($flags)
@@ -28,11 +28,13 @@ function Make-Task($description, $executable, $arguments, $xml, $security, $runn
         param($flags)
         $script:Stops++
         $this.Running = $null
+        $this.Identity = $null
     }
     $task | Add-Member ScriptMethod Run {
         param($data)
         if ($this.Xml -eq 'candidate XML' -and $script:Failure -in @('start', 'restore')) { throw 'candidate start failed' }
         $this.Running = [guid]::NewGuid().ToString()
+        $this.Identity = $script:PublishedIdentity
     }
     return $task
 }
@@ -93,9 +95,10 @@ $script:OldArgs = '"--config" "C:\My Node\node.toml" "--socket" "C:\My Node\old.
 $candidateExe = 'C:\新安装\hyphad.exe'
 $candidateArgs = '"--config" "C:\My Node\node.toml" ' + ('"--log-file" "C:\Long Path\hyphad.log" ' * 12)
 
-foreach ($scenario in @('before', 'after', 'start', 'restore', 'uncertain', 'success', 'first-start')) {
+foreach ($scenario in @('before', 'after', 'start', 'restore', 'uncertain', 'success', 'first-start', 'activation-start')) {
     $script:Stops = 0
-    $script:Failure = if ($scenario -eq 'first-start') { 'start' } else { $scenario }
+    $script:Failure = if ($scenario -in @('first-start', 'activation-start')) { 'start' } else { $scenario }
+    $script:PublishedIdentity = if ($scenario -eq 'activation-start') { 'candidate identity' } else { 'original identity' }
     $script:Current = if ($scenario -ne 'first-start') { Make-Task 'original' $OldExe $OldArgs 'original XML' 'original SDDL' 'original PID' }
     $script:Request = [pscustomobject]@{ operation = 'observe' }
     $expected = (& $production | ConvertFrom-Json)
@@ -111,6 +114,20 @@ foreach ($scenario in @('before', 'after', 'start', 'restore', 'uncertain', 'suc
         { $_ -in @('after', 'start') } {
             Assert ($entries -contains 'COM restored the original task and running state') 'missing inner rollback result'
             Assert ($Current.Xml -ceq 'original XML' -and $Current.Definition.Actions.First.Path -ceq $OldExe -and $Current.Definition.Actions.First.Arguments -ceq $OldArgs -and $null -ne $Current.Running) 'original registration or prior running state was lost'
+            Assert ($Current.Identity -eq 'original identity') 'standalone rollback lost the original identity'
+        }
+        'activation-start' {
+            Assert ($entries -contains 'COM restored the original task and running state') 'missing inner rollback result'
+            Assert ($Current.Xml -ceq 'original XML' -and $Current.Identity -eq 'candidate identity') 'stub did not start the original task on the published candidate config'
+            $script:Request = [pscustomobject]@{ operation = 'observe' }
+            $inner = (& $production | ConvertFrom-Json)
+            Assert ($inner.xml -ceq $expected.xml -and $inner.security -ceq $expected.security -and $inner.enabled -eq $expected.enabled -and $inner.instances.Count -eq 1 -and $inner.instances[0] -ne $expected.instances[0]) 'inner rollback must report a new instance of the original task'
+            # The Rust activation rollback detects the changed instance. This
+            # exercises the COM restore request it issues after restoring node.toml.
+            $script:PublishedIdentity = 'original identity'
+            $script:Request = [pscustomobject]@{ operation = 'restore'; expected = $inner; old = $expected }
+            & $production
+            Assert ($Current.Xml -ceq $expected.xml -and $Current.Security -ceq $expected.security -and $Current.Enabled -eq $expected.enabled -and $Current.Running -ne $inner.instances[0] -and $Current.Identity -eq 'original identity') 'outer restoration did not restart the original task with the original identity'
         }
         'restore' { Assert (($entries -join '') -match 'COM restoration failed') 'missing inner rollback failure' }
         'uncertain' {

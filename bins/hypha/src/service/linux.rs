@@ -157,7 +157,7 @@ impl Manager<'_> {
 
 impl ServiceManager for Manager<'_> {
     fn observe(&self) -> Result<Registration> {
-        let output = self.systemctl(&["show", NAME, "--all", "--property=LoadState,FragmentPath,DropInPaths,UnitFileState,ActiveState,MainPID,NeedDaemonReload"])?;
+        let output = self.systemctl(&["show", NAME, "--all", "--property=LoadState,FragmentPath,DropInPaths,UnitFileState,ActiveState,MainPID,InvocationID,NeedDaemonReload"])?;
         let report = std::str::from_utf8(&output.stdout)?;
         let field = |key| {
             report
@@ -208,12 +208,26 @@ impl ServiceManager for Manager<'_> {
                 })
             })
             .transpose()?;
+        let invocation = field("InvocationID").unwrap_or_default();
+        let unique_instances = invocation.len() == 32
+            && invocation.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && invocation.bytes().any(|byte| byte != b'0');
         Ok(Registration {
             definition,
             loaded,
             enabled,
             reload_pending,
-            instances: (pid != 0).then(|| pid.to_string()).into_iter().collect(),
+            instances: (pid != 0)
+                .then(|| {
+                    if unique_instances {
+                        format!("{pid}:{invocation}")
+                    } else {
+                        pid.to_string()
+                    }
+                })
+                .into_iter()
+                .collect(),
+            unique_instances,
         })
     }
 
@@ -280,7 +294,11 @@ case "$1" in
   show)
     if [ -f "$root/loaded" ]; then printf 'LoadState=loaded\nFragmentPath=%s\n' "$unit"; else printf 'LoadState=not-found\nFragmentPath=\n'; fi
     if [ -f "$root/enabled" ]; then echo UnitFileState=enabled; else echo UnitFileState=disabled; fi
-    if [ -f "$root/pid" ]; then printf 'ActiveState=active\nMainPID=%s\n' "$(cat "$root/pid")"; else printf 'ActiveState=inactive\nMainPID=0\n'; fi
+    if [ -f "$root/pid" ]; then
+      printf 'ActiveState=active\nMainPID=%s\nInvocationID=%032x\n' "$(cat "$root/pid")" "$(cat "$root/invocation")"
+    else
+      printf 'ActiveState=inactive\nMainPID=0\nInvocationID=\n'
+    fi
     if cmp -s "$unit" "$root/loaded" || { [ ! -f "$unit" ] && [ ! -f "$root/loaded" ]; }; then echo NeedDaemonReload=no; else echo NeedDaemonReload=yes; fi
     echo DropInPaths=
     ;;
@@ -290,7 +308,11 @@ case "$1" in
     ;;
   enable) touch "$root/enabled";;
   disable) rm -f "$root/enabled";;
-  start|restart) printf '%s\n' "$$" > "$root/pid";;
+  start|restart)
+    printf '%s\n' "$$" > "$root/pid"
+    printf '%s\n' "$$" > "$root/invocation"
+    if [ -f "$root/node.toml" ]; then cp "$root/node.toml" "$root/running-identity"; fi
+    ;;
   stop) rm -f "$root/pid";;
   *) exit 2;;
 esac
@@ -334,12 +356,63 @@ esac
         fs::write(root.join("fail-reload"), b"").unwrap();
         assert!(apply(&manager, &change).is_err());
         assert!(manager.observe().unwrap().reload_pending);
-        restore(&manager, &change).unwrap();
+        restore(&manager, &change, false, || Ok(()), || false).unwrap();
         assert_eq!(manager.observe().unwrap(), change.before);
         apply(&manager, &change).unwrap();
         assert!(!manager.observe().unwrap().instances.is_empty());
-        restore(&manager, &change).unwrap();
+        restore(&manager, &change, false, || Ok(()), || false).unwrap();
         assert_eq!(manager.observe().unwrap(), change.before);
+        assert_eq!(fs::read(&unit).unwrap(), old.raw);
+    }
+
+    #[test]
+    fn systemd_restarts_old_definition_when_pid_is_reused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let unit = root.join("hypha.service");
+        let stub = root.join("systemctl");
+        write_definition(&stub, SYSTEMCTL.as_bytes(), 0o755).unwrap();
+        let manager = Manager {
+            path: &unit,
+            systemctl: &stub,
+        };
+        let params = ServiceInstallParams {
+            hyphad_bin: root.join("hyphad"),
+            config_path: root.join("node.toml"),
+            socket_path: root.join("old.sock"),
+            api_listen: None,
+            dns_listen: None,
+            dns_domain: "old.test".into(),
+        };
+        fs::write(&params.hyphad_bin, b"daemon").unwrap();
+        fs::write(&params.config_path, b"old identity").unwrap();
+        let old = candidate(root, &params, "original".into()).unwrap();
+        write_definition(&unit, &old.raw, 0o644).unwrap();
+        manager.systemctl(&["daemon-reload"]).unwrap();
+        manager.systemctl(&["start", NAME]).unwrap();
+        let change = ServiceChange {
+            before: manager.observe().unwrap(),
+            candidate: candidate(root, &params, "replacement".into()).unwrap(),
+        };
+        let pid = fs::read(root.join("pid")).unwrap();
+        fs::write(&params.config_path, b"candidate identity").unwrap();
+        manager.systemctl(&["restart", NAME]).unwrap();
+        fs::write(root.join("pid"), pid).unwrap();
+        let restarted = manager.observe().unwrap();
+        assert!(restarted.matches_restored(&change.before));
+        assert_ne!(restarted.instances, change.before.instances);
+        assert!(apply(&manager, &change).is_err());
+        assert_eq!(
+            fs::read(root.join("running-identity")).unwrap(),
+            b"candidate identity"
+        );
+        fs::write(&params.config_path, b"old identity").unwrap();
+        let restored = restore(&manager, &change, true, || Ok(()), || false).unwrap();
+        verify_restored_instance(&manager, &change, &restored).unwrap();
+        assert_eq!(
+            fs::read(root.join("running-identity")).unwrap(),
+            b"old identity"
+        );
         assert_eq!(fs::read(&unit).unwrap(), old.raw);
     }
 }

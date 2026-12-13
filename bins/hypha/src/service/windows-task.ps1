@@ -109,6 +109,9 @@ try {
         $state = Describe $observed
         if ($null -ne $observed -and $observed.Definition.RegistrationInfo.Description -ceq $request.marker -and
             $state.executable -ceq $request.executable -and $state.arguments -ceq $request.arguments) {
+            # Preserve standalone install rollback. Desktop activation treats
+            # this new instance as unverified until it restores node.toml and
+            # restarts the original definition with that configuration.
             Restore-Task $before $observed
             $restored = Describe (Read-Task)
             if (($null -eq $restored) -ne ($null -eq $before) -or

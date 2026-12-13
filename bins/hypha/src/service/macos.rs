@@ -5,6 +5,27 @@ const LABEL: &str = "io.hypha.daemon";
 const SERVICE: &str = "system/io.hypha.daemon";
 const PLIST: &str = "/Library/LaunchDaemons/io.hypha.daemon.plist";
 
+fn launchd_instance(pid: u32) -> Option<String> {
+    // launchd reports a PID, which can be reused across restarts.
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    (info.pbi_pid == pid && info.pbi_start_tvsec != 0)
+        .then(|| format!("{pid}:{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
 pub(super) fn state_dir() -> Result<PathBuf> {
     Ok("/private/var/db/io.hypha.daemon".into())
 }
@@ -13,6 +34,7 @@ pub(super) struct Manager<'a> {
     path: &'a Path,
     launchctl: &'a Path,
     plutil: &'a Path,
+    instance: fn(u32) -> Option<String>,
 }
 
 pub(super) fn manager() -> Manager<'static> {
@@ -20,6 +42,7 @@ pub(super) fn manager() -> Manager<'static> {
         path: Path::new(PLIST),
         launchctl: Path::new("/bin/launchctl"),
         plutil: Path::new("/usr/bin/plutil"),
+        instance: launchd_instance,
     }
 }
 
@@ -133,6 +156,7 @@ impl ServiceManager for Manager<'_> {
         let output = run_command(Command::new(self.launchctl).args(["print", SERVICE]))?;
         let loaded = output.status.success();
         let mut instances = vec![];
+        let mut unique_instances = true;
         if loaded {
             let text = std::str::from_utf8(&output.stdout)?;
             let actual_path = text
@@ -176,8 +200,13 @@ impl ServiceManager for Manager<'_> {
             instances = text
                 .lines()
                 .filter_map(|line| line.strip_prefix("\tpid = "))
-                .filter(|pid| pid.parse::<u32>().is_ok_and(|pid| pid != 0))
-                .map(str::to_owned)
+                .filter_map(|pid| pid.parse::<u32>().ok().filter(|&pid| pid != 0))
+                .map(|pid| {
+                    (self.instance)(pid).unwrap_or_else(|| {
+                        unique_instances = false;
+                        pid.to_string()
+                    })
+                })
                 .collect();
         } else {
             let error = String::from_utf8_lossy(&output.stderr);
@@ -201,6 +230,7 @@ impl ServiceManager for Manager<'_> {
             enabled,
             instances,
             reload_pending: false,
+            unique_instances,
         })
     }
 
@@ -301,6 +331,7 @@ esac
             path: &plist,
             launchctl: &stub,
             plutil: Path::new("/usr/bin/plutil"),
+            instance: |pid| Some(pid.to_string()),
         };
         let old_binary = root.join("old daemon");
         let new_binary = root.join("new daemon");
@@ -336,19 +367,19 @@ esac
 
         fs::write(root.join("fail-before"), b"").unwrap();
         assert!(apply(&manager, &change).is_err());
-        restore(&manager, &change).unwrap();
+        restore(&manager, &change, false, || Ok(()), || false).unwrap();
         assert_eq!(manager.observe().unwrap(), change.before);
 
         fs::write(root.join("fail-after"), b"").unwrap();
         assert!(apply(&manager, &change).is_err());
         assert_eq!(fs::read(&plist).unwrap(), change.candidate.raw);
         fs::write(root.join("fail-observe"), b"").unwrap();
-        assert!(restore(&manager, &change)
+        assert!(restore(&manager, &change, false, || Ok(()), || false)
             .unwrap_err()
             .to_string()
             .contains("outcome is uncertain"));
         fs::remove_file(root.join("fail-observe")).unwrap();
-        restore(&manager, &change).unwrap();
+        restore(&manager, &change, false, || Ok(()), || false).unwrap();
         assert_eq!(fs::read(&plist).unwrap(), prior.raw);
         assert_eq!(fs::read(&prior.command[0]).unwrap(), b"original binary");
         let restored = manager.observe().unwrap();
@@ -361,5 +392,62 @@ esac
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn launchd_restarts_old_definition_after_keepalive_loaded_candidate() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let stub = root.join("launchctl");
+        let plist = root.join("service.plist");
+        // Capture the identity read at startup, independently of node.toml.
+        let script = LAUNCHCTL.replace(
+            "cp \"$3\" \"$root/loaded\"",
+            "cp \"$3\" \"$root/loaded\"; cp \"$root/node.toml\" \"$root/running-identity\"",
+        );
+        write_definition(&stub, script.as_bytes(), 0o755).unwrap();
+        let manager = Manager {
+            path: &plist,
+            launchctl: &stub,
+            plutil: Path::new("/usr/bin/plutil"),
+            instance: |pid| Some(pid.to_string()),
+        };
+        let params = ServiceInstallParams {
+            hyphad_bin: root.join("old-daemon"),
+            config_path: root.join("node.toml"),
+            socket_path: root.join("old.sock"),
+            api_listen: None,
+            dns_listen: None,
+            dns_domain: "old.test".into(),
+        };
+        fs::write(&params.hyphad_bin, b"daemon").unwrap();
+        fs::write(&params.config_path, b"old identity").unwrap();
+        let prior = candidate(root, &params, "original".into()).unwrap();
+        write_definition(&plist, &prior.raw, 0o644).unwrap();
+        manager.bootstrap().unwrap();
+        let change = ServiceChange {
+            before: manager.observe().unwrap(),
+            candidate: candidate(root, &params, "replacement".into()).unwrap(),
+        };
+        fs::write(&params.config_path, b"candidate identity").unwrap();
+        // Model a monitored restart under the existing definition during publication.
+        manager.bootstrap().unwrap();
+        let restarted = manager.observe().unwrap();
+        assert!(restarted.matches_restored(&change.before));
+        assert_ne!(restarted.instances, change.before.instances);
+        assert!(apply(&manager, &change).is_err());
+        assert_eq!(
+            fs::read(root.join("running-identity")).unwrap(),
+            b"candidate identity"
+        );
+        fs::write(&params.config_path, b"old identity").unwrap();
+        let restored = restore(&manager, &change, true, || Ok(()), || false).unwrap();
+        verify_restored_instance(&manager, &change, &restored).unwrap();
+        assert_ne!(restored.instances, restarted.instances);
+        assert_eq!(
+            fs::read(root.join("running-identity")).unwrap(),
+            b"old identity"
+        );
+        assert_eq!(fs::read(&plist).unwrap(), prior.raw);
     }
 }

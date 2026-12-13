@@ -253,7 +253,7 @@ struct Definition {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Registration {
+pub(crate) struct Registration {
     definition: Option<Definition>,
     loaded: bool,
     enabled: bool,
@@ -261,6 +261,8 @@ struct Registration {
     reload_pending: bool,
     // An instance ID also detects a dependency or manager restart between observations.
     instances: Vec<String>,
+    #[serde(default)]
+    unique_instances: bool,
 }
 
 impl Registration {
@@ -270,6 +272,10 @@ impl Registration {
             && self.enabled == before.enabled
             && !self.reload_pending
             && self.instances.is_empty() == before.instances.is_empty()
+    }
+
+    fn kept_instances(&self, before: &Self) -> bool {
+        self.unique_instances && before.unique_instances && self.instances == before.instances
     }
 
     fn ensure_owner(&self, path: &Path) -> Result<()> {
@@ -316,7 +322,7 @@ fn argument<'a>(command: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Candidate {
+pub(crate) struct Candidate {
     marker: String,
     command: Vec<String>,
     raw: Vec<u8>,
@@ -344,15 +350,24 @@ impl ServiceChange {
     pub(crate) fn was_running(&self) -> bool {
         !self.before.instances.is_empty()
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn before(&self) -> &Registration {
+        &self.before
+    }
 }
 
-trait ServiceManager {
+pub(crate) trait ServiceManager {
     fn observe(&self) -> Result<Registration>;
     fn replace(&self, before: &Registration, candidate: &Candidate) -> Result<()>;
     fn restore(&self, current: &Registration, before: &Registration) -> Result<()>;
 }
 
-fn apply(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
+pub(crate) fn manager() -> impl ServiceManager {
+    platform::manager()
+}
+
+pub(crate) fn apply(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
     ensure!(
         manager.observe()? == change.before,
         "system service changed before replacement"
@@ -372,17 +387,52 @@ fn apply(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
     Ok(())
 }
 
-fn restore(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
+/// The caller must have restored the original config before observing any
+/// instances here. Even the old definition can have loaded the candidate file.
+pub(crate) fn restore(
+    manager: &impl ServiceManager,
+    change: &ServiceChange,
+    candidate_may_have_been_published: bool,
+    verify_config: impl FnOnce() -> Result<()>,
+    identity_mismatch: impl Fn() -> bool,
+) -> Result<Registration> {
     let current = recovery_state(manager, change)?;
-    if current.matches_restored(&change.before) {
-        // The operation failed before any change, or the platform already restored it.
-        return Ok(());
+    let instance_may_have_loaded_candidate = change.was_running()
+        && ((candidate_may_have_been_published && !current.kept_instances(&change.before))
+            || identity_mismatch());
+    if current.matches_restored(&change.before) && !instance_may_have_loaded_candidate {
+        return Ok(current);
     }
+
+    verify_config()?;
     manager.restore(&current, &change.before)?;
-    let restored = manager.observe()?;
+    let restored = recovery_state(manager, change)?;
     ensure!(
         restored.matches_restored(&change.before),
         "system service recovery could not verify the original definition and running state"
+    );
+    ensure!(
+        restored
+            .instances
+            .iter()
+            .all(|instance| !current.instances.contains(instance)),
+        "system service recovery could not verify that the previous instances stopped"
+    );
+    ensure!(
+        !change.was_running() || !identity_mismatch(),
+        "the restarted service IPC does not report the original configuration identity"
+    );
+    Ok(restored)
+}
+
+pub(crate) fn verify_restored_instance(
+    manager: &impl ServiceManager,
+    change: &ServiceChange,
+    expected: &Registration,
+) -> Result<()> {
+    ensure!(
+        recovery_state(manager, change)? == *expected,
+        "system service changed while verifying the restored instance; retry recovery"
     );
     Ok(())
 }
@@ -475,8 +525,10 @@ impl SystemService {
         apply(&platform::manager(), change)
     }
 
-    pub(crate) fn restore(&self, change: &ServiceChange) -> Result<()> {
-        restore(&platform::manager(), change)
+    pub(crate) fn restore(&self, change: &ServiceChange, config_changed: bool) -> Result<()> {
+        let manager = manager();
+        let restored = restore(&manager, change, config_changed, || Ok(()), || false)?;
+        verify_restored_instance(&manager, change, &restored)
     }
 
     pub(crate) fn check_recovery(&self, change: &ServiceChange) -> Result<()> {
@@ -497,6 +549,7 @@ impl SystemService {
                     enabled: !cfg!(target_os = "linux") && !cfg!(windows),
                     reload_pending: false,
                     instances: vec![],
+                    unique_instances: false,
                 },
             )?;
             let remaining = manager.observe()?;
@@ -571,14 +624,29 @@ pub(crate) fn clear_dns() -> Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) fn test_service_change() -> ServiceChange {
+pub(crate) fn test_service_change(
+    path: &Path,
+    socket: &Path,
+    instance: Option<&str>,
+) -> ServiceChange {
     ServiceChange {
         before: Registration {
-            definition: None,
-            loaded: false,
-            enabled: false,
+            definition: instance.map(|_| Definition {
+                raw: b"original definition".to_vec(),
+                command: vec![
+                    "hyphad".into(),
+                    "--config".into(),
+                    path.display().to_string(),
+                    "--socket".into(),
+                    socket.display().to_string(),
+                ],
+                security: "original security".into(),
+            }),
+            loaded: instance.is_some(),
+            enabled: instance.is_some(),
             reload_pending: false,
-            instances: vec![],
+            instances: instance.into_iter().map(str::to_owned).collect(),
+            unique_instances: true,
         },
         candidate: Candidate {
             marker: "test activation".into(),
@@ -588,11 +656,17 @@ pub(crate) fn test_service_change() -> ServiceChange {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
+impl Registration {
+    pub(crate) fn set_test_instance(&mut self, instance: &str) {
+        self.instances = vec![instance.into()];
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn degraded_dns_commit_clears_old_suffix_and_preserves_user_resolver() {
         let root = tempfile::tempdir().unwrap();
