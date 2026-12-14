@@ -31,7 +31,7 @@ hypha/
 │   ├── hypha-ca                   # 离线根 CA 工具 + `hypha-ca release` 更新清单签名工具
 │   └── hypha-tray                 # 独立原生桌面/托盘客户端（tao + wry + tray-icon + ui/*）
 ├── packaging/
-│   ├── macos/                     # Info.plist + build_app.sh（arm64 + x86_64 通用版 Hypha.app）
+│   ├── macos/                     # Info.plist + build_app.sh（按 arm64 / x86_64 分架构构建 Hypha.app）
 │   ├── windows/                   # build_zip.ps1（x86_64-pc-windows-msvc + Wintun 0.14.1）
 │   ├── unraid/                    # Slackware .txz 构建脚本、rc.hypha、WebGUI 页面、在线/离线 .plg
 │   └── routeros/                  # RouterOS 7 容器镜像构建（amd64 + arm64）、入口脚本、.rsc 配置
@@ -95,7 +95,7 @@ git diff --check
 ### Lockfile 与跨平台规范
 
 - 只要新增或调整了 `Cargo.toml` 或 `crates/*` 中的依赖，必须**同步更新根目录 `Cargo.lock` 与 `bins/hypha-tray/Cargo.lock`**，确保 CI 的 `--locked` 检查通过。
-- CI（`.github/workflows/ci.yml`）覆盖 `ubuntu-latest`、`macos-latest`、`windows-latest` 以及 macOS 通用包和 Windows MSVC 打包。平台专属代码需规范使用 `#[cfg(target_os = "...")]`、`#[cfg(unix)]`、`#[cfg(windows)]` 隔离，避免仅在特定平台触发 `dead_code` 编译警告。
+- CI（`.github/workflows/ci.yml`）覆盖 `ubuntu-latest`、`macos-latest`、`windows-latest` 以及 macOS 分架构（arm64 / x86_64）和 Windows MSVC 打包。平台专属代码需规范使用 `#[cfg(target_os = "...")]`、`#[cfg(unix)]`、`#[cfg(windows)]` 隔离，避免仅在特定平台触发 `dead_code` 编译警告。
 
 ---
 
@@ -117,7 +117,7 @@ git diff --check
      --dist-dir "dist/v<版本号>" \
      --notes-url "https://github.com/laoxu780/hypha/releases/tag/v<版本号>"
    ```
-3. 上传全部 9 个平台发行包、`SHA256SUMS`、`update-manifest.json`、`update-manifest.json.sig`，以及顶层 Unraid 文件（`hypha.plg` + `hypha-unraid-<日期>-x86_64-1.txz`），以同时支持 `hypha update` 自动更新与 Unraid 原生插件页在线升级。
+3. 上传全部 10 个平台发行包（含 `hypha-macos-arm64.zip` 与 `hypha-macos-x64.zip`）、`SHA256SUMS`、`update-manifest.json`、`update-manifest.json.sig`，以及顶层 Unraid 文件（`hypha.plg` + `hypha-unraid-<日期>-x86_64-1.txz`），以同时支持 `hypha update` 自动更新与 Unraid 原生插件页在线升级。
 
 ---
 

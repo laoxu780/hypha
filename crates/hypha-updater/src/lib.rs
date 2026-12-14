@@ -199,11 +199,11 @@ mod tests {
     fn platform_asset_selection_matches_core_and_desktop() {
         assert_eq!(
             asset_key_for_platform("macos", "aarch64", false).unwrap(),
-            "macos-universal"
+            "macos-arm64"
         );
         assert_eq!(
             asset_key_for_platform("macos", "x86_64", true).unwrap(),
-            "macos-universal"
+            "macos-x64"
         );
         assert_eq!(
             asset_key_for_platform("linux", "x86_64", false).unwrap(),

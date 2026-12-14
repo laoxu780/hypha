@@ -51,11 +51,8 @@ pub struct ReleaseManifest {
 
 /// Known release asset specifications mapped from manifest key to `(filename, format)`.
 pub const KNOWN_RELEASE_ASSETS: &[(&str, &str, ArchiveFormat)] = &[
-    (
-        "macos-universal",
-        "hypha-macos-universal.zip",
-        ArchiveFormat::Zip,
-    ),
+    ("macos-arm64", "hypha-macos-arm64.zip", ArchiveFormat::Zip),
+    ("macos-x64", "hypha-macos-x64.zip", ArchiveFormat::Zip),
     ("windows-x64", "hypha-windows-x64.zip", ArchiveFormat::Zip),
     (
         "windows-x64-gnu",
@@ -172,7 +169,8 @@ pub fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
 /// Selects the primary release asset key for the given platform tuple.
 pub fn asset_key_for_platform(os: &str, arch: &str, has_desktop: bool) -> Result<&'static str> {
     match (os, arch) {
-        ("macos", "aarch64" | "x86_64") => Ok("macos-universal"),
+        ("macos", "aarch64") => Ok("macos-arm64"),
+        ("macos", "x86_64") => Ok("macos-x64"),
         ("windows", "x86_64") => {
             if cfg!(all(target_os = "windows", target_env = "gnu")) {
                 Ok("windows-x64-gnu")

@@ -102,7 +102,7 @@ hypha --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
 
 ### 3.1 macOS（`Hypha.app` 菜单栏客户端）
 
-产物位置：`dist/Hypha.app`（macOS 12.3 及以上，Apple Silicon 和 Intel 通用，含 `hypha-tray`、`hyphad`、`hypha`）。正式发布包走 Developer ID 签名与公证流程。
+产物位置：`dist/hypha-macos-arm64/Hypha.app`（Apple Silicon）与 `dist/hypha-macos-x64/Hypha.app`（Intel），均支持 macOS 12.3 及以上，内含对应单架构的 `hypha-tray`、`hyphad`、`hypha`。正式发布包走 Developer ID 签名与公证流程。
 
 1. 双击 `Hypha.app`。尚未入网时，首次启动会打开独立入网窗，也可以从菜单栏手动打开。粘贴 `hypha1_…`、`hypha2_…` 或完整 `hypha join` 命令，即可本地查看网络、虚拟 IP、有效期和 TCP 回退信息。已有离线签发的 `node.toml` 可直接导入。
 2. 确认一次管理员授权后，桌面端会依次写入配置、启动后台服务并检查 TUN 与 MagicDNS。授权取消时可用保存的 `node.toml` 重试。若域名分流失败，入网窗会显示隧道状态，本机仍可用 IP 访问。
@@ -394,14 +394,15 @@ bash packaging/unraid/build_unraid_pkg.sh 2026.12.13 \
   dist/hypha-unraid
 ```
 
-### macOS 通用包与发布验证
+### macOS 分架构打包与发布验证
 
 ```bash
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
-bash packaging/macos/build_app.sh
+bash packaging/macos/build_app.sh --arch arm64
+bash packaging/macos/build_app.sh --arch x86_64
 ```
 
-脚本为三个可执行文件合并 arm64 和 x86_64 架构，并校验应用签名。默认使用本地临时签名。正式发布时设置 `HYPHA_SIGNING_IDENTITY` 为钥匙串中的 Developer ID Application 身份，设置 `HYPHA_NOTARY_PROFILE` 为 `notarytool` 凭证配置名称。脚本会提交公证、附加公证票据，并用 Gatekeeper 校验。发布前在干净的 macOS 环境中验证首次入网、系统授权、DNS 和卸载。
+脚本按指定架构（默认本机架构）分别为三个可执行文件构建单架构 `Hypha.app`（`arm64` 或 `x86_64`），并校验单架构与代码签名。默认使用本地临时签名。正式发布时设置 `HYPHA_SIGNING_IDENTITY` 为钥匙串中的 Developer ID Application 身份，设置 `HYPHA_NOTARY_PROFILE` 为 `notarytool` 凭证配置名称。脚本会提交公证、附加公证票据，并用 Gatekeeper 校验。发布前在干净的 macOS 环境中验证首次入网、系统授权、DNS 和卸载。
 
 在 Windows x64 上运行 `./packaging/windows/build_zip.ps1` 可构建发布 ZIP。脚本会校验随包分发的 Wintun 下载 SHA-256。后台任务把日志写入 `node.toml` 同目录的 `hyphad.log`。
 
