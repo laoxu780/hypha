@@ -19,7 +19,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWi
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::TrayIconEvent;
 
-use crate::desktop::{Action, Paths, Preferences, SetupInput, State, Status};
+use crate::desktop::{Action, Paths, Preferences, SetupInput, State, Status, UpdateState};
 use crate::tray::{Tray, TrayAction};
 use crate::window::{DesktopWindow, Page};
 
@@ -53,6 +53,8 @@ enum UserEvent {
     Mutation(Option<(Page, u64)>, Result<(String, Box<State>)>),
     SetupProgress(u8),
     SetupResult(Page, u64, Result<Status>, Box<State>),
+    UpdateChecked(Option<(Page, u64)>, bool, Result<hypha_updater::UpdateCheckResult>),
+    UpdateApplied(Option<(Page, u64)>, Result<String>),
 }
 
 struct App {
@@ -60,6 +62,7 @@ struct App {
     preferences: Preferences,
     autostart: bool,
     state: State,
+    update: UpdateState,
     tray: Tray,
     main: Option<DesktopWindow>,
     setup: Option<DesktopWindow>,
@@ -70,6 +73,7 @@ struct App {
     querying: bool,
     generation: u64,
     next_poll: Instant,
+    next_update_check: Instant,
     first_poll: bool,
     runtime: tokio::runtime::Runtime,
     proxy: EventLoopProxy<UserEvent>,
@@ -111,14 +115,17 @@ impl App {
         self.tray.update(
             &self.state,
             self.preferences.copy,
-            self.setup_running || self.mutating,
+            self.setup_running || self.mutating || self.update.updating,
+            &self.update,
+            self.preferences.ignored_update_version.as_deref(),
         );
         let exit = self.state.status.as_ref();
         let data = json!({
             "state": &self.state,
+            "update": &self.update,
             "preferences": &self.preferences,
             "autostart": self.autostart,
-            "busy": self.mutating || self.setup_running,
+            "busy": self.mutating || self.setup_running || self.update.updating,
             "exit_description": exit.and_then(Status::exit_description),
             "requested_exit": exit.and_then(Status::requested_exit),
             "exit_off": exit.is_some_and(Status::exit_off),
@@ -128,6 +135,42 @@ impl App {
         if let Some(main) = &self.main {
             main.send("state", &data);
         }
+    }
+
+    fn begin_update_check(&mut self, reply: Option<(Page, u64)>, manual: bool) {
+        self.next_update_check = Instant::now() + Duration::from_secs(12 * 3600);
+        if self.update.checking || self.update.updating {
+            if let Some((page, id)) = reply {
+                self.result(page, id, Err(anyhow::anyhow!("正在检查或安装更新")));
+            }
+            return;
+        }
+        self.update.checking = true;
+        if manual {
+            self.update.error = None;
+        }
+        self.refresh();
+        let proxy = self.proxy.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = desktop::check_for_updates_blocking();
+            let _ = proxy.send_event(UserEvent::UpdateChecked(reply, manual, result));
+        });
+    }
+
+    fn begin_update_apply(&mut self, reply: Option<(Page, u64)>) -> Result<()> {
+        if self.update.updating || self.mutating || self.setup_running {
+            bail!("正在执行另一项操作");
+        }
+        self.update.updating = true;
+        self.update.error = None;
+        self.refresh();
+        let paths = self.paths.clone();
+        let proxy = self.proxy.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = desktop::apply_update_blocking(&paths);
+            let _ = proxy.send_event(UserEvent::UpdateApplied(reply, result));
+        });
+        Ok(())
     }
 
     fn window(&self, page: Page) -> Option<&DesktopWindow> {
@@ -382,6 +425,37 @@ impl App {
                 self.refresh();
                 Value::Null
             }
+            (Page::Main, Action::AutoCheckUpdates { enabled }) => {
+                let mut preferences = self.preferences.clone();
+                preferences.auto_check_updates = enabled;
+                preferences.save(&self.paths)?;
+                self.preferences = preferences;
+                if enabled {
+                    self.next_update_check = Instant::now() + Duration::from_secs(12 * 3600);
+                }
+                self.refresh();
+                Value::Null
+            }
+            (Page::Main, Action::CheckUpdate) => {
+                self.begin_update_check(Some((page, id)), true);
+                return Ok(());
+            }
+            (Page::Main, Action::ApplyUpdate) => {
+                self.begin_update_apply(Some((page, id)))?;
+                return Ok(());
+            }
+            (Page::Main, Action::IgnoreUpdate { version }) => {
+                let mut preferences = self.preferences.clone();
+                preferences.ignored_update_version = Some(version);
+                preferences.save(&self.paths)?;
+                self.preferences = preferences;
+                self.refresh();
+                Value::Null
+            }
+            (Page::Main, Action::OpenUrl { url }) => {
+                platform::open_url(&url)?;
+                Value::Null
+            }
             (Page::Main, Action::Folder) => {
                 platform::open_folder(self.paths.dir())?;
                 Value::Null
@@ -438,6 +512,11 @@ impl App {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            hypha_updater::cleanup_stale_backups(dir);
+        }
+    }
     let paths = Paths {
         config: std::path::absolute(
             args.config
@@ -481,6 +560,7 @@ fn main() -> Result<()> {
             ..State::default()
         },
         paths,
+        update: UpdateState::default(),
         tray: Tray::new()?,
         main: None,
         setup: None,
@@ -491,6 +571,7 @@ fn main() -> Result<()> {
         querying: false,
         generation: 0,
         next_poll: Instant::now(),
+        next_update_check: Instant::now() + Duration::from_secs(30),
         first_poll: true,
         runtime: tokio::runtime::Runtime::new()?,
         proxy,
@@ -511,6 +592,11 @@ fn main() -> Result<()> {
                         TrayAction::Setup => app.open_setup(event_loop, false),
                         TrayAction::Copy(text) => platform::copy_to_clipboard(&text),
                         TrayAction::Change(request) => app.change(request, None),
+                        TrayAction::CheckUpdate => {
+                            app.begin_update_check(None, true);
+                            Ok(())
+                        }
+                        TrayAction::OpenUpdate => app.open_main(event_loop, true),
                         TrayAction::Quit => {
                             *flow = ControlFlow::Exit;
                             return;
@@ -595,6 +681,83 @@ fn main() -> Result<()> {
                     result.and_then(|status| Ok(serde_json::to_value(status)?)),
                 );
             }
+            Event::UserEvent(UserEvent::UpdateChecked(reply, manual, result)) => {
+                app.update.checking = false;
+                app.update.last_checked_at = Some(hypha_config::now_unix_secs());
+                match result {
+                    Ok(info) => {
+                        app.update.error = None;
+                        if manual && info.update_available {
+                            // Clear ignored version if the user manually checks and finds an update.
+                            if app.preferences.ignored_update_version.as_deref()
+                                == Some(info.latest_version.as_str())
+                            {
+                                app.preferences.ignored_update_version = None;
+                                let _ = app.preferences.save(&app.paths);
+                            }
+                        }
+                        let actionable = info.update_available
+                            && app.preferences.ignored_update_version.as_deref()
+                                != Some(info.latest_version.as_str());
+                        let message = if info.update_available {
+                            format!(
+                                "发现新版本 v{}（当前 v{}）",
+                                info.latest_version, info.current_version
+                            )
+                        } else {
+                            format!("当前已是最新版本 v{}", info.current_version)
+                        };
+                        app.update.available = Some(info);
+                        app.refresh();
+                        if let Some((page, id)) = reply {
+                            app.result(page, id, Ok(json!(message)));
+                        } else if manual || actionable {
+                            platform::notify("Hypha 更新", &message);
+                        }
+                    }
+                    Err(error) => {
+                        let text = format!("{error:#}");
+                        if manual {
+                            app.update.error = Some(text);
+                        }
+                        app.refresh();
+                        if let Some((page, id)) = reply {
+                            app.result(page, id, Err(error));
+                        } else if manual {
+                            App::notify_error(&error);
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::UpdateApplied(reply, result)) => {
+                app.update.updating = false;
+                match result {
+                    Ok(message) => {
+                        app.update.error = None;
+                        app.refresh();
+                        if let Some((page, id)) = reply {
+                            app.result(page, id, Ok(json!(message)));
+                        } else {
+                            platform::notify("Hypha 更新完成", &message);
+                        }
+                        if let Err(err) = platform::relaunch_self(app.main.is_some()) {
+                            App::notify_error(&err);
+                        } else {
+                            *flow = ControlFlow::Exit;
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        app.update.error = Some(format!("{error:#}"));
+                        app.refresh();
+                        if let Some((page, id)) = reply {
+                            app.result(page, id, Err(error));
+                        } else {
+                            App::notify_error(&error);
+                        }
+                    }
+                }
+            }
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::CloseRequested,
@@ -614,7 +777,15 @@ fn main() -> Result<()> {
                     app.setup = None;
                 }
             }
-            Event::MainEventsCleared if Instant::now() >= app.next_poll => app.poll(),
+            Event::MainEventsCleared => {
+                let now = Instant::now();
+                if now >= app.next_poll {
+                    app.poll();
+                }
+                if app.preferences.auto_check_updates && now >= app.next_update_check {
+                    app.begin_update_check(None, false);
+                }
+            }
             _ => {}
         }
         *flow = ControlFlow::WaitUntil(app.next_poll);

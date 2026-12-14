@@ -8,6 +8,7 @@ VERSION="${1:-2026.12.13}"
 HYPHAD_BIN="$2"
 HYPHA_BIN="$3"
 OUT_DIR="$4"
+BASE_URL="${HYPHA_UNRAID_BASE_URL:-https://github.com/laoxu780/hypha/releases/latest/download}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PKG_NAME="hypha-unraid-${VERSION}-x86_64-1"
@@ -141,7 +142,7 @@ cat > "${OUT_DIR}/hypha.plg" <<EOF
   <!ENTITY version   "${VERSION}">
   <!ENTITY launch    "Settings/Hypha">
   <!ENTITY plugdir   "/boot/config/plugins/&name;">
-  <!ENTITY baseURL   "https://YOUR_HOST_OR_GITHUB_RELEASE_URL">
+  <!ENTITY baseURL   "${BASE_URL}">
   <!ENTITY pluginURL "&baseURL;/hypha.plg">
   <!ENTITY pkgname   "${PKG_NAME}">
   <!ENTITY pkgmd5    "${PKG_MD5}">

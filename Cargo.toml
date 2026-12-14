@@ -8,6 +8,7 @@ members = [
     "crates/hypha-transport",
     "crates/hypha-config",
     "crates/hypha-client",
+    "crates/hypha-updater",
     "crates/hypha-node",
     "bins/hypha",
     "bins/hyphad",
@@ -29,6 +30,7 @@ hypha-nat = { path = "crates/hypha-nat" }
 hypha-transport = { path = "crates/hypha-transport" }
 hypha-config = { path = "crates/hypha-config" }
 hypha-client = { path = "crates/hypha-client" }
+hypha-updater = { path = "crates/hypha-updater" }
 hypha-node = { path = "crates/hypha-node" }
 
 tokio = { version = "1", features = ["full"] }

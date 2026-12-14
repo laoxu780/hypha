@@ -26,6 +26,7 @@
     </section>
   </aside>
   <main>
+    <div id="update-banner" class="banner" hidden><strong id="update-banner-text"></strong><div class="actions"><button id="update-banner-apply" type="button" class="primary">立即更新</button><button id="update-banner-notes" type="button" hidden>查看详情</button><button id="update-banner-ignore" type="button">忽略此版本</button></div></div>
     <div id="exit-banner" class="banner warn" hidden><strong id="exit-banner-text"></strong><button id="exit-off" type="button">取消出口请求</button></div>
     <div id="warning" class="banner warn" role="status" hidden></div>
     <div id="notice" class="banner" role="status" hidden></div>
@@ -57,8 +58,12 @@
     <section id="settings" class="page" hidden>
       <div class="page-heading"><div><h1>设置与安全</h1><p id="settings-summary">本机偏好、策略与后台服务</p></div></div>
       <section class="card settings-group"><h2>通用偏好</h2><div class="setting-row"><label for="autostart">登录后自动启动托盘</label><input id="autostart" type="checkbox"></div>
+      <div class="setting-row"><label for="auto-check-updates">自动检查软件更新</label><input id="auto-check-updates" type="checkbox"></div>
       <div class="setting-row"><label for="copy-preference">托盘点击设备时复制</label><select id="copy-preference"><option value="ip">虚拟 IP</option><option value="domain">MagicDNS 域名</option></select></div>
       <div class="setting-row"><span>外网反射端点</span><span id="external" class="mono muted">—</span></div></section>
+      <section class="card settings-group"><h2>软件更新</h2><div class="setting-row"><span>当前版本</span><span id="update-current" class="mono muted">—</span></div>
+      <div class="setting-row"><span>更新状态</span><span id="update-status" class="muted">尚未检查</span></div>
+      <div class="actions"><button id="update-check" type="button">检查更新</button><button id="update-apply" type="button" class="primary" hidden>立即更新</button><button id="update-notes" type="button" hidden>发行说明</button></div></section>
       <section class="card settings-group"><h2>安全策略（ACL）</h2><div id="acl" class="stats"></div><label class="file-button" id="acl-label">导入 CA 签名 ACL 文件<input id="acl-file" type="file" accept=".acl,.b64,.bin,.txt" disabled></label></section>
       <section class="card settings-group"><h2>维护与日志</h2><div class="actions"><button id="switch" type="button">切换网络</button><button id="upgrade-open" type="button" disabled>重装 / 升级后台服务</button><button id="folder" type="button">打开配置目录</button></div>
       <details id="logs-panel"><summary>后台运行日志</summary><pre id="logs">正在读取…</pre><button id="logs-refresh" type="button">刷新日志</button></details>

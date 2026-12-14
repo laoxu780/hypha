@@ -32,3 +32,12 @@
 
 # 6. （可选）全家无感 MagicDNS：把 *.hypha 转发到 Hypha DNS，全屋设备免装客户端用域名
 /ip/dns/static/add regexp=".*\\.hypha\$" type=FWD forward-to=100.64.0.4 comment="Hypha MagicDNS"
+
+# 7. 检查更新与升级容器镜像（持久化挂载 /config 中的 node.toml 不会丢失）：
+#    - 检查版本：进入容器 shell 执行 `hypha update check` 或访问：
+#      https://github.com/laoxu780/hypha/releases/latest
+#    - 升级步骤：上传新版 hypha-routeros-<arch>.tar 到 RouterOS Files 后执行：
+#      /container/stop 0
+#      /container/remove 0
+#      /container/add file=hypha-routeros-amd64.tar interface=veth-hypha envlist=hypha_env mounts=hypha_config root-dir=hypha-root start-on-boot=yes logging=yes
+#      /container/start 0

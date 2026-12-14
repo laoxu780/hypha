@@ -53,4 +53,8 @@ hypha-tray --open
 # Offline CA operations
 hypha-ca extract --from /etc/hypha/node.toml --out ca.toml --strip-source
 hypha-ca revoke --ca ca.toml --seq 1 --node-id <hex_id>
+
+# Check for signed updates and perform atomic self-update (Ed25519 + SHA-256 verified)
+hypha update check
+hypha update apply
 ```

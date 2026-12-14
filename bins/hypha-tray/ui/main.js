@@ -1,5 +1,6 @@
 'use strict';
 let state = {};
+let updateInfo = null;
 let preferences = {};
 let autostart = false;
 let busy = false;
@@ -112,9 +113,11 @@ function render() {
   setDisabled('upgrade-open', !state.has_config || busy || temporaryBusy);
   setDisabled('acl-file', disabled);
   $('autostart').checked = autostart;
+  $('auto-check-updates').checked = preferences.auto_check_updates ?? true;
   $('copy-preference').value = preferences.copy ?? 'ip';
   $('external').textContent = status?.external_addr ?? '未发现';
   $('device-setup').disabled = busy || temporaryBusy;
+  renderUpdate();
   if (page === 'devices' && status) renderDevices();
   if (page === 'routes') renderRoutes(disabled);
   if (page === 'topology') renderTopology(disabled);
@@ -137,7 +140,7 @@ function selectPage(name) {
 document.querySelectorAll('.nav').forEach(tab => tab.addEventListener('click', () => selectPage(tab.dataset.page)));
 onNative('settings', () => selectPage('settings'));
 onNative('state', update => {
-  ({ state, preferences, autostart, busy, exit_description: exitDescription, requested_exit: requestedExit, exit_off: exitOff, can_close_exit: canCloseExit, accept_routes_description: acceptRoutesDescription } = update);
+  ({ state, update: updateInfo = null, preferences, autostart, busy, exit_description: exitDescription, requested_exit: requestedExit, exit_off: exitOff, can_close_exit: canCloseExit, accept_routes_description: acceptRoutesDescription } = update);
   const network = state.status && `${state.status.network_name}/${state.status.self_ip}`;
   if (network !== lastNetwork) {
     lastNetwork = network;
@@ -352,6 +355,34 @@ async function showPing(target, action, args, title) {
   }
 }
 
+function renderUpdate() {
+  const info = updateInfo;
+  const available = info?.available;
+  const hasNew = !!(available?.update_available && available?.asset);
+  const ignored = preferences.ignored_update_version && available?.latest_version === preferences.ignored_update_version;
+  const banner = $('update-banner');
+  banner.hidden = !hasNew || ignored;
+  if (hasNew) {
+    $('update-banner-text').textContent = `发现 Hypha 新版本 v${available.latest_version}${available.notes ? ` · ${available.notes}` : ''}`;
+    $('update-banner-notes').hidden = !available.notes_url;
+  }
+  const updateBusy = busy || temporaryBusy || !!(info?.checking || info?.updating);
+  setDisabled('update-banner-apply', updateBusy);
+  setDisabled('update-banner-ignore', updateBusy);
+  $('update-current').textContent = info?.current_version ? `v${info.current_version}` : '—';
+  let statusText = '尚未检查';
+  if (info?.updating) statusText = '正在下载校验并安装更新…';
+  else if (info?.checking) statusText = '正在检查签名清单…';
+  else if (info?.error) statusText = `检查/更新失败：${info.error}`;
+  else if (available?.update_available) statusText = `可更新至 v${available.latest_version}${available.asset ? '' : '（当前平台暂无预编译包）'}`;
+  else if (available) statusText = `已是最新版本 v${available.latest_version}`;
+  $('update-status').textContent = statusText;
+  setDisabled('update-check', updateBusy);
+  $('update-apply').hidden = !hasNew;
+  setDisabled('update-apply', updateBusy);
+  $('update-notes').hidden = !available?.notes_url;
+}
+
 function renderAcl() {
   const acl = state.mesh?.acl;
   const items = acl ? [`版本 ${acl.seq ?? '未部署'}`, `模式 ${acl.mode ?? '—'}`, `拦截 ${acl.denied_packets}`, `防伪造 ${acl.spoof_dropped}`, `Conntrack ${acl.conntrack_entries}`] : ['等待后台服务提供 ACL 状态'];
@@ -401,6 +432,38 @@ $('autostart').addEventListener('change', () => {
   const enabled = $('autostart').checked;
   $('autostart').checked = autostart;
   run('autostart', { enabled }, '已更新自动启动偏好');
+});
+$('auto-check-updates').addEventListener('change', () => {
+  const enabled = $('auto-check-updates').checked;
+  $('auto-check-updates').checked = preferences.auto_check_updates ?? true;
+  run('auto_check_updates', { enabled }, enabled ? '已开启自动检查更新' : '已关闭自动检查更新');
+});
+$('update-check').addEventListener('click', () => run('check_update', {}));
+for (const id of ['update-apply', 'update-banner-apply']) {
+  $(id).addEventListener('click', async () => {
+    if (busy || temporaryBusy) return;
+    temporaryBusy = true;
+    render();
+    try {
+      const msg = await rpc('apply_update', {}, 15 * 60 * 1000);
+      notice(msg || '更新完成');
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      temporaryBusy = false;
+      render();
+    }
+  });
+}
+for (const id of ['update-notes', 'update-banner-notes']) {
+  $(id).addEventListener('click', () => {
+    const url = updateInfo?.available?.notes_url;
+    if (url) run('open_url', { url });
+  });
+}
+$('update-banner-ignore').addEventListener('click', () => {
+  const version = updateInfo?.available?.latest_version;
+  if (version) run('ignore_update', { version }, `已忽略 v${version}`);
 });
 $('copy-preference').addEventListener('change', () => {
   const preference = $('copy-preference').value;

@@ -367,6 +367,38 @@ pub(crate) fn manager() -> impl ServiceManager {
     platform::manager()
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveServiceInfo {
+    pub config_path: Option<PathBuf>,
+    pub socket_path: Option<PathBuf>,
+    pub api_listen: Option<SocketAddr>,
+    pub dns_listen: Option<SocketAddr>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub running: bool,
+}
+
+/// Inspects whether a Hypha system service is currently registered and extracts its CLI arguments.
+pub(crate) fn active_service_info() -> Option<ActiveServiceInfo> {
+    let reg = platform::manager().observe().ok()?;
+    let def = reg.definition.as_ref()?;
+    let config_path = argument(&def.command, "--config").map(PathBuf::from);
+    let socket_path = argument(&def.command, "--socket").map(PathBuf::from);
+    let api_listen = argument(&def.command, "--api-listen").and_then(|v| v.parse().ok());
+    let dns_listen = argument(&def.command, "--dns-listen").and_then(|v| v.parse().ok());
+    Some(ActiveServiceInfo {
+        config_path,
+        socket_path,
+        api_listen,
+        dns_listen,
+        running: !reg.instances.is_empty(),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn stop_running_task_for_update() -> Result<()> {
+    platform::stop_task_for_update()
+}
+
 pub(crate) fn apply(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
     ensure!(
         manager.observe()? == change.before,

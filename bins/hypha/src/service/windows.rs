@@ -225,6 +225,25 @@ impl ServiceManager for Manager {
 }
 
 #[cfg(windows)]
+pub(super) fn stop_task_for_update() -> Result<()> {
+    let output = powershell()?
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Stop-ScheduledTask -TaskName 'HyphaMeshVPN' -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500",
+        ])
+        .output()
+        .context("failed stopping Windows Scheduled Task HyphaMeshVPN")?;
+    ensure!(
+        output.status.success(),
+        "failed stopping HyphaMeshVPN task: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn service_status() -> Result<()> {
     let task = manager().observe()?;
     println!(

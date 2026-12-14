@@ -97,6 +97,132 @@ pub fn open_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens an HTTPS URL in the OS default browser.
+pub fn open_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err(anyhow!("仅支持打开 HTTPS 链接"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(trimmed).spawn()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(trimmed).spawn()?;
+    }
+    Ok(())
+}
+
+/// Runs `hypha update apply --yes` with OS elevation so protected install paths and
+/// background system services can be upgraded atomically.
+pub fn apply_update_elevated(
+    hypha_bin: &Path,
+    config_path: &Path,
+    socket_path: &Path,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        let shell_cmd = format!(
+            "{} --config {} --socket {} update apply --yes",
+            q(hypha_bin),
+            q(config_path),
+            q(socket_path),
+        );
+        let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("do shell script \"{escaped}\" with administrator privileges");
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .context("failed to invoke macOS authorization dialog")?;
+        if !out.status.success() {
+            return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let result_file = tempfile::NamedTempFile::new()?;
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let args = format!(
+            "--config \"{}\" --socket \"{}\" update apply --yes --error-file \"{}\"",
+            config_path.display(),
+            socket_path.display(),
+            result_file.path().display(),
+        );
+        let ps = format!(
+            "$p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode",
+            q(&hypha_bin.display().to_string()),
+            q(&args)
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("failed to trigger Windows UAC elevation")?;
+        if !out.status.success() {
+            let detail = std::fs::read_to_string(result_file.path()).unwrap_or_default();
+            return Err(anyhow!(
+                "UAC 授权取消或自动更新失败: {}",
+                if detail.is_empty() {
+                    String::from_utf8_lossy(&out.stderr).trim().to_owned()
+                } else {
+                    detail
+                }
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("pkexec")
+            .args([
+                &hypha_bin.display().to_string(),
+                "--config",
+                &config_path.display().to_string(),
+                "--socket",
+                &socket_path.display().to_string(),
+                "update",
+                "apply",
+                "--yes",
+            ])
+            .output()
+            .context("failed to invoke pkexec")?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "系统授权已取消或自动更新失败（{}）{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Launches the newly updated `hypha-tray` executable detached from the current process.
+pub fn relaunch_self(open_main: bool) -> Result<()> {
+    let exe = std::env::current_exe().context("cannot determine hypha-tray executable path")?;
+    let mut cmd = Command::new(&exe);
+    if open_main {
+        cmd.arg("--open");
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
+        .with_context(|| format!("failed relaunching {}", exe.display()))?;
+    Ok(())
+}
+
 /// Shows a subtle native OS notification (best-effort, non-blocking).
 pub fn notify(title: &str, body: &str) {
     #[cfg(target_os = "macos")]

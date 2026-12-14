@@ -13,6 +13,7 @@ hypha-node.workspace = true
 hypha-config.workspace = true
 hypha-crypto.workspace = true
 hypha-client.workspace = true
+hypha-updater.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

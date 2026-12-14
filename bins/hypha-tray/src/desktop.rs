@@ -71,11 +71,77 @@ pub enum CopyPreference {
     Domain,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub copy: CopyPreference,
     pub offered_setup: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    pub ignored_update_version: Option<String>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            copy: CopyPreference::default(),
+            offered_setup: false,
+            auto_check_updates: true,
+            ignored_update_version: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct UpdateState {
+    pub current_version: String,
+    pub checking: bool,
+    pub updating: bool,
+    pub available: Option<hypha_updater::UpdateCheckResult>,
+    pub last_checked_at: Option<u64>,
+    pub error: Option<String>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            checking: false,
+            updating: false,
+            available: None,
+            last_checked_at: None,
+            error: None,
+        }
+    }
+}
+
+impl UpdateState {
+    pub fn actionable_version(&self, ignored: Option<&str>) -> Option<&str> {
+        let info = self.available.as_ref()?;
+        if !info.update_available {
+            return None;
+        }
+        if ignored.is_some_and(|v| v == info.latest_version) {
+            return None;
+        }
+        Some(&info.latest_version)
+    }
+}
+
+pub fn check_for_updates_blocking() -> Result<hypha_updater::UpdateCheckResult> {
+    let cfg = hypha_updater::UpdateConfig::for_current(env!("CARGO_PKG_VERSION"), true);
+    hypha_updater::check_for_update(&cfg)
+}
+
+pub fn apply_update_blocking(paths: &Paths) -> Result<String> {
+    let hypha_bin = platform::find_sibling_binary("hypha")
+        .context("未找到同目录的 hypha 命令行程序，无法执行自动更新")?;
+    platform::apply_update_elevated(&hypha_bin, &paths.config, &paths.socket())?;
+    Ok("Hypha 已完成更新，正在重新启动托盘程序…".to_owned())
 }
 
 impl Preferences {
@@ -419,6 +485,17 @@ pub enum Action {
     },
     CopyPreference {
         preference: CopyPreference,
+    },
+    AutoCheckUpdates {
+        enabled: bool,
+    },
+    CheckUpdate,
+    ApplyUpdate,
+    IgnoreUpdate {
+        version: String,
+    },
+    OpenUrl {
+        url: String,
     },
     Folder,
     Logs {

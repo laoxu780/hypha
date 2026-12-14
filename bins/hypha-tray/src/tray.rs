@@ -5,7 +5,7 @@ use hypha_protocol::ControlRequest;
 use tray_icon::menu::{IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
-use crate::desktop::{CopyPreference, State, Status};
+use crate::desktop::{CopyPreference, State, Status, UpdateState};
 use crate::icon::{build_tray_icon, TrayVisualState};
 
 #[derive(Clone)]
@@ -15,6 +15,8 @@ pub enum TrayAction {
     Setup,
     Copy(String),
     Change(ControlRequest),
+    CheckUpdate,
+    OpenUpdate,
     Quit,
 }
 
@@ -30,6 +32,7 @@ pub struct Tray {
     devices: Submenu,
     exits: Submenu,
     subnets: Submenu,
+    update_item: MenuItem,
     actions: HashMap<MenuId, TrayAction>,
     peers: Vec<Row>,
     exit_rows: Vec<Row>,
@@ -72,6 +75,7 @@ impl Tray {
         let exits = Submenu::new("出口节点", false);
         let subnets = Submenu::new("局域网子网路由", false);
         let open = MenuItem::new("打开 Hypha 主界面…", true, None);
+        let update_item = MenuItem::new("检查更新…", true, None);
         let quit = MenuItem::new("退出托盘（后台连接继续）", true, None);
         menu.append_items(&[
             &status,
@@ -84,6 +88,7 @@ impl Tray {
             &subnets,
             &PredefinedMenuItem::separator(),
             &open,
+            &update_item,
             &quit,
         ])?;
         let visual = TrayVisualState::Connecting;
@@ -94,6 +99,7 @@ impl Tray {
             .build()?;
         let actions = HashMap::from([
             (open.id().clone(), TrayAction::Open),
+            (update_item.id().clone(), TrayAction::CheckUpdate),
             (quit.id().clone(), TrayAction::Quit),
         ]);
         Ok(Self {
@@ -108,6 +114,7 @@ impl Tray {
             devices,
             exits,
             subnets,
+            update_item,
             actions,
             peers: vec![],
             exit_rows: vec![],
@@ -120,7 +127,32 @@ impl Tray {
         self.actions.get(id).cloned()
     }
 
-    pub fn update(&mut self, state: &State, copy: CopyPreference, working: bool) {
+    pub fn update(
+        &mut self,
+        state: &State,
+        copy: CopyPreference,
+        working: bool,
+        update: &UpdateState,
+        ignored_version: Option<&str>,
+    ) {
+        if update.updating {
+            self.update_item.set_text("正在更新 Hypha…");
+            self.update_item.set_enabled(false);
+        } else if update.checking {
+            self.update_item.set_text("正在检查更新…");
+            self.update_item.set_enabled(false);
+        } else if let Some(version) = update.actionable_version(ignored_version) {
+            self.update_item
+                .set_text(format!("发现新版本 v{version} — 前往更新…"));
+            self.update_item.set_enabled(!working);
+            self.actions
+                .insert(self.update_item.id().clone(), TrayAction::OpenUpdate);
+        } else {
+            self.update_item.set_text("检查更新…");
+            self.update_item.set_enabled(!working);
+            self.actions
+                .insert(self.update_item.id().clone(), TrayAction::CheckUpdate);
+        }
         let (visual, mut description) = appearance(state, working);
         if state.recovery_needed {
             description.push_str(" · 上次切换待恢复");

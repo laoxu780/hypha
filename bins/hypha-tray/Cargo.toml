@@ -10,6 +10,7 @@ hypha-config = { path = "../../crates/hypha-config" }
 hypha-client = { path = "../../crates/hypha-client" }
 hypha-crypto = { path = "../../crates/hypha-crypto" }
 hypha-router = { path = "../../crates/hypha-router" }
+hypha-updater = { path = "../../crates/hypha-updater" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "5"

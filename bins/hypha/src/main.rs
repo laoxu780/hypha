@@ -1,5 +1,6 @@
 mod activation;
 mod service;
+mod update;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -168,6 +169,12 @@ enum Commands {
     Acl {
         #[command(subcommand)]
         action: AclCliCommands,
+    },
+
+    /// Check for signed Hypha releases and perform atomic self-updates
+    Update {
+        #[command(subcommand)]
+        action: update::UpdateCommands,
     },
 }
 
@@ -888,6 +895,10 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+
+        Commands::Update { action } => {
+            update::run(action, &config_path, cli.socket.as_deref())?;
         }
     }
 
