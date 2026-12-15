@@ -1185,14 +1185,22 @@ async fn test_subnet_router_lpm_and_ha_failover() {
     // 2. Packet to 192.168.16.88 -> matches /26 (LPM wins over /24!) -> gw-lab
     let lan_host_lab: Ipv4Addr = "192.168.16.88".parse().unwrap();
     let req_lab = build_test_ipv4_packet(client_ip, lan_host_lab, b"hello lab server");
-    client_tun_handle.inject_outbound_ip(req_lab.clone());
-    let got_lab = tokio::time::timeout(
-        Duration::from_secs(2),
-        gw_lab_tun_handle.recv_delivered_ip(),
-    )
+    let got_lab = tokio::time::timeout(Duration::from_secs(7), async {
+        // Retry like a client would if the first Noise handshake datagram is lost.
+        loop {
+            client_tun_handle.inject_outbound_ip(req_lab.clone());
+            if let Ok(packet) = tokio::time::timeout(
+                Duration::from_millis(250),
+                gw_lab_tun_handle.recv_delivered_ip(),
+            )
+            .await
+            {
+                break packet.expect("gw-lab TUN closed");
+            }
+        }
+    })
     .await
-    .expect("timed out waiting for LPM /26 packet at gw-lab")
-    .unwrap();
+    .expect("timed out waiting for LPM /26 packet at gw-lab");
     assert_eq!(got_lab, req_lab);
 
     // 3. Take gw-lab offline -> stale link pruned -> 192.168.16.88 seamlessly fails over to gw-home (/24)!
