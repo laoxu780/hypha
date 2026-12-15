@@ -118,7 +118,7 @@ git diff --check
      --sig "dist/v<版本号>/update-manifest.v2.sig.json" \
      --dist-dir "dist/v<版本号>"
    ```
-3. 上传签名清单列出的平台发行包（含 `hypha-macos-arm64.zip` 与 `hypha-macos-x64.zip`）、macOS DMG、Windows 安装程序与 Linux `install.sh`、`SHA256SUMS`、`update-manifest.v2.json`、`update-manifest.v2.sig.json`，以及顶层 Unraid 文件（`hypha.plg` + `hypha-unraid-<日期>-x86_64-1.txz`），以同时支持 `hyphactl update` 自动更新与 Unraid 原生插件页在线升级。
+3. 上传签名清单列出的平台发行包（含 macOS 更新 ZIP）、RouterOS 的 `hypha-routeros-amd64.tar` 与 `hypha-routeros-arm64.tar`、macOS DMG、Windows 安装程序、Linux `install.sh`、`routeros-setup.rsc`、`SHA256SUMS`、`update-manifest.v2.json`、`update-manifest.v2.sig.json`，以及顶层 Unraid 文件（`hypha.plg` + `hypha-unraid-<版本号>-x86_64-1.txz`）。
 
 ---
 

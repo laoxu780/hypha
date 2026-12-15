@@ -110,7 +110,7 @@ jobs:
           pattern: routeros-core-*
           path: ${{ runner.temp }}/cores
       - run: |
-          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/routeros" "$RUNNER_TEMP/alpine"
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/alpine"
           for target in amd64 arm64; do
             case "$target" in amd64) alpine=x86_64; core=x64;; arm64) alpine=aarch64; core=arm64;; esac
             version=3.25.0
@@ -119,11 +119,9 @@ jobs:
             (cd "$RUNNER_TEMP/alpine" && curl -fsSLO "$url" && curl -fsSLO "$url.sha256" && sha256sum -c "$archive.sha256")
             files="$RUNNER_TEMP/cores/routeros-core-$core"
             python3 packaging/routeros/build_oci_tar.py "$target" "$RUNNER_TEMP/alpine/$archive" \
-              "$files/hyphad" "$files/hyphactl" packaging/routeros/entrypoint.sh "$RUNNER_TEMP/routeros/hypha-routeros-$target.tar"
+              "$files/hyphad" "$files/hyphactl" packaging/routeros/entrypoint.sh "$RUNNER_TEMP/release/hypha-routeros-$target.tar"
           done
-          cp packaging/routeros/routeros-setup.rsc "$RUNNER_TEMP/routeros/"
-          tar -C "$RUNNER_TEMP/routeros" -czf "$RUNNER_TEMP/release/hypha-routeros-amd64-arm64.tar.gz" .
-          cp "$RUNNER_TEMP/routeros/hypha-routeros-amd64.tar" "$RUNNER_TEMP/release/"
+          cp packaging/routeros/routeros-setup.rsc "$RUNNER_TEMP/release/"
       - uses: actions/upload-artifact@v4
         with:
           name: routeros

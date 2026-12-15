@@ -9,9 +9,9 @@
     <key>CFBundleIdentifier</key>
     <string>io.hypha.tray</string>
     <key>CFBundleVersion</key>
-    <string>0.2.1</string>
+    <string>0.2.2</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.1</string>
+    <string>0.2.2</string>
     <key>CFBundleExecutable</key>
     <string>Hypha</string>
     <key>CFBundleIconFile</key>

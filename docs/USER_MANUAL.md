@@ -132,7 +132,7 @@ hyphactl --config /etc/hypha/node.toml service status
 
 ### 3.5 RouterOS 7
 
-1. 启用 RouterOS 容器功能，按路由器架构选择 `amd64` 或 `arm64` 镜像。发行包附带 `routeros-setup.rsc`，填写容器 LAN IP、网关、LAN 网段、Mesh 网段、节点虚拟 IP 和一次性邀请码。
+1. 启用 RouterOS 容器功能。x64 设备下载 `hypha-routeros-amd64.tar`，ARM64 设备下载 `hypha-routeros-arm64.tar`。将对应的 `.tar` 原样上传到 RouterOS 的 Files，再从同一发行页下载 `routeros-setup.rsc`，填写镜像文件名、容器 LAN IP、网关、LAN 网段、Mesh 网段、节点虚拟 IP 和一次性邀请码。
 2. 保留挂载到 `/config` 的持久化目录。`HYPHA_DNS_LISTEN=auto` 会从节点证书读取虚拟 IP 并监听该地址的 53 端口。进容器 shell 后可直接用 `hyphactl status`。
 3. 按脚本在 RouterOS 上设置 Mesh 回程、LAN 和 WAN 的 masquerade。若容器与 LAN 主机同桥且需要 RouterOS 对这段流量做 NAT，可给容器独立桥或 VLAN。容器内 NAT 也可通过 `HYPHA_MASQUERADE=1` 显式启用，启动日志会报告结果。
 4. 升级前备份 `/config`，确认 `comment="hypha"` 只匹配一个容器，再按脚本顺序停止、移除旧容器、导入并启动新镜像。保留原配置挂载目录。

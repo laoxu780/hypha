@@ -97,21 +97,15 @@ pub fn build_manifest(dist: &Path, options: ReleaseOptions) -> Result<Manifest> 
         "unraid-x86_64",
         Zip,
         BinaryDir,
-        vec!["hypha-unraid-x86_64/hypha.plg".into()],
+        vec![
+            "hypha-unraid-x86_64/hypha.plg".into(),
+            format!(
+                "hypha-unraid-x86_64/hypha-unraid-{}-x86_64-1.txz",
+                options.version
+            ),
+        ],
     )?;
-    add(
-        "routeros-amd64-arm64",
-        TarGz,
-        BinaryDir,
-        [
-            "hypha-routeros-amd64.tar",
-            "hypha-routeros-arm64.tar",
-            "routeros-setup.rsc",
-        ]
-        .iter()
-        .map(|s| (*s).into())
-        .collect(),
-    )?;
+    // RouterOS imports its images directly and is managed outside the v2 updater.
     ensure!(options.expires_days > 0, "release expiry must be positive");
     let now = OffsetDateTime::now_utc();
     let manifest = Manifest {

@@ -2,24 +2,20 @@
 set -euo pipefail
 
 # Builds the Unraid Slackware .txz package and native .plg manifests from static musl binaries.
-# Usage: ./build_unraid_pkg.sh [package-date] <hyphad_musl_bin> <hyphactl_musl_bin> <output_dir>
+# Usage: ./build_unraid_pkg.sh <hyphad_musl_bin> <hyphactl_musl_bin> <output_dir>
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VERSION="$(awk '/^\[workspace\.package\]$/ { workspace=1; next } /^\[/ { workspace=0 } workspace && /^version[[:space:]]*=/ { split($0, fields, "\""); print fields[2]; exit }' "${SCRIPT_DIR}/../../Cargo.toml")"
 [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unable to read workspace version" >&2; exit 1; }
-if [[ $# -eq 4 ]]; then
-    PACKAGE_DATE="$1"
-    shift
-else
-    PACKAGE_DATE="$(date -u +%Y.%m.%d)"
-fi
-[[ $# -eq 3 && "${PACKAGE_DATE}" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$ ]] || { echo "Usage: $0 [YYYY.MM.DD] <hyphad> <hyphactl> <out>" >&2; exit 2; }
+[[ $# -eq 3 ]] || { echo "Usage: $0 <hyphad> <hyphactl> <out>" >&2; exit 2; }
 HYPHAD_BIN="$1"
 HYPHACTL_BIN="$2"
 OUT_DIR="$3"
-BASE_URL="${HYPHA_UNRAID_BASE_URL:-https://github.com/laoxu780/hypha/releases/latest/download}"
+BASE_URL="${HYPHA_UNRAID_BASE_URL:-https://github.com/laoxu780/hypha/releases/download/v${VERSION}}"
+PLUGIN_BASE_URL="${HYPHA_UNRAID_BASE_URL:-https://github.com/laoxu780/hypha/releases/latest/download}"
+PLUGIN_URL="${HYPHA_UNRAID_PLUGIN_URL:-${PLUGIN_BASE_URL}/hypha.plg}"
 
-PKG_NAME="hypha-unraid-${PACKAGE_DATE}-x86_64-1"
+PKG_NAME="hypha-unraid-${VERSION}-x86_64-1"
 TXZ_FILE="${OUT_DIR}/${PKG_NAME}.txz"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
@@ -158,7 +154,7 @@ cat > "${OUT_DIR}/hypha.plg" <<EOF
   <!ENTITY launch    "Settings/Hypha">
   <!ENTITY plugdir   "/boot/config/plugins/&name;">
   <!ENTITY baseURL   "${BASE_URL}">
-  <!ENTITY pluginURL "&baseURL;/hypha.plg">
+  <!ENTITY pluginURL "${PLUGIN_URL}">
   <!ENTITY pkgname   "${PKG_NAME}">
   <!ENTITY pkgmd5    "${PKG_MD5}">
 ]>
