@@ -868,6 +868,7 @@ impl HyphaNodeHandle {
             .collect();
 
         ControlResponse::Status {
+            daemon_version: Some(env!("CARGO_PKG_VERSION").into()),
             network_name: ctrl.config.network_name.clone(),
             self_id: local_cert.node_id,
             self_name: local_cert.name.clone(),

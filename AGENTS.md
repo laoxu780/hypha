@@ -65,7 +65,7 @@ hypha/
    - `hypha-updater` 刻意采用 `ureq`（`rustls-no-provider` + `rustls-webpki-roots`）搭配 `rustls-rustcrypto`、`flate2`（`rust_backend`）、`tar` 和 `zip`（`deflate-flate2`），确保 Linux 静态 musl（`x86_64` / `aarch64`）和 Windows MSVC 交叉编译（`xwin` + `rust-lld`）在无交叉 C 编译器环境下也能顺利链接。
 
 6. **签名自动更新安全规范**
-   - 自动更新必须使用内置在 `crates/hypha-updater/src/manifest.rs` 的 Ed25519 公钥，对带域前缀 `hypha-update-manifest-v1\n` 的 `update-manifest.json` 及其独立签名 `update-manifest.json.sig` 进行验签。
+   - 自动更新必须使用内置在 `crates/hypha-updater/src/keys.rs` 的 Ed25519 公钥，对带域前缀 `hypha-update-manifest-v2\n` 的 `update-manifest.v2.json` 及其独立签名信封 `update-manifest.v2.sig.json` 进行验签。
    - 强制远端 URL 使用 HTTPS（仅本地回环测试允许 HTTP）、强制 SemVer 防降级校验、严格校验压缩包 SHA-256 与字节大小、拒绝路径穿越（zip-slip）及符号链接逃逸，并以原子替换 + 失败回滚方式完成安装。
    - **严禁**将发布签名私钥提交至 Git（私钥必须离线保存在仓库外，例如 `~/.config/hypha-release/release-signing.toml`）。
 
@@ -107,14 +107,18 @@ git diff --check
 1. 将全平台发行包构建并校验输出至 `dist/v<版本号>/`，生成 `SHA256SUMS`。
 2. 使用离线发布私钥生成并签名更新清单：
    ```bash
-   hypha-ca release sign-manifest \
-     --key ~/.config/hypha-release/release-signing.toml \
-     --version <版本号> \
-     --base-url "https://github.com/laoxu780/hypha/releases/download/v<版本号>" \
-     --dist-dir "dist/v<版本号>" \
-     --notes-url "https://github.com/laoxu780/hypha/releases/tag/v<版本号>"
+   hypha-ca release sign \
+     --key ~/.config/hypha-release/release-2026-a.toml \
+     --version <版本号> --seq <递增序号> --channel stable \
+     --min-self-update <最低可自更新版本> \
+     --mirror "https://github.com/laoxu780/hypha/releases/download/v<版本号>" \
+     --dist-dir "dist/v<版本号>"
+   hypha-ca release verify \
+     --manifest "dist/v<版本号>/update-manifest.v2.json" \
+     --sig "dist/v<版本号>/update-manifest.v2.sig.json" \
+     --dist-dir "dist/v<版本号>"
    ```
-3. 上传签名清单列出的平台发行包（含 `hypha-macos-arm64.zip` 与 `hypha-macos-x64.zip`）、macOS DMG、Windows 安装程序与 Linux `install.sh`、`SHA256SUMS`、`update-manifest.json`、`update-manifest.json.sig`，以及顶层 Unraid 文件（`hypha.plg` + `hypha-unraid-<日期>-x86_64-1.txz`），以同时支持 `hyphactl update` 自动更新与 Unraid 原生插件页在线升级。
+3. 上传签名清单列出的平台发行包（含 `hypha-macos-arm64.zip` 与 `hypha-macos-x64.zip`）、macOS DMG、Windows 安装程序与 Linux `install.sh`、`SHA256SUMS`、`update-manifest.v2.json`、`update-manifest.v2.sig.json`，以及顶层 Unraid 文件（`hypha.plg` + `hypha-unraid-<日期>-x86_64-1.txz`），以同时支持 `hyphactl update` 自动更新与 Unraid 原生插件页在线升级。
 
 ---
 

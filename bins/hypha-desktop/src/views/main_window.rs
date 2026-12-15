@@ -327,6 +327,29 @@ impl gpui::Render for MainWindow {
                 palette,
             ))
         });
+        let update = self.app.read(cx);
+        let update_banner = (page != Page::Settings)
+            .then(|| {
+                update
+                    .update
+                    .actionable_version(update.preferences.ignored_update_version.as_deref())
+                    .map(|version| {
+                        let message = if update.update.staged.is_some() {
+                            format!("v{version} 已下载就绪")
+                        } else {
+                            format!("发现 Hypha v{version}")
+                        };
+                        card(palette).child(button(
+                            "update-banner",
+                            message,
+                            palette,
+                            false,
+                            true,
+                            cx.listener(|view, _, _, cx| view.go(Page::Settings, cx)),
+                        ))
+                    })
+            })
+            .flatten();
         let activity = self.working.map(|message| muted(message, palette));
         let overlay = invite.then(|| self.invite_modal(palette, cx));
         let confirmation = self
@@ -371,6 +394,7 @@ impl gpui::Render for MainWindow {
                     .gap_4()
                     .children(location)
                     .children(warning)
+                    .children(update_banner)
                     .children(activity)
                     .child(content),
             )

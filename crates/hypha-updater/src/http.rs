@@ -1,197 +1,258 @@
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
-use sha2::{Digest, Sha256};
+use anyhow::{bail, ensure, Context, Result};
+use ureq::http::Uri;
 
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024; // 1 MiB
-const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+use crate::manifest::{ReleaseTarget, MAX_METADATA_BYTES};
 
-fn validate_url(url: &str) -> Result<bool> {
-    let uri = url
-        .parse::<ureq::http::Uri>()
-        .context("invalid update URL")?;
-    if uri.scheme_str() == Some("https") && uri.host().is_some() {
-        return Ok(true);
+pub(crate) fn validate_url(url: &str) -> Result<Uri> {
+    let uri: Uri = url.parse().context("invalid update URL")?;
+    let authority = uri.authority().context("update URL requires a host")?;
+    ensure!(
+        !authority.as_str().contains('@') && !url.contains(['#', '\\']),
+        "invalid update URL authority or fragment"
+    );
+    match uri.scheme_str() {
+        Some("https") => Ok(uri),
+        Some("http")
+            if matches!(
+                uri.host().map(str::to_ascii_lowercase).as_deref(),
+                Some("localhost" | "127.0.0.1" | "[::1]")
+            ) =>
+        {
+            Ok(uri)
+        }
+        _ => bail!("update URL must use HTTPS or an exact loopback host"),
     }
-    let loopback = uri.host().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback())
-    });
-    if uri.scheme_str() == Some("http") && loopback {
-        return Ok(false);
-    }
-    bail!("refusing non-HTTPS update URL: {url}");
 }
 
-fn build_agent(timeout: Duration, https: bool) -> ureq::Agent {
-    let crypto = Arc::new(rustls_rustcrypto::provider());
+fn redirect(url: &Uri, location: &str) -> Result<Uri> {
+    let next = if location.starts_with('/') && !location.starts_with("//") {
+        format!(
+            "{}://{}{}",
+            url.scheme_str().unwrap(),
+            url.authority().unwrap(),
+            location
+        )
+    } else {
+        location.to_owned()
+    };
+    let next = validate_url(&next)?;
+    ensure!(
+        url.scheme_str() != Some("https") || next.scheme_str() == Some("https"),
+        "HTTPS update redirect may not downgrade to HTTP"
+    );
+    Ok(next)
+}
+
+fn get(
+    url: &str,
+    range: Option<u64>,
+    timeout: Duration,
+) -> Result<ureq::http::Response<ureq::Body>> {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
         .root_certs(ureq::tls::RootCerts::WebPki)
-        .unversioned_rustls_crypto_provider(crypto)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
         .build();
-    ureq::Agent::config_builder()
+    let agent = ureq::Agent::config_builder()
         .tls_config(tls)
-        .https_only(https)
-        .max_redirects(if https { 10 } else { 0 })
+        .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(timeout))
-        .user_agent(format!("hypha-updater/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .new_agent()
+        .new_agent();
+    let mut uri = validate_url(url)?;
+    for _ in 0..=10 {
+        let mut req = agent
+            .get(uri.to_string())
+            .header("Accept-Encoding", "identity");
+        if let Some(offset) = range {
+            req = req.header("Range", format!("bytes={offset}-"));
+        }
+        let response = req
+            .call()
+            .map_err(|error| anyhow::anyhow!("update HTTP request failed: {error}"))?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get("Location")
+                .context("update redirect has no Location")?
+                .to_str()?;
+            uri = redirect(&uri, location)?;
+        } else {
+            return Ok(response);
+        }
+    }
+    bail!("too many update redirects")
 }
 
-pub fn fetch_small_bytes(url: &str, token: Option<&str>) -> Result<Vec<u8>> {
-    let https = validate_url(url)?;
-    let agent = build_agent(Duration::from_secs(30), https);
-    let mut req = agent.get(url);
-    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
-        req = req.header("Authorization", &format!("Bearer {}", tok.trim()));
-    }
-    let response = req
-        .call()
-        .map_err(|e| anyhow!("HTTP GET {url} failed: {e}"))?;
-    let mut reader = response
+pub(crate) fn fetch_metadata(url: &str) -> Result<Vec<u8>> {
+    let response = get(url, None, Duration::from_secs(30))?;
+    ensure!(
+        response.status() == 200,
+        "update metadata HTTP {}",
+        response.status()
+    );
+    let mut bytes = Vec::new();
+    response
         .into_body()
         .into_reader()
-        .take(MAX_MANIFEST_BYTES + 1);
-    let mut data = Vec::new();
-    reader
-        .read_to_end(&mut data)
-        .with_context(|| format!("failed reading response body from {url}"))?;
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
-        data.len() as u64 <= MAX_MANIFEST_BYTES,
-        "manifest/signature response exceeded {} bytes",
-        MAX_MANIFEST_BYTES
+        bytes.len() as u64 <= MAX_METADATA_BYTES,
+        "update metadata too large"
     );
-    Ok(data)
+    Ok(bytes)
 }
 
-pub fn download_and_verify(
-    url: &str,
-    token: Option<&str>,
-    dest: &Path,
-    expected_sha256: &str,
-    expected_size: Option<u64>,
-) -> Result<()> {
-    download_with_progress(url, token, dest, expected_sha256, expected_size, |_, _| {})
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: u64,
+    pub speed_bps: u64,
+    pub mirror_index: usize,
 }
 
-pub fn download_with_progress(
-    url: &str,
-    token: Option<&str>,
-    dest: &Path,
-    expected_sha256: &str,
-    expected_size: Option<u64>,
-    mut progress: impl FnMut(u64, Option<u64>),
-) -> Result<()> {
-    let https = validate_url(url)?;
-    let agent = build_agent(Duration::from_secs(300), https);
-    let mut req = agent.get(url);
-    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
-        req = req.header("Authorization", &format!("Bearer {}", tok.trim()));
+/// Return false from the callback to cancel and retain the partial download.
+pub type ProgressCallback<'a> = dyn FnMut(DownloadProgress) -> bool + 'a;
+
+#[derive(Debug)]
+pub struct DownloadCancelled;
+impl std::fmt::Display for DownloadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("update download cancelled")
     }
-    let response = req
-        .call()
-        .map_err(|e| anyhow!("failed downloading {url}: {e}"))?;
+}
+impl std::error::Error for DownloadCancelled {}
 
-    let mut file =
-        File::create(dest).with_context(|| format!("failed creating {}", dest.display()))?;
-    let mut reader = response.into_body().into_reader();
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-
-    let download_result = (|| -> Result<()> {
-        progress(0, expected_size);
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .with_context(|| format!("network error while downloading {url}"))?;
-            if n == 0 {
-                break;
+pub(crate) fn download(
+    target: &ReleaseTarget,
+    mirrors: &[String],
+    part: &Path,
+    dest: &Path,
+    progress: &mut ProgressCallback<'_>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    for (index, mirror) in mirrors.iter().enumerate() {
+        let url = format!("{}/{}", mirror.trim_end_matches('/'), target.relative_path);
+        let outcome = (|| {
+            if fs::metadata(part).is_ok_and(|file| file.len() == target.size) {
+                if target.verify_archive(part).is_ok() {
+                    fs::rename(part, dest)?;
+                    return Ok(());
+                }
+                fs::remove_file(part)?;
             }
-            total += n as u64;
-            ensure!(
-                total <= MAX_ARCHIVE_BYTES,
-                "downloaded archive exceeded limit of {} bytes",
-                MAX_ARCHIVE_BYTES
-            );
-            hasher.update(&buf[..n]);
-            file.write_all(&buf[..n])?;
-            progress(total, expected_size);
+            download_from(&url, target.size, part, index, progress)?;
+            if let Err(error) = target.verify_archive(part) {
+                fs::remove_file(part)?;
+                return Err(error);
+            }
+            fs::rename(part, dest)?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(error) if error.is::<DownloadCancelled>() => return Err(error),
+            Err(error) => errors.push(format!("mirror {}: {error:#}", index + 1)),
         }
-        file.sync_all()?;
-        if let Some(expected) = expected_size {
-            ensure!(
-                total == expected,
-                "downloaded size mismatch: expected {expected} bytes, got {total} bytes"
-            );
-        }
-        let actual_hex = hex::encode(hasher.finalize());
-        ensure!(
-            actual_hex.eq_ignore_ascii_case(expected_sha256.trim()),
-            "SHA-256 mismatch for {}: expected {}, got {}",
-            url,
-            expected_sha256.trim(),
-            actual_hex
-        );
-        Ok(())
-    })();
-
-    if download_result.is_err() {
-        let _ = std::fs::remove_file(dest);
     }
-    download_result
+    bail!("all update mirrors failed: {}", errors.join("; "))
+}
+
+fn download_from(
+    url: &str,
+    size: u64,
+    part: &Path,
+    mirror_index: usize,
+    progress: &mut ProgressCallback<'_>,
+) -> Result<()> {
+    let offset = fs::metadata(part)
+        .ok()
+        .map(|m| m.len())
+        .filter(|n| *n < size)
+        .unwrap_or(0);
+    let started = Instant::now();
+    let response = get(
+        url,
+        (offset > 0).then_some(offset),
+        Duration::from_secs(300),
+    )?;
+    let start = match response.status().as_u16() {
+        200 => 0,
+        206 if offset > 0 => {
+            let expected = format!("bytes {offset}-{}/{size}", size - 1);
+            ensure!(
+                response
+                    .headers()
+                    .get("Content-Range")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected.as_str()),
+                "invalid update Content-Range"
+            );
+            offset
+        }
+        _ => bail!("archive HTTP {}", response.status()),
+    };
+    let mut file = if start > 0 {
+        OpenOptions::new().append(true).open(part)?
+    } else {
+        File::create(part)?
+    };
+    let mut reader = response.into_body().into_reader();
+    let mut done = start;
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let speed_bps = ((done - start) as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
+        if !progress(DownloadProgress {
+            downloaded: done,
+            total: size,
+            speed_bps,
+            mirror_index,
+        }) {
+            return Err(DownloadCancelled.into());
+        }
+        let count = reader.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        done += count as u64;
+        ensure!(done <= size, "archive exceeds signed size");
+        file.write_all(&buf[..count])?;
+    }
+    file.sync_all()?;
+    ensure!(done == size, "incomplete archive download");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn progress_reports_verified_download_and_http_requires_a_real_loopback_host() {
-        use std::net::TcpListener;
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/asset", server.local_addr().unwrap());
-        let worker = std::thread::spawn(move || {
-            let (mut stream, _) = server.accept().unwrap();
-            use std::io::BufRead;
-            let mut request = std::io::BufReader::new(&stream);
-            loop {
-                let mut line = String::new();
-                if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-            }
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
-                )
-                .unwrap();
-        });
-        let temp = tempfile::tempdir().unwrap();
-        let mut events = Vec::new();
-        download_with_progress(
-            &url,
-            None,
-            &temp.path().join("asset"),
-            &hex::encode(Sha256::digest(b"hello")),
-            Some(5),
-            |done, total| events.push((done, total)),
+    fn t1_url_boundaries_and_redirect_downgrade() {
+        for host in [
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "127.0.0.2",
+            "localhost@evil.com",
+        ] {
+            assert!(validate_url(&format!("http://{host}/m.json")).is_err());
+        }
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            assert!(validate_url(&format!("http://{host}:123/m.json")).is_ok());
+        }
+        assert!(redirect(
+            &validate_url("https://example.com/m.json").unwrap(),
+            "http://127.0.0.1/m.json"
         )
-        .unwrap();
-        worker.join().unwrap();
-        assert_eq!(events.first(), Some(&(0, Some(5))));
-        assert_eq!(events.last(), Some(&(5, Some(5))));
-        assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
-        assert!(validate_url("http://127.0.0.1.example.org/asset").is_err());
-        assert_eq!(validate_url("https://example.org/asset").unwrap(), true);
+        .is_err());
     }
 }

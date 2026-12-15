@@ -365,11 +365,6 @@ pub(crate) fn manager() -> impl ServiceManager {
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveServiceInfo {
     pub config_path: Option<PathBuf>,
-    pub socket_path: Option<PathBuf>,
-    pub api_listen: Option<SocketAddr>,
-    pub dns_listen: Option<SocketAddr>,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub running: bool,
 }
 
 /// Inspects whether a Hypha system service is currently registered and extracts its CLI arguments.
@@ -381,32 +376,63 @@ pub(crate) fn active_service_info() -> Result<Option<ActiveServiceInfo>> {
         return Ok(None);
     };
     let config_path = argument(&def.command, "--config").map(PathBuf::from);
-    let socket_path = argument(&def.command, "--socket").map(PathBuf::from);
-    let api_listen = argument(&def.command, "--api-listen")
-        .map(str::parse)
-        .transpose()
-        .context("invalid --api-listen in the Hypha service definition")?;
-    let dns_listen = argument(&def.command, "--dns-listen")
-        .map(str::parse)
-        .transpose()
-        .context("invalid --dns-listen in the Hypha service definition")?;
-    Ok(Some(ActiveServiceInfo {
-        config_path,
-        socket_path,
-        api_listen,
-        dns_listen,
-        running: !reg.instances.is_empty(),
-    }))
+    Ok(Some(ActiveServiceInfo { config_path }))
 }
 
-#[cfg(windows)]
-pub(crate) fn stop_running_task_for_update() -> Result<()> {
-    platform::stop_task_for_update()
+pub(crate) fn update_state_dir() -> Result<PathBuf> {
+    platform::state_dir()
 }
 
-#[cfg(windows)]
-pub(crate) fn resume_task_after_update_failure() -> Result<()> {
-    platform::resume_task_after_update_failure()
+/// Update adapters only operate on the existing registration.
+pub(crate) fn stop_for_update() -> Result<()> {
+    #[cfg(windows)]
+    return platform::stop_task_for_update();
+    #[cfg(target_os = "linux")]
+    return platform::update_lifecycle("stop");
+    #[cfg(target_os = "macos")]
+    return platform::lifecycle("stop");
+}
+
+pub(crate) fn start_after_update() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return platform::update_lifecycle("start");
+    #[cfg(not(target_os = "linux"))]
+    return platform::lifecycle("start");
+}
+
+pub(crate) struct UpdateRegistration {
+    pub daemon: PathBuf,
+    pub config: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
+    pub running: bool,
+}
+
+pub(crate) fn update_registration() -> Result<Option<UpdateRegistration>> {
+    #[cfg(target_os = "linux")]
+    return platform::update_registration();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let registration = manager().observe()?;
+        let Some(definition) = registration.definition else {
+            return Ok(None);
+        };
+        ensure!(
+            !registration.reload_pending,
+            "the service manager has unapplied registration changes"
+        );
+        let daemon = definition
+            .command
+            .first()
+            .context("registered service has no executable")?;
+        let config = argument(&definition.command, "--config").map(PathBuf::from);
+        let socket = argument(&definition.command, "--socket").map(PathBuf::from);
+        Ok(Some(UpdateRegistration {
+            daemon: daemon.into(),
+            config,
+            socket,
+            running: !registration.instances.is_empty(),
+        }))
+    }
 }
 
 pub(crate) fn apply(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
@@ -768,6 +794,8 @@ impl SystemService {
                 "unsafe system Hypha service state directory"
             );
         }
+        #[cfg(windows)]
+        hypha_updater::journal::restrict_private_dir(&root)?;
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -777,6 +805,10 @@ impl SystemService {
         lock.try_lock()
             .context("another system service operation is in progress")?;
         Ok(Self { root, _lock: lock })
+    }
+
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.root
     }
 
     pub(crate) fn journal(&self) -> PathBuf {
@@ -819,7 +851,9 @@ impl SystemService {
 
     pub(crate) fn lifecycle(&self, operation: &str, if_installed: bool) -> Result<()> {
         self.ensure_idle()?;
-        if if_installed && manager().observe()?.definition.is_none() { return Ok(()); }
+        if if_installed && manager().observe()?.definition.is_none() {
+            return Ok(());
+        }
         platform::lifecycle(operation)
     }
 
@@ -1058,4 +1092,23 @@ mod permission_tests {
         assert!(error.contains(&crate::output::shell_quote(&user)));
         assert!(sudo_user_config("invalid\0user").is_none());
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn elevated_update_command(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    json: bool,
+) -> Result<Command> {
+    windows::elevated_update_command(exe, args, json)
+}
+
+#[cfg(windows)]
+pub(crate) fn desktop_running() -> bool {
+    windows::desktop_running()
+}
+
+#[cfg(windows)]
+pub(crate) fn update_display_version(version: &str) -> Result<()> {
+    windows::update_display_version(version)
 }

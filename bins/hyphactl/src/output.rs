@@ -159,6 +159,7 @@ fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose:
         exit_node_status,
         exit_nodes,
         readiness,
+        ..
     } = response
     else {
         return;

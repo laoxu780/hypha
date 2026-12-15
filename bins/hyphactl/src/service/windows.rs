@@ -249,12 +249,6 @@ pub(super) fn stop_task_for_update() -> Result<()> {
 }
 
 #[cfg(windows)]
-pub(super) fn resume_task_after_update_failure() -> Result<()> {
-    task_request(&serde_json::json!({"operation": "resume_after_update_failure"}))?;
-    Ok(())
-}
-
-#[cfg(windows)]
 pub(super) fn lifecycle(operation: &str) -> Result<()> {
     let registration = manager().observe()?;
     ensure!(
@@ -353,14 +347,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn powershell_script_returns_json_after_multiple_lines() {
-        let mut command = powershell_script(
-            "$ErrorActionPreference = 'Stop'\n[Console]::Out.WriteLine('null')",
-        )
-        .unwrap();
+        let mut command =
+            powershell_script("$ErrorActionPreference = 'Stop'\n[Console]::Out.WriteLine('null')")
+                .unwrap();
         let output = require_success(&mut command).unwrap();
-        assert!(serde_json::from_slice::<Option<serde_json::Value>>(&output.stdout)
-            .unwrap()
-            .is_none());
+        assert!(
+            serde_json::from_slice::<Option<serde_json::Value>>(&output.stdout)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -385,4 +380,44 @@ mod tests {
         assert!(TASK_SCRIPT.contains("COM restored the original task and running state"));
         assert!(TASK_SCRIPT.contains("COM verified that registration was unchanged"));
     }
+}
+
+#[cfg(windows)]
+pub(super) fn elevated_update_command(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    _json: bool,
+) -> Result<Command> {
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    let arguments = args
+        .iter()
+        .map(|arg| quote_argument(&arg.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    powershell_script(&format!("$ErrorActionPreference='Stop'; $p=Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode", quote(&exe.to_string_lossy()), quote(&arguments)))
+}
+
+#[cfg(windows)]
+pub(super) fn desktop_running() -> bool {
+    powershell_script(
+        "if (Get-Process -Name Hypha -ErrorAction SilentlyContinue) { exit 0 }; exit 1",
+    )
+    .and_then(|mut cmd| Ok(cmd.status()?.success()))
+    .unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(super) fn update_display_version(version: &str) -> Result<()> {
+    // Update the standard key and the GUID-based key used by packaging/windows/hypha.iss.
+    ensure!(
+        version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)),
+        "invalid Windows display version"
+    );
+    let script = format!(
+        r"$ErrorActionPreference='Stop'; foreach ($id in @('Hypha_is1','{{59D7BD9B-7CAE-436B-92AF-235C90172034}}_is1')) {{ $key='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\'+$id; if (Test-Path -LiteralPath $key) {{ Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value '{version}' }} }}"
+    );
+    require_success(&mut powershell_script(&script)?)?;
+    Ok(())
 }

@@ -48,98 +48,69 @@ pub fn open_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs `hyphactl update apply --yes` with OS elevation so protected install paths and
-/// background system services can be upgraded atomically.
-pub fn apply_update_elevated(
-    hypha_bin: &Path,
-    config_path: &Path,
-    socket_path: &Path,
+/// Elevate only the offline installer after downloading the raw archive.
+pub fn install_staged_update(
+    cli: &Path,
+    staged: &Path,
+    paths: &crate::desktop::Paths,
+    channel: hypha_updater::manifest::Channel,
+    expected_seq: u64,
 ) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-        let shell_cmd = format!(
-            "{} --config {} --socket {} update apply --yes",
-            q(hypha_bin),
-            q(config_path),
-            q(socket_path),
-        );
-        let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!("do shell script \"{escaped}\" with administrator privileges");
-        let out = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .context("failed to invoke macOS authorization dialog")?;
-        if !out.status.success() {
-            return Err(authorization_error(&out, "管理员授权操作失败", None));
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let result_file = tempfile::NamedTempFile::new()?;
-        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
-        let args = format!(
-            "--config \"{}\" --socket \"{}\" update apply --yes --error-file \"{}\"",
-            config_path.display(),
-            socket_path.display(),
-            result_file.path().display(),
-        );
-        let ps = format!(
-            "$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode",
-            q(&hypha_bin.display().to_string()),
-            q(&args)
-        );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .context("failed to trigger Windows UAC elevation")?;
-        if !out.status.success() {
-            let detail = std::fs::read_to_string(result_file.path()).unwrap_or_default();
-            return Err(authorization_error(&out, "自动更新失败", Some(detail)));
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let out = Command::new("pkexec")
-            .args([
-                &hypha_bin.display().to_string(),
-                "--config",
-                &config_path.display().to_string(),
-                "--socket",
-                &socket_path.display().to_string(),
-                "update",
-                "apply",
-                "--yes",
-            ])
-            .output()
-            .context("failed to invoke pkexec")?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "系统授权已取消或自动更新失败（{}）{}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(())
-    }
+    let channel = match channel {
+        hypha_updater::manifest::Channel::Stable => "stable",
+        hypha_updater::manifest::Channel::Beta => "beta",
+    };
+    run_elevated(
+        cli,
+        &[
+            "update",
+            "install-staged",
+            "--staged-dir",
+            staged.to_str().context("无效的更新缓存路径")?,
+            "--expected-seq",
+            &expected_seq.to_string(),
+            "--channel",
+            channel,
+            "--config",
+            paths.config.to_str().context("无效的节点配置路径")?,
+            "--socket",
+            paths.socket().to_str().context("无效的后台连接路径")?,
+        ],
+    )
 }
 
-/// Launches the newly updated `Hypha` desktop executable detached from the current process.
-pub fn relaunch_self(open_main: bool) -> Result<()> {
-    let exe = std::env::current_exe().context("cannot determine Hypha desktop executable path")?;
-    let mut cmd = Command::new(&exe);
-    if open_main {
-        cmd.arg("--open");
+pub fn relaunch_updated(
+    layout: &hypha_updater::strategy::InstallLayout,
+    paths: &crate::desktop::Paths,
+) -> Result<()> {
+    use hypha_updater::strategy::InstallLayout;
+    let mut cmd = match layout {
+        InstallLayout::MacosAppBundle { app_dir } => {
+            let mut command = Command::new("/usr/bin/open");
+            command.arg("-n").arg(app_dir).arg("--args");
+            command
+        }
+        InstallLayout::BinaryDir { .. } => {
+            Command::new(layout.desktop_path().context("未找到更新后的桌面程序")?)
+        }
+    };
+    cmd.arg("--open").arg("--config").arg(&paths.config);
+    if let Some(socket) = &paths.explicit_socket {
+        cmd.arg("--socket").arg(socket);
     }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn()
-        .with_context(|| format!("failed relaunching {}", exe.display()))?;
+    cmd.spawn().context("无法启动更新后的 Hypha")?;
+    Ok(())
+}
+
+pub fn open_release_notes(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    Command::new("/usr/bin/open").arg(url).spawn()?;
+    #[cfg(target_os = "linux")]
+    Command::new("xdg-open").arg(url).spawn()?;
+    #[cfg(windows)]
+    Command::new("explorer.exe").arg(url).spawn()?;
     Ok(())
 }
 
@@ -506,6 +477,13 @@ fn run_elevated(program: &Path, args: &[&str]) -> Result<()> {
     #[cfg(target_os = "linux")]
     let output = Command::new("pkexec").arg(program).args(args).output()?;
     if !output.status.success() {
+        if args.starts_with(&["update", "install-staged"]) {
+            match output.status.code() {
+                Some(41) => return Err(anyhow!("更新失败，已自动恢复旧版本")),
+                Some(42) => return Err(anyhow!("更新失败，需要管理员执行更新恢复")),
+                _ => (),
+            }
+        }
         return Err(authorization_error(&output, "后台服务操作失败", None));
     }
     Ok(())

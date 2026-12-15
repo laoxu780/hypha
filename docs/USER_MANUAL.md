@@ -144,10 +144,14 @@ v0.1.x 升级到 v0.2.0 时，先备份 `node.toml`，再手动安装新版。�
 ```bash
 hyphactl update check
 hyphactl update apply --dry-run --json
-sudo hyphactl update apply
+hyphactl update apply
 ```
 
-自动更新验证 Ed25519 签名、版本、归档大小和 SHA-256。桌面「设置与安全 → 软件更新」可检查并安装，更新期间后台可能短暂重启。Unraid 应通过「Plugins → Check for Updates」更新 `hypha.plg` 与持久化插件包，避免直接替换重启后会恢复的 RAMFS 文件。
+普通用户可以运行 `hyphactl update download` 下载并校验更新包。该命令输出缓存路径，随后可用 `sudo hyphactl update install-staged --staged-dir <缓存路径>` 离线安装。Windows 上请在管理员终端中运行 `install-staged`。桌面端在「设置与安全 → 软件更新」下载安装，下载完成并确认后才请求管理员授权。
+
+安装器会再次验证 Ed25519 签名、有效期、发布序号、归档大小和 SHA-256，并保留已有服务启动参数。新版后台的 IPC 版本或隧道就绪检查失败时，会恢复原二进制并重新启动旧服务。可用 `hyphactl update channel stable` 或 `hyphactl update channel beta` 切换通道。旧 v1 客户端需要先手动安装支持 v2 的版本。
+
+Unraid 请使用「Plugins → Check for Updates」。容器安装请更新镜像并保留配置挂载。
 
 ## 4. 核心进阶功能
 
@@ -331,7 +335,7 @@ endpoints = ["203.0.113.10:51820"]
 | ACL 与 CRL | `hyphactl acl apply acl.b64`、`hyphactl acl status --json`、`hyphactl crl apply crl.b64`、`hyphactl crl status` |
 | 系统服务 | `sudo hyphactl service install`、`sudo hyphactl service start`、`sudo hyphactl service stop`、`sudo hyphactl service restart`、`sudo hyphactl service uninstall` |
 | 运维排障 | `hyphactl service status --json`、`hyphactl doctor --json`、`hyphactl logs -n 100 -f` |
-| 软件更新 | `hyphactl update check`、`sudo hyphactl update apply --dry-run` |
+| 软件更新 | `hyphactl update check`、`hyphactl update apply --dry-run` |
 | Shell 补全 | `hyphactl completions bash`，也支持 `zsh`、`fish`、`powershell` |
 
 ### `hyphad` 后台参数

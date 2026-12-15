@@ -84,6 +84,7 @@ pub struct Preferences {
     pub offered_setup: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    pub auto_download_updates: bool,
     pub ignored_update_version: Option<String>,
 }
 
@@ -95,6 +96,7 @@ impl Default for Preferences {
             show_external: true,
             offered_setup: false,
             auto_check_updates: true,
+            auto_download_updates: false,
             ignored_update_version: None,
         }
     }
@@ -105,7 +107,12 @@ pub struct UpdateState {
     pub current_version: String,
     pub checking: bool,
     pub updating: bool,
-    pub available: Option<hypha_updater::UpdateCheckResult>,
+    pub available: Option<hypha_updater::stage::CheckResult>,
+    pub channel: hypha_updater::manifest::Channel,
+    pub progress: Option<hypha_updater::http::DownloadProgress>,
+    #[serde(skip)]
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub staged: Option<hypha_updater::stage::Staged>,
     pub last_checked_at: Option<u64>,
     pub error: Option<String>,
 }
@@ -117,6 +124,10 @@ impl Default for UpdateState {
             checking: false,
             updating: false,
             available: None,
+            channel: Default::default(),
+            progress: None,
+            cancel: None,
+            staged: None,
             last_checked_at: None,
             error: None,
         }
@@ -126,26 +137,58 @@ impl Default for UpdateState {
 impl UpdateState {
     pub fn actionable_version(&self, ignored: Option<&str>) -> Option<&str> {
         let info = self.available.as_ref()?;
-        if !info.update_available {
-            return None;
-        }
-        if ignored.is_some_and(|v| v == info.latest_version) {
-            return None;
-        }
-        Some(&info.latest_version)
+        let version = info.manifest.version.as_str();
+        (info.eligibility != hypha_updater::manifest::Eligibility::Current
+            && ignored != Some(version))
+        .then_some(version)
+    }
+
+    pub fn can_download(&self) -> bool {
+        self.available.as_ref().is_some_and(|info| {
+            info.eligibility == hypha_updater::manifest::Eligibility::Available
+                && matches!(
+                    info.strategy,
+                    hypha_updater::strategy::UpdateStrategy::SelfReplace { .. }
+                )
+                && info.target().is_some()
+        })
     }
 }
 
-pub fn check_for_updates_blocking() -> Result<hypha_updater::UpdateCheckResult> {
-    let cfg = hypha_updater::UpdateConfig::for_current(env!("CARGO_PKG_VERSION"), true);
-    hypha_updater::check_for_update(&cfg)
+pub fn check_for_updates_blocking() -> Result<(
+    hypha_updater::stage::CheckResult,
+    Option<hypha_updater::stage::Staged>,
+)> {
+    let cache = hypha_updater::stage::cache_dir()?;
+    let preferences = hypha_updater::stage::Preferences::load(&cache)?;
+    let strategy = hypha_updater::detect_strategy(&std::env::current_exe()?)?;
+    let checked = hypha_updater::check(&hypha_updater::stage::CheckOptions {
+        current_version: env!("CARGO_PKG_VERSION").into(),
+        channel: preferences.channel,
+        last_sequence: 0,
+        force: false,
+        strategy,
+        mirrors: Vec::new(),
+        manifest_urls: None,
+    })?;
+    let cached = hypha_updater::stage::cached(&checked, &cache);
+    Ok((checked, cached))
 }
 
-pub fn apply_update_blocking(paths: &Paths) -> Result<String> {
-    let hypha_bin = platform::find_sibling_binary(hypha_updater::cli_bin_name())
-        .context("未找到同目录的 hyphactl 命令行程序，无法执行自动更新")?;
-    platform::apply_update_elevated(&hypha_bin, &paths.config, &paths.socket())?;
-    Ok("Hypha 已完成更新，正在重新启动托盘程序…".to_owned())
+pub fn localize_update_error(error: &anyhow::Error, context: &str) -> String {
+    let text = format!("{error:#}");
+    let heading = if text.contains("was rolled back") {
+        "更新失败，已自动恢复旧版本"
+    } else if text.contains("rollback requires recovery") {
+        "更新失败，需要管理员执行更新恢复"
+    } else if text.contains("expired") {
+        "更新清单已过期"
+    } else if text.contains("SHA-256") || text.contains("signature") {
+        "更新文件校验失败"
+    } else {
+        context
+    };
+    format!("{heading} · {text}")
 }
 
 impl Preferences {

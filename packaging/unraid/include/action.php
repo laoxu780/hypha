@@ -236,7 +236,7 @@ try {
             hypha_reply(['ok' => true, 'invite' => $result['data']['Invite'] ?? null]);
             break;
         case 'update':
-            $result = hypha_require(hypha_exec(array_merge($cli, ['update', 'check', '--json']), true), '无法检查签名更新');
+            $result = hypha_require(hypha_exec(['/usr/sbin/runuser', '-u', 'nobody', '--', $hyphactlBin, 'update', 'check', '--channel', 'stable', '--json'], true), '无法检查签名更新');
             hypha_reply(['ok' => true, 'update' => $result['data']]);
             break;
         default:

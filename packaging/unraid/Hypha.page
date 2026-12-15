@@ -343,7 +343,7 @@ $csrf = $var['csrf_token'] ?? '';
   document.querySelector('[data-action="update"]').onclick = event => run(event.currentTarget, async () => {
     const data = await request({action:'update'});
     if (!data.ok || !data.update) throw new Error(data.error || '未返回更新信息');
-    notice(data.update.update_available ? `发现 v${data.update.latest_version}。请到「插件」页面检查并安装更新。` : '已是最新版本');
+    notice(data.update.eligibility.status === 'current' ? '已是最新版本' : `发现 v${data.update.manifest.version}。请到「插件」页面检查并安装更新。`);
   });
   el('hc-ip').onclick = () => copy(el('hc-ip').textContent);
   el('hc-name').onclick = () => copy(el('hc-name').textContent);

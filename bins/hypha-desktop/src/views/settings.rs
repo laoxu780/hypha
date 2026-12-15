@@ -29,15 +29,51 @@ impl MainWindow {
         let version = update
             .actionable_version(preferences.ignored_update_version.as_deref())
             .map(str::to_owned);
-        let apply = update
-            .available
-            .as_ref()
-            .is_some_and(|info| info.asset.is_some())
-            && version.is_some();
+        let apply = version.is_some() && update.can_download();
         let result = update
             .error
             .clone()
+            .or_else(|| {
+                update
+                    .staged
+                    .as_ref()
+                    .map(|staged| format!("v{} 已下载就绪", staged.version))
+            })
             .or_else(|| version.as_ref().map(|version| format!("已发现 v{version}")));
+        let notes = update
+            .available
+            .as_ref()
+            .and_then(|info| info.manifest.notes.clone());
+        let notes_url = update
+            .available
+            .as_ref()
+            .and_then(|info| info.manifest.notes_url.clone());
+        let migration = update
+            .available
+            .as_ref()
+            .and_then(|info| match &info.eligibility {
+                hypha_updater::manifest::Eligibility::MigrationRequired { notice } => {
+                    Some(notice.clone())
+                }
+                _ => None,
+            });
+        let strategy_hint = update
+            .available
+            .as_ref()
+            .and_then(|info| match &info.strategy {
+                hypha_updater::strategy::UpdateStrategy::SelfReplace { .. } => None,
+                hypha_updater::strategy::UpdateStrategy::UnraidPlugin { .. } => {
+                    Some("请在 Unraid 插件页面安装更新")
+                }
+                hypha_updater::strategy::UpdateStrategy::ExternalManaged { .. } => {
+                    Some("请通过原安装方式升级 Hypha")
+                }
+                hypha_updater::strategy::UpdateStrategy::Blocked { .. } => {
+                    Some("请将 Hypha 安装到可写位置后更新")
+                }
+            });
+        let downloading = update.cancel.is_some();
+        let update_idle = !update.checking && !downloading && !update.updating && !busy;
         let acl = state.mesh.as_ref().map(|mesh| mesh.acl.clone());
         let crl = self
             .crl
@@ -164,8 +200,12 @@ impl MainWindow {
             .child(title("软件更新"))
             .child(muted(
                 format!(
-                    "当前 v{}{}",
+                    "当前 v{} · {}{}",
                     update.current_version,
+                    match update.channel {
+                        hypha_updater::manifest::Channel::Stable => "稳定版",
+                        hypha_updater::manifest::Channel::Beta => "测试版",
+                    },
                     update
                         .last_checked_at
                         .map(|time| format!(" · 上次检查 {}", desktop::display_time(time)))
@@ -174,6 +214,48 @@ impl MainWindow {
                 palette,
             ))
             .children(result.map(|message| muted(message, palette)))
+            .children(notes.map(|notes| muted(notes, palette)))
+            .children(migration.clone().map(|notice| muted(notice, palette)))
+            .children(strategy_hint.map(|hint| muted(hint, palette)))
+            .children(downloading.then(|| {
+                let progress = update.progress;
+                let fraction = progress
+                    .map_or(0., |p| p.downloaded as f32 / p.total as f32)
+                    .clamp(0., 1.);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(muted(
+                        progress.map_or_else(
+                            || "正在连接更新镜像…".into(),
+                            |p| {
+                                format!(
+                                    "{:.1} / {:.1} MB · {:.1} MB/s · 镜像 {}",
+                                    p.downloaded as f64 / 1e6,
+                                    p.total as f64 / 1e6,
+                                    p.speed_bps as f64 / 1e6,
+                                    p.mirror_index + 1
+                                )
+                            },
+                        ),
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(5.))
+                            .bg(palette.surface)
+                            .rounded_md()
+                            .child(
+                                div()
+                                    .w(gpui::relative(fraction))
+                                    .h_full()
+                                    .bg(palette.accent)
+                                    .rounded_md(),
+                            ),
+                    )
+            }))
             .child(
                 div()
                     .flex()
@@ -188,22 +270,118 @@ impl MainWindow {
                         },
                         palette,
                         false,
-                        !update.checking && !busy,
+                        update_idle,
                         move |_, _, cx| check.update(cx, |app, cx| app.check_update(true, cx)),
                     ))
+                    .children(downloading.then(|| {
+                        button(
+                            "cancel-download",
+                            "取消下载",
+                            palette,
+                            false,
+                            true,
+                            cx.listener(|view, _, _, cx| {
+                                view.app.update(cx, |app, _| app.cancel_update_download())
+                            }),
+                        )
+                    }))
+                    .children((apply && update.staged.is_none() && !downloading).then(|| {
+                        button(
+                            "download-update",
+                            "下载更新",
+                            palette,
+                            true,
+                            update_idle,
+                            cx.listener(|view, _, _, cx| {
+                                view.app.update(cx, |app, cx| app.download_update(cx))
+                            }),
+                        )
+                    }))
+                    .children((apply && update.staged.is_some()).then(|| {
+                        button(
+                            "apply-update",
+                            if update.updating {
+                                "正在安装…"
+                            } else if update.error.is_some() {
+                                "重试安装"
+                            } else {
+                                "立即重启更新"
+                            },
+                            palette,
+                            true,
+                            update_idle,
+                            cx.listener(|view, _, _, cx| {
+                                view.confirm = Some(Confirmation::Update);
+                                cx.notify();
+                            }),
+                        )
+                    }))
+                    .children(
+                        notes_url
+                            .or_else(|| {
+                                migration
+                                    .as_ref()
+                                    .map(|_| "https://github.com/laoxu780/hypha/releases".into())
+                            })
+                            .map(|url| {
+                                button(
+                                    "update-notes",
+                                    if migration.is_some() {
+                                        "前往下载页面"
+                                    } else {
+                                        "查看发行说明"
+                                    },
+                                    palette,
+                                    false,
+                                    true,
+                                    cx.listener(move |view, _, _, cx| {
+                                        if let Err(error) = platform::open_release_notes(&url) {
+                                            view.toast(
+                                                format!("无法打开浏览器 · {error:#}"),
+                                                true,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                            }),
+                    )
                     .child(button(
-                        "apply-update",
-                        if update.updating {
-                            "正在更新…"
+                        "update-channel",
+                        "切换更新通道",
+                        palette,
+                        false,
+                        update_idle,
+                        cx.listener(move |view, _, _, cx| {
+                            let next = match update.channel {
+                                hypha_updater::manifest::Channel::Stable => {
+                                    hypha_updater::manifest::Channel::Beta
+                                }
+                                hypha_updater::manifest::Channel::Beta => {
+                                    hypha_updater::manifest::Channel::Stable
+                                }
+                            };
+                            view.app
+                                .update(cx, |app, cx| app.set_update_channel(next, cx));
+                        }),
+                    ))
+                    .child(button(
+                        "auto-download",
+                        if preferences.auto_download_updates {
+                            "关闭后台自动下载"
                         } else {
-                            "立即更新"
+                            "开启后台自动下载"
                         },
                         palette,
-                        true,
-                        apply && !busy,
+                        preferences.auto_download_updates,
+                        update_idle,
                         cx.listener(|view, _, _, cx| {
-                            view.confirm = Some(Confirmation::Update);
-                            cx.notify();
+                            view.app.update(cx, |app, cx| {
+                                app.preferences(
+                                    |p| p.auto_download_updates = !p.auto_download_updates,
+                                    cx,
+                                )
+                            });
                         }),
                     ))
                     .children(version.map(|version| {

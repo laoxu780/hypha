@@ -68,7 +68,21 @@ $previous = Read-Task
 $before = Describe $previous
 if ($request.operation -eq 'stop_for_update') {
     if ($null -eq $previous) { throw 'Hypha task disappeared before update' }
+    $executable = [IO.Path]::GetFullPath($before.executable)
+    $processes = @()
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $processes = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($executable)) -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $executable })
+        foreach ($process in $processes) { $null = $process.Handle }
+    }
     Stop-Task $previous
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    foreach ($process in $processes) {
+        while (!$process.HasExited) {
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'Previous hyphad process still holds the executable' }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     exit 0
 }
 if ($request.operation -eq 'resume_after_update_failure') {

@@ -123,6 +123,7 @@ jobs:
           done
           cp packaging/routeros/routeros-setup.rsc "$RUNNER_TEMP/routeros/"
           tar -C "$RUNNER_TEMP/routeros" -czf "$RUNNER_TEMP/release/hypha-routeros-amd64-arm64.tar.gz" .
+          cp "$RUNNER_TEMP/routeros/hypha-routeros-amd64.tar" "$RUNNER_TEMP/release/"
       - uses: actions/upload-artifact@v4
         with:
           name: routeros

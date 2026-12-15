@@ -860,15 +860,28 @@ async fn main() -> Result<()> {
             }
             ServiceCommands::Status => service::service_status(cli.json).await?,
             ServiceCommands::Start { if_installed } | ServiceCommands::Stop { if_installed } => {
-                let operation = if matches!(action, ServiceCommands::Start { .. }) { "start" } else { "stop" };
+                let operation = if matches!(action, ServiceCommands::Start { .. }) {
+                    "start"
+                } else {
+                    "stop"
+                };
                 service::require_admin(&format!("service {operation}"))?;
+                if operation == "start" {
+                    update::recover_before_start(&config_path, cli.socket.as_deref()).await?;
+                }
                 SystemService::lock()?.lifecycle(operation, if_installed)?;
-                if cli.json { output::print_json(&serde_json::json!({ "operation": operation, "success": true }))?; }
-                else { println!("Hypha service {operation} completed."); }
+                if cli.json {
+                    output::print_json(
+                        &serde_json::json!({ "operation": operation, "success": true }),
+                    )?;
+                } else {
+                    println!("Hypha service {operation} completed.");
+                }
             }
             ServiceCommands::Restart => {
                 let operation = "restart";
                 service::require_admin(&format!("service {operation}"))?;
+                update::recover_before_start(&config_path, cli.socket.as_deref()).await?;
                 SystemService::lock()?.lifecycle(operation, false)?;
                 if cli.json {
                     output::print_json(
@@ -998,7 +1011,17 @@ async fn main() -> Result<()> {
         }
 
         Commands::Update { action } => {
-            update::run(action, &config_path, cli.socket.as_deref(), cli.json).await?;
+            if let Err(error) =
+                update::run(action, &config_path, cli.socket.as_deref(), cli.json).await
+            {
+                if let Some(failure) =
+                    error.downcast_ref::<hypha_updater::commit::InstallationFailure>()
+                {
+                    eprintln!("{error:#}");
+                    std::process::exit(if failure.rolled_back { 41 } else { 42 });
+                }
+                return Err(error);
+            }
         }
     }
 

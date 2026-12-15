@@ -538,7 +538,7 @@ impl AppState {
     }
 
     pub fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if self.update.checking || self.update.updating {
+        if self.update.checking || self.update.updating || self.update.cancel.is_some() {
             return;
         }
         self.update.checking = true;
@@ -561,20 +561,35 @@ impl AppState {
                         .as_secs(),
                 );
                 match result {
-                    Ok(info) => {
-                        let message = if info.update_available {
-                            format!("发现新版本 v{}", info.latest_version)
-                        } else {
-                            "已是最新版本".into()
-                        };
+                    Ok((info, cached)) => {
+                        let message =
+                            if info.eligibility == hypha_updater::manifest::Eligibility::Current {
+                                "已是最新版本".into()
+                            } else {
+                                format!("发现新版本 v{}", info.manifest.version)
+                            };
+                        state.update.channel = info.manifest.channel;
+                        state.update.staged = cached;
                         state.update.available = Some(info);
+                        if state.preferences.auto_download_updates
+                            && state
+                                .update
+                                .actionable_version(
+                                    state.preferences.ignored_update_version.as_deref(),
+                                )
+                                .is_some()
+                            && state.update.staged.is_none()
+                        {
+                            state.download_update(cx);
+                        }
                         state.update.error = None;
                         if manual {
                             state.toast(message, false, cx);
                         }
                     }
                     Err(error) => {
-                        state.update.error = Some(format!("{error:#}"));
+                        state.update.error =
+                            Some(desktop::localize_update_error(&error, "更新检查失败"));
                         if manual {
                             state.toast(format!("更新检查失败 · {error:#}"), true, cx);
                         }
@@ -586,15 +601,118 @@ impl AppState {
         .detach();
     }
 
-    pub fn apply_update(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+    pub fn download_update(&mut self, cx: &mut Context<Self>) {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        if self.update.updating || self.update.cancel.is_some() || !self.update.can_download() {
             return;
         }
+        let info = self.update.available.clone().expect("downloadable release");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(std::sync::Mutex::new(None));
+        self.update.cancel = Some(cancel.clone());
+        self.update.error = None;
+        self.update.progress = None;
+        self.refresh(cx);
+        let worker_progress = progress.clone();
+        let job = self.runtime.spawn_blocking(move || {
+            hypha_updater::stage(&info, &hypha_updater::stage::cache_dir()?, &mut |sample| {
+                *worker_progress.lock().unwrap() = Some(sample);
+                !cancel.load(Ordering::Relaxed)
+            })
+        });
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            while !job.is_finished() {
+                timer.timer(Duration::from_millis(100)).await;
+                let sample = *progress.lock().unwrap();
+                let _ = entity.update(cx, |state, cx| {
+                    state.update.progress = sample;
+                    state.refresh(cx);
+                });
+            }
+            let result = job
+                .await
+                .context("下载任务已中断")
+                .and_then(|result| result);
+            let _ = entity.update(cx, |state, cx| {
+                state.update.cancel = None;
+                state.update.progress = None;
+                match result {
+                    Ok(staged) => {
+                        state.toast(format!("v{} 已下载，准备安装", staged.version), false, cx);
+                        state.update.staged = Some(staged);
+                    }
+                    Err(error) if error.is::<hypha_updater::http::DownloadCancelled>() => {
+                        state.toast("已取消下载，稍后可以续传", false, cx)
+                    }
+                    Err(error) => {
+                        state.update.error =
+                            Some(desktop::localize_update_error(&error, "下载更新失败"))
+                    }
+                }
+                state.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_update_download(&mut self) {
+        if let Some(cancel) = &self.update.cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_update_channel(
+        &mut self,
+        channel: hypha_updater::manifest::Channel,
+        cx: &mut Context<Self>,
+    ) {
+        let result = hypha_updater::stage::cache_dir()
+            .and_then(|cache| hypha_updater::stage::Preferences { channel }.save(&cache));
+        match result {
+            Ok(()) => {
+                self.update.channel = channel;
+                self.update.available = None;
+                self.update.staged = None;
+                self.check_update(true, cx);
+            }
+            Err(error) => self.toast(format!("无法保存更新通道 · {error:#}"), true, cx),
+        }
+    }
+
+    pub fn apply_update(&mut self, cx: &mut Context<Self>) {
+        use hypha_updater::strategy::UpdateStrategy;
+        if self.busy || self.update.updating {
+            return;
+        }
+        let Some(staged) = self.update.staged.clone() else {
+            return;
+        };
+        let Some(info) = self.update.available.as_ref() else {
+            return;
+        };
+        let UpdateStrategy::SelfReplace { layout } = info.strategy.clone() else {
+            return;
+        };
+        let channel = info.manifest.channel;
+        let expected_seq = info.manifest.release_seq;
         self.update.updating = true;
+        self.update.error = None;
         let paths = self.paths.clone();
-        let job = self
-            .runtime
-            .spawn_blocking(move || desktop::apply_update_blocking(&paths));
+        let cli = layout.cli_path();
+        let install_paths = paths.clone();
+        let job = self.runtime.spawn_blocking(move || {
+            platform::install_staged_update(
+                &cli,
+                &staged.dir,
+                &install_paths,
+                channel,
+                expected_seq,
+            )
+        });
         self.run(
             async move {
                 Ok(job
@@ -602,11 +720,21 @@ impl AppState {
                     .map_err(anyhow::Error::from)
                     .and_then(|result| result))
             },
-            |state, result, cx| {
+            move |state, result, cx| {
                 state.update.updating = false;
-                match result.and_then(|_| platform::relaunch_self(true)) {
-                    Ok(()) => cx.quit(),
-                    Err(error) => state.toast(format!("更新失败 · {error:#}"), true, cx),
+                match result {
+                    Ok(()) => match platform::relaunch_updated(&layout, &paths) {
+                        Ok(()) => cx.quit(),
+                        Err(error) => {
+                            state.update.staged = None;
+                            state.update.error =
+                                Some(format!("更新已安装，请手动重新打开 Hypha · {error:#}"));
+                        }
+                    },
+                    Err(error) => {
+                        state.update.error =
+                            Some(desktop::localize_update_error(&error, "安装更新失败"))
+                    }
                 }
             },
             cx,

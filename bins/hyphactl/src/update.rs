@@ -1,595 +1,670 @@
-use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
-
-use anyhow::{anyhow, bail, ensure, Context, Result};
-use clap::Subcommand;
-use hypha_updater::{
-    check_for_update, cleanup_stale_backups, download_and_extract_with_progress, InstallLayout,
-    InstallTransaction, UpdateConfig,
+use std::{
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
-use crate::service::{self, ActiveServiceInfo};
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Subcommand, ValueEnum};
+use hypha_protocol::{ControlRequest, ControlResponse};
+use hypha_updater::{
+    commit::{CommitOptions, InstallPlatform},
+    health::DaemonHealth,
+    manifest::{Channel, Eligibility},
+    stage::{cache_dir, CheckOptions, CheckResult, Preferences},
+    strategy::{InstallLayout, UpdateStrategy},
+};
+
+use crate::service::{self, SystemService};
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum UpdateChannel {
+    Stable,
+    Beta,
+}
+impl From<UpdateChannel> for Channel {
+    fn from(value: UpdateChannel) -> Self {
+        match value {
+            UpdateChannel::Stable => Self::Stable,
+            UpdateChannel::Beta => Self::Beta,
+        }
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct Source {
+    #[arg(long, value_enum)]
+    channel: Option<UpdateChannel>,
+    /// Append a mirror base URL to the signed mirrors
+    #[arg(long)]
+    mirror: Vec<String>,
+}
 
 #[derive(Subcommand)]
 pub(crate) enum UpdateCommands {
-    /// Check for a newer signed Hypha release without modifying local files
+    /// Check a signed v2 manifest and report the platform update strategy
     Check {
-        /// Override the signed `update-manifest.json` URL
-        #[arg(long)]
-        manifest_url: Option<String>,
-
-        /// Override the Ed25519 release verification public key (64 hex chars)
-        #[arg(long)]
-        pubkey: Option<String>,
-
-        /// Optional Bearer token for private release endpoints (or set HYPHA_UPDATE_TOKEN)
-        #[arg(long)]
-        token: Option<String>,
+        #[command(flatten)]
+        source: Source,
     },
-
-    /// Download, verify (Ed25519 + SHA-256), atomically install, and restart the Hypha service
+    /// Download and verify a release in the unprivileged cache
+    Download {
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Download as the current user, then run the offline installation with elevation
     Apply {
-        /// Skip interactive confirmation prompt
-        #[arg(short = 'y', long, default_value_t = false)]
+        #[command(flatten)]
+        source: Source,
+        #[arg(short = 'y', long)]
         yes: bool,
-
-        /// Reinstall the current release or override the Unraid RAMFS protection
-        #[arg(long, default_value_t = false)]
+        #[arg(long)]
         force: bool,
-
-        /// Replace binaries only without restarting the registered OS background service
-        #[arg(long, default_value_t = false)]
-        no_restart: bool,
-
-        /// Verify the manifest and report the planned update without downloading or installing
         #[arg(long)]
         dry_run: bool,
-
-        /// Override the signed `update-manifest.json` URL
         #[arg(long)]
-        manifest_url: Option<String>,
-
-        /// Override the Ed25519 release verification public key (64 hex chars)
-        #[arg(long)]
-        pubkey: Option<String>,
-
-        /// Optional Bearer token for private release endpoints (or set HYPHA_UPDATE_TOKEN)
-        #[arg(long)]
-        token: Option<String>,
-
-        /// Report update failure details back to desktop across Windows UAC elevation
-        #[arg(long, hide = true)]
-        error_file: Option<PathBuf>,
+        no_restart: bool,
     },
+    /// Reverify the raw cache and install offline with administrator privileges
+    InstallStaged {
+        #[arg(long)]
+        staged_dir: PathBuf,
+        #[arg(long, value_enum)]
+        channel: Option<UpdateChannel>,
+        #[arg(long)]
+        no_restart: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, hide = true)]
+        expected_seq: Option<u64>,
+    },
+    /// Show or change the preferred update channel
+    Channel {
+        #[arg(value_enum)]
+        channel: Option<UpdateChannel>,
+    },
+    /// Verify a manifest and optionally its archive without networking
+    Verify {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        sig: PathBuf,
+        #[arg(long)]
+        archive: Option<PathBuf>,
+    },
+    /// Recover an interrupted update offline
+    Recover,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    CleanupBackups,
 }
 
-fn build_config(
-    layout: &InstallLayout,
-    manifest_url: Option<String>,
-    pubkey: Option<String>,
-    token: Option<String>,
-) -> UpdateConfig {
-    let mut cfg = UpdateConfig::for_current(env!("CARGO_PKG_VERSION"), layout.has_desktop());
-    if let Some(url) = manifest_url {
-        cfg.manifest_url = url;
-    }
-    if let Some(key) = pubkey {
-        cfg.public_key_hex = key;
-    }
-    if let Some(tok) = token {
-        cfg.token = Some(tok);
-    }
-    cfg
-}
-
-fn current_layout() -> Result<InstallLayout> {
-    let exe = std::env::current_exe().context("cannot determine current hyphactl executable path")?;
-    InstallLayout::detect_from_exe(&exe)
-}
-
-fn cleanup_layout_backups(layout: &InstallLayout) {
-    match layout {
-        InstallLayout::MacOsAppBundle { app_dir, .. } => {
-            if let Some(parent) = app_dir.parent() {
-                cleanup_stale_backups(parent);
-            }
-        }
-        InstallLayout::BinaryDir { dir, .. } => {
-            cleanup_stale_backups(dir);
-        }
-    }
-}
-
-fn restart_registered_service(
-    cli_bin: &Path,
-    hyphad_bin: &Path,
-    info: &ActiveServiceInfo,
-    fallback_config: &Path,
-    fallback_socket: Option<&Path>,
-) -> Result<()> {
-    let config = info.config_path.as_deref().unwrap_or(fallback_config);
-    let mut cmd = Command::new(cli_bin);
-    cmd.arg("--config").arg(config);
-    if let Some(sock) = info.socket_path.as_deref().or(fallback_socket) {
-        cmd.arg("--socket").arg(sock);
-    }
-    cmd.args(["service", "install", "--hyphad"]).arg(hyphad_bin);
-    if let Some(api) = info.api_listen {
-        cmd.arg("--api-listen").arg(api.to_string());
-    }
-    if let Some(dns) = info.dns_listen {
-        cmd.arg("--dns-listen").arg(dns.to_string());
-    } else {
-        cmd.arg("--no-dns");
-    }
-    let output = cmd
-        .output()
-        .with_context(|| format!("failed invoking {} service install", cli_bin.display()))?;
-    ensure!(
-        output.status.success(),
-        "failed restarting Hypha service ({}): {} {}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout).trim(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
-}
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) async fn run(
     action: UpdateCommands,
-    config_path: &Path,
-    socket_path: Option<&Path>,
+    config: &Path,
+    socket: Option<&Path>,
     json: bool,
 ) -> Result<()> {
+    let config = config.to_path_buf();
+    let socket = socket.map(Path::to_path_buf);
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        run_blocking(action, &config, socket.as_deref(), json, runtime)
+    })
+    .await?
+}
+
+fn run_blocking(
+    action: UpdateCommands,
+    config: &Path,
+    socket: Option<&Path>,
+    json: bool,
+    runtime: tokio::runtime::Handle,
+) -> Result<()> {
+    let explicit_recovery = match &action {
+        UpdateCommands::InstallStaged { .. } | UpdateCommands::Recover => true,
+        #[cfg(windows)]
+        UpdateCommands::CleanupBackups => true,
+        _ => false,
+    };
+    if !explicit_recovery
+        && hypha_updater::commit::recovery_pending(&service::update_state_dir()?).unwrap_or(false)
+    {
+        service::require_admin("update recover")?;
+        recover(config, socket, runtime.clone())?;
+    }
     match action {
-        UpdateCommands::Check {
-            manifest_url,
-            pubkey,
-            token,
+        UpdateCommands::Verify {
+            manifest,
+            sig,
+            archive,
         } => {
-            let layout = current_layout()?;
-            let cfg = build_config(&layout, manifest_url, pubkey, token);
-            let result = check_for_update(&cfg)?;
+            let release = hypha_updater::release::verify_files(&manifest, &sig)?;
+            if let Some(archive) = archive {
+                let name = archive.file_name().context("archive has no filename")?;
+                let asset = release
+                    .targets
+                    .values()
+                    .find(|target| name == std::ffi::OsStr::new(&target.filename))
+                    .context("archive is not in the signed manifest")?;
+                asset.verify_archive(&archive)?;
+            }
             if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                crate::output::print_json(&release)
             } else {
-                println!("Current version : v{}", result.current_version);
-                println!("Latest version  : v{}", result.latest_version);
-                println!("Platform asset  : {}", result.asset_key);
-                println!("Published       : {}", result.published_at);
-                if let Some(asset) = &result.asset {
-                    println!(
-                        "Package         : {} ({:.1} MB)\nSHA-256         : {}",
-                        asset.filename,
-                        asset.size as f64 / 1_000_000.,
-                        asset.sha256
-                    );
+                println!("Verified Hypha v{}", release.version);
+                Ok(())
+            }
+        }
+        UpdateCommands::Channel { channel } => {
+            let cache = cache_dir()?;
+            let mut value = Preferences::load(&cache)?;
+            if let Some(channel) = channel {
+                value.channel = channel.into();
+                value.save(&cache)?;
+            }
+            if json {
+                crate::output::print_json(&value)
+            } else {
+                println!("{:?}", value.channel);
+                Ok(())
+            }
+        }
+        #[cfg(windows)]
+        UpdateCommands::CleanupBackups => {
+            service::require_admin("update recover")?;
+            let path = service::update_state_dir()?;
+            for _ in 0..60 {
+                let pending = (|| {
+                    let _system = SystemService::lock()?;
+                    hypha_updater::commit::cleanup_deferred(&path)
+                })();
+                if matches!(pending, Ok(false)) {
+                    break;
                 }
-                if result.update_available {
-                    println!("Status          : UPDATE AVAILABLE");
-                    if let Some(notes) = &result.notes {
-                        println!("Release notes   : {notes}");
-                    }
-                    if let Some(url) = &result.notes_url {
-                        println!("Details         : {url}");
-                    }
-                    if result.asset.is_some() {
-                        println!("\nRun `hyphactl update apply` to download, verify, and install.");
-                    } else {
-                        println!(
-                            "\nNo prebuilt archive for '{}' is listed in this manifest.",
-                            result.asset_key
-                        );
-                    }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Ok(())
+        }
+        UpdateCommands::Recover => recover(config, socket, runtime),
+        UpdateCommands::InstallStaged {
+            staged_dir,
+            channel,
+            no_restart,
+            force,
+            expected_seq,
+        } => {
+            service::require_admin("update install-staged --staged-dir <path>")?;
+            ignore_hangup();
+            let layout = match strategy()? {
+                UpdateStrategy::SelfReplace { layout } => layout,
+                other => bail!("{}", strategy_hint(&other).unwrap_or_default()),
+            };
+            let system = SystemService::lock()?;
+            system.ensure_idle()?;
+            let platform = NativePlatform::new(config, socket, runtime)?;
+            let target_key = hypha_updater::strategy::target_key(
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                layout.has_desktop(),
+            )?;
+            let channel = channel.map(Channel::from).unwrap_or_else(|| {
+                if staged_dir.join(Channel::Stable.filenames().0).is_file() {
+                    Channel::Stable
                 } else {
-                    println!("Status          : Up to date");
+                    Channel::Beta
+                }
+            });
+            let release = hypha_updater::commit_staged(
+                &CommitOptions {
+                    staged_dir: &staged_dir,
+                    state_dir: system.state_dir(),
+                    layout: &layout,
+                    target_key,
+                    current_version: VERSION,
+                    channel,
+                    force,
+                    expected_sequence: expected_seq,
+                    no_restart,
+                },
+                &platform,
+            )?;
+            #[cfg(windows)]
+            if system.state_dir().join("update-cleanup.json").is_file() {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new(layout.cli_path())
+                    .args(["update", "cleanup-backups"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x08000000)
+                    .spawn();
+            }
+            if json {
+                crate::output::print_json(
+                    &serde_json::json!({"status":"installed", "version":release.version, "layout":layout}),
+                )
+            } else {
+                println!("Installed Hypha v{}", release.version);
+                Ok(())
+            }
+        }
+        UpdateCommands::Check { source } => print_check(&check(source, false)?, json),
+        UpdateCommands::Download { source } => {
+            let checked = check(source, false)?;
+            if !downloadable(&checked, json)? {
+                return Ok(());
+            }
+            let staged = download(&checked, json)?;
+            if json {
+                crate::output::print_json(&staged)
+            } else {
+                println!("Staged v{} at {}", staged.version, staged.dir.display());
+                Ok(())
+            }
+        }
+        UpdateCommands::Apply {
+            source,
+            yes,
+            force,
+            dry_run,
+            no_restart,
+        } => {
+            let strategy = strategy()?;
+            if !dry_run {
+                if let Some(hint) = strategy_hint(&strategy) {
+                    if json {
+                        return crate::output::print_json(&strategy);
+                    }
+                    println!("{hint}");
+                    return Ok(());
+                }
+                #[cfg(unix)]
+                ensure!(
+                    Path::new("/usr/bin/sudo").is_file(),
+                    "sudo unavailable; use update download and run install-staged as administrator"
+                );
+                eprintln!("Archives download without elevation. Offline installation will require administrator authorization.");
+            }
+            let checked = check(source, force)?;
+            if dry_run || !downloadable(&checked, json)? {
+                return if dry_run {
+                    print_check(&checked, json)
+                } else {
+                    Ok(())
+                };
+            }
+            if !yes {
+                ensure!(
+                    io::stdin().is_terminal(),
+                    "use --yes for noninteractive updates"
+                );
+                eprint!("Install Hypha v{}? [y/N] ", checked.manifest.version);
+                io::stderr().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                    bail!("update cancelled");
+                }
+            }
+            let staged = download(&checked, json)?;
+            let UpdateStrategy::SelfReplace { layout } = checked.strategy else {
+                unreachable!()
+            };
+            ignore_hangup();
+            elevate_install(
+                &layout,
+                &staged.dir,
+                checked.manifest.channel,
+                checked.manifest.release_seq,
+                force,
+                no_restart,
+                json,
+                config,
+                socket,
+            )?;
+            #[cfg(windows)]
+            if json {
+                crate::output::print_json(
+                    &serde_json::json!({"status":"installed", "version":staged.version, "layout":layout}),
+                )?;
+            }
+            if let Some(path) = layout.desktop_path() {
+                if desktop_running(&path) {
+                    eprintln!("Exit and reopen Hypha to load the updated desktop app.");
                 }
             }
             Ok(())
         }
+    }
+}
 
-        UpdateCommands::Apply {
-            yes,
-            force,
-            no_restart,
-            dry_run,
-            manifest_url,
-            pubkey,
-            token,
-            error_file,
-        } => {
-            let result = run_apply(
-                yes,
-                force,
-                no_restart,
-                dry_run,
-                json,
-                manifest_url,
-                pubkey,
-                token,
-                config_path,
-                socket_path,
-            )
-            .await;
-            if let Err(error) = &result {
-                if json {
-                    crate::output::print_json(
-                        &serde_json::json!({"status":"failed", "error":format!("{error:#}")}),
-                    )?;
-                }
-            }
-            if let (Err(err), Some(path)) = (&result, &error_file) {
-                let _ = std::fs::write(path, format!("{err:#}"));
-            }
-            result
+fn strategy() -> Result<UpdateStrategy> {
+    hypha_updater::detect_strategy(&std::env::current_exe()?)
+}
+
+fn strategy_hint(strategy: &UpdateStrategy) -> Option<&str> {
+    match strategy {
+        UpdateStrategy::SelfReplace { .. } => None,
+        UpdateStrategy::ExternalManaged { upgrade_hint, .. } => Some(upgrade_hint),
+        UpdateStrategy::Blocked { action_hint, .. } => Some(action_hint),
+        UpdateStrategy::UnraidPlugin { .. } => {
+            Some("Open Unraid Plugins and select Update for Hypha.")
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_apply(
-    yes: bool,
-    force: bool,
-    no_restart: bool,
-    dry_run: bool,
-    json: bool,
-    manifest_url: Option<String>,
-    pubkey: Option<String>,
-    token: Option<String>,
-    config_path: &Path,
-    socket_path: Option<&Path>,
-) -> Result<()> {
-    let layout = current_layout()?;
-    #[cfg(target_os = "linux")]
-    if !force && is_unraid_ramfs_update(&layout, Path::new("/etc")) {
-        bail!("Unraid stores /usr/local/bin in RAMFS. Update from Plugins → Check for Updates to keep the upgrade after reboot. Use --force to override.");
-    }
-    let cfg = build_config(&layout, manifest_url, pubkey, token);
-    let check = check_for_update(&cfg)?;
-
-    ensure!(
-        !hypha_updater::is_newer_version(&check.latest_version, &check.current_version)?,
-        "refusing to downgrade from v{} to v{}",
-        check.current_version,
-        check.latest_version
-    );
-    if !check.update_available && !force {
-        if json {
-            crate::output::print_json(
-                &serde_json::json!({"status":"up_to_date", "version":check.current_version}),
-            )?;
-        } else {
-            println!(
-                "Hypha v{} is already up to date (latest: v{}).",
-                check.current_version, check.latest_version
-            );
-        }
-        return Ok(());
-    }
-
-    let asset = check.asset.ok_or_else(|| {
-        anyhow!(
-            "manifest v{} does not include a package for '{}'",
-            check.latest_version,
-            check.asset_key
-        )
-    })?;
-
-    let observed = if no_restart {
-        Ok(None)
-    } else {
-        service::active_service_info()
-    };
-    if dry_run {
-        if json {
-            crate::output::print_json(
-                &serde_json::json!({"status":"dry_run", "current":check.current_version, "version":check.latest_version, "asset":asset, "restart_service":observed.as_ref().ok().and_then(|info| info.as_ref()).is_some_and(|service| service.running)}),
-            )?;
-        } else {
-            println!(
-                "Verified v{}: {} ({} bytes)\nSHA-256: {}\nInstall directory: {}",
-                check.latest_version,
-                asset.filename,
-                asset.size,
-                asset.sha256,
-                install_root(&layout)?.display()
-            );
-        }
-        return Ok(());
-    }
-    preflight(&layout)?;
-    if !no_restart
-        && observed
-            .as_ref()
-            .ok()
-            .and_then(|service| service.as_ref())
-            .is_some_and(|service| service.running)
-    {
-        service::require_admin("update apply").context("restarting the registered service requires administrator privileges; use --no-restart to replace binaries only")?;
-    }
-    cleanup_layout_backups(&layout);
-    let desktop_running = layout
-        .desktop_path()
-        .is_some_and(|path| desktop_running(&path));
-    eprintln!(
-        "Verified signed release manifest: v{} -> v{} ({})",
-        check.current_version, check.latest_version, asset.filename
-    );
-
-    if !yes {
-        if !io::stdin().is_terminal() {
-            bail!("refusing interactive update without --yes in non-interactive mode");
-        }
-        eprint!(
-            "Proceed with downloading and installing v{}? [y/N]: ",
-            check.latest_version
+fn check(source: Source, force: bool) -> Result<CheckResult> {
+    let cache = cache_dir()?;
+    let channel = source
+        .channel
+        .map(Channel::from)
+        .unwrap_or(Preferences::load(&cache)?.channel);
+    let state = service::update_state_dir()?;
+    if hypha_updater::commit::recovery_pending(&state).unwrap_or(false) {
+        bail!(
+            "an interrupted update requires recovery; run hyphactl update recover as administrator"
         );
-        io::stderr().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        let normalized = answer.trim().to_ascii_lowercase();
-        if normalized != "y" && normalized != "yes" {
-            if json {
-                crate::output::print_json(&serde_json::json!({"status":"cancelled"}))?;
-            } else {
-                println!("Update cancelled.");
-            }
-            return Ok(());
-        }
     }
-
-    let work = tempfile::tempdir().context("failed creating temporary update staging directory")?;
-    eprintln!(
-        "Downloading {} ({} bytes) and verifying SHA-256...",
-        asset.filename, asset.size
-    );
-    let tty = io::stderr().is_terminal();
-    let mut progress = 0;
-    let extracted = download_and_extract_with_progress(
-        &asset,
-        cfg.token.as_deref(),
-        work.path(),
-        |done, total| {
-            if tty {
-                if let Some(total) = total.filter(|total| *total > 0) {
-                    let percent = (done.saturating_mul(100) / total).min(100);
-                    if percent != progress || done == total {
-                        progress = percent;
-                        let fill = (percent / 5) as usize;
-                        eprint!(
-                            "\r[{}{}] {percent:3}%  {:.1}/{:.1} MB",
-                            "=".repeat(fill),
-                            " ".repeat(20 - fill),
-                            done as f64 / 1_000_000.,
-                            total as f64 / 1_000_000.
-                        );
-                        let _ = io::stderr().flush();
-                    }
-                }
-            }
-        },
-    );
-    if tty {
-        eprintln!();
-    }
-    let extracted = extracted?;
-    eprintln!("Archive checksum verified and extracted.");
-
-    let (active_service, restart_hint) = if no_restart {
-        (None, Some("Service restart was skipped. Restart the running Hypha daemon manually to load the new version.".to_string()))
-    } else {
-        match observed {
-            Ok(Some(info)) if info.running => (Some(info), None),
-            Ok(_) if daemon_is_running(config_path, socket_path).await => (
-                None,
-                Some("A daemon is running outside the registered Hypha service. Restart it using the command or service manager that launched it.".into()),
-            ),
-            Ok(_) => (None, None),
-            Err(error) => (
-                None,
-                Some(format!("System service detection failed: {error:#}. Restart the running Hypha daemon manually, then run `hyphactl status`.")),
-            ),
-        }
-    };
-
-    #[cfg(windows)]
-    if active_service.is_some() {
-        eprintln!("Stopping Hypha Windows service before replacing binaries...");
-        if let Err(error) = service::stop_running_task_for_update() {
-            resume_windows_after_failure(&active_service);
-            return Err(error);
-        }
-    }
-
-    eprintln!("Applying atomic binary swap...");
-    let tx = match InstallTransaction::apply(&layout, &extracted) {
-        Ok(transaction) => transaction,
-        Err(error) => {
-            #[cfg(windows)]
-            resume_windows_after_failure(&active_service);
-            return Err(error);
-        }
-    };
-
-    let cli_bin = layout.cli_path();
-    let hyphad_bin = layout.hyphad_path();
-
-    // Smoke-check the newly installed hyphactl binary before committing.
-    let version_check = Command::new(&cli_bin)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("failed running {} --version", cli_bin.display()));
-    if let Err(err) = version_check.and_then(|out| {
-        ensure!(
-            out.status.success(),
-            "new hyphactl binary failed --version check ({})",
-            out.status
-        );
-        Ok(())
-    }) {
-        eprintln!("Post-install verification failed: {err:#}. Rolling back...");
-        tx.rollback()
-            .context("rollback failed after version check")?;
-        #[cfg(windows)]
-        resume_windows_after_failure(&active_service);
-        return Err(err);
-    }
-
-    if let Some(info) = &active_service {
-        eprintln!("Refreshing and verifying Hypha system service...");
-        if let Err(err) =
-            restart_registered_service(&cli_bin, &hyphad_bin, info, config_path, socket_path)
+    let last_sequence = match hypha_updater::journal::last_sequence(&state) {
+        Ok(seq) => seq,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
         {
-            eprintln!("Service restart failed: {err:#}. Rolling back to previous version...");
-            tx.rollback()
-                .context("rollback failed after service restart error")?;
-            if let Err(recovery) =
-                restart_registered_service(&cli_bin, &hyphad_bin, info, config_path, socket_path)
-            {
-                eprintln!("Failed to restart the previous Hypha service: {recovery:#}");
-            }
-            return Err(err);
+            0
         }
-    }
+        Err(error) => return Err(error),
+    };
+    hypha_updater::check(&CheckOptions {
+        current_version: VERSION.into(),
+        channel,
+        last_sequence,
+        force,
+        strategy: strategy()?,
+        mirrors: source.mirror,
+        manifest_urls: None,
+    })
+}
 
-    tx.commit();
+fn downloadable(check: &CheckResult, json: bool) -> Result<bool> {
+    if check.eligibility == Eligibility::Available {
+        if let Some(hint) = strategy_hint(&check.strategy) {
+            bail!("{hint}");
+        }
+        return Ok(true);
+    }
+    print_check(check, json)?;
+    Ok(false)
+}
+
+fn print_check(check: &CheckResult, json: bool) -> Result<()> {
     if json {
-        crate::output::print_json(
-            &serde_json::json!({"status":"updated", "version":check.latest_version, "desktop_restart_needed":desktop_running, "warning":restart_hint}),
-        )?;
-    } else {
-        println!("Hypha successfully updated to v{}!", check.latest_version);
+        return crate::output::print_json(check);
     }
-    if let Some(hint) = restart_hint {
-        eprintln!("Warning: {hint}");
+    println!(
+        "Installed {VERSION}, release {} ({:?})",
+        check.manifest.version, check.manifest.channel
+    );
+    println!("Published {}", check.manifest.published_at);
+    if let Some(asset) = check.target() {
+        println!(
+            "{} · {:.1} MB · SHA-256 {}",
+            asset.filename,
+            asset.size as f64 / 1_000_000.,
+            asset.sha256
+        );
     }
-    if desktop_running {
-        eprintln!("Restart the running Hypha desktop application to load the new version.");
+    if let Some(notes) = &check.manifest.notes {
+        println!("{notes}");
+    }
+    if let Some(url) = &check.manifest.notes_url {
+        println!("{url}");
+    }
+    if let Eligibility::MigrationRequired { notice } = &check.eligibility {
+        println!("{notice}");
+    }
+    if let Some(hint) = strategy_hint(&check.strategy) {
+        println!("{hint}");
     }
     Ok(())
 }
 
-fn install_root(layout: &InstallLayout) -> Result<&Path> {
-    match layout {
-        InstallLayout::MacOsAppBundle { app_dir, .. } => {
-            app_dir.parent().context("app bundle has no parent")
+fn download(check: &CheckResult, json: bool) -> Result<hypha_updater::stage::Staged> {
+    let tty = io::stderr().is_terminal() && !json;
+    let mut last = None;
+    let result = hypha_updater::stage(check, &cache_dir()?, &mut |p| {
+        if tty {
+            eprint!(
+                "\r{:.1} / {:.1} MB ({:.0}%) · {:.1} MB/s · mirror {}   ",
+                p.downloaded as f64 / 1_000_000.,
+                p.total as f64 / 1_000_000.,
+                100. * p.downloaded as f64 / p.total as f64,
+                p.speed_bps as f64 / 1_000_000.,
+                p.mirror_index + 1
+            );
+        } else if last != Some(p.mirror_index) {
+            eprintln!("Downloading update from mirror {}", p.mirror_index + 1);
         }
-        InstallLayout::BinaryDir { dir, .. } => Ok(dir),
+        last = Some(p.mirror_index);
+        true
+    });
+    if tty {
+        eprintln!();
+    }
+    result
+}
+
+fn ignore_hangup() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
 }
 
-fn preflight(layout: &InstallLayout) -> Result<()> {
-    let root = install_root(layout)?;
-    tempfile::NamedTempFile::new_in(root).with_context(|| {
-        format!(
-            "cannot write to {}. Run hyphactl update apply with administrator privileges",
-            root.display()
-        )
-    })?;
+fn elevate_install(
+    layout: &InstallLayout,
+    staged: &Path,
+    channel: Channel,
+    expected_seq: u64,
+    force: bool,
+    no_restart: bool,
+    json: bool,
+    config: &Path,
+    socket: Option<&Path>,
+) -> Result<()> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--config".into(),
+        std::path::absolute(config)?.into(),
+        "update".into(),
+        "install-staged".into(),
+        "--staged-dir".into(),
+        staged.into(),
+        "--expected-seq".into(),
+        expected_seq.to_string().into(),
+        "--channel".into(),
+        match channel {
+            Channel::Stable => "stable",
+            Channel::Beta => "beta",
+        }
+        .into(),
+    ];
+    if let Some(socket) = socket {
+        args.extend(["--socket".into(), socket.into()]);
+    }
+    for (flag, enabled) in [
+        ("--force", force),
+        ("--no-restart", no_restart),
+        ("--json", json),
+    ] {
+        if enabled {
+            args.push(flag.into());
+        }
+    }
+    let exe = layout.cli_path();
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("/usr/bin/sudo");
+        command.arg("--").arg(exe).args(args);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = service::elevated_update_command(&exe, &args, json)?;
+    ensure!(
+        command.status()?.success(),
+        "offline update installation failed"
+    );
     Ok(())
 }
 
 fn desktop_running(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        let output = Command::new("ps")
-            .args(["-axww", "-o", "command="])
-            .output();
-        let executable = path.display().to_string();
-        output.is_ok_and(|output| {
-            String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-                let line = line.trim_start();
-                line == executable
-                    || line
-                        .strip_prefix(executable.as_str())
-                        .is_some_and(|suffix| suffix.starts_with(' '))
+        Command::new("/bin/ps")
+            .args(["-ax", "-o", "comm="])
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                    Path::new(line.trim()) == path
+                        || Path::new(line.trim()).file_name() == path.file_name()
+                })
             })
-        })
     }
     #[cfg(windows)]
     {
         let _ = path;
-        Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq Hypha.exe", "/FO", "CSV", "/NH"])
-            .output()
-            .is_ok_and(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .to_ascii_lowercase()
-                    .contains(r#""hypha.exe""#)
-            })
+        service::desktop_running()
     }
 }
 
-async fn daemon_is_running(config_path: &Path, socket_path: Option<&Path>) -> bool {
-    let config = hypha_config::NodeConfig::load(config_path).ok();
-    let socket =
-        hypha_config::resolve_socket_path(socket_path.map(Path::to_path_buf), config.as_ref());
-    matches!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(600),
-            hypha_client::send_control_request(&socket, &hypha_protocol::ControlRequest::Status),
-        )
-        .await,
-        Ok(Ok(hypha_protocol::ControlResponse::Status { .. }))
-    )
+struct NativePlatform {
+    daemon: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    identity: Option<hypha_protocol::NodeId>,
+    runtime: tokio::runtime::Handle,
 }
 
-#[cfg(windows)]
-fn resume_windows_after_failure(active_service: &Option<ActiveServiceInfo>) {
-    if active_service.is_some() {
-        if let Err(error) = service::resume_task_after_update_failure() {
-            eprintln!("Failed to resume the previous Hypha Windows service: {error:#}");
-        }
+impl NativePlatform {
+    fn new(config: &Path, socket: Option<&Path>, runtime: tokio::runtime::Handle) -> Result<Self> {
+        let Some(service::UpdateRegistration {
+            daemon,
+            config: stored_config,
+            socket: stored_socket,
+            ..
+        }) = service::update_registration()?
+        else {
+            return Ok(Self {
+                daemon: None,
+                socket: None,
+                identity: None,
+                runtime,
+            });
+        };
+        ensure!(
+            daemon.is_absolute(),
+            "registered daemon path must be absolute"
+        );
+        let config = stored_config.as_deref().unwrap_or(config);
+        let cfg = hypha_config::NodeConfig::load(config)?;
+        let socket = hypha_config::resolve_socket_path(
+            stored_socket.or_else(|| socket.map(Path::to_path_buf)),
+            Some(&cfg),
+        );
+        Ok(Self {
+            daemon: Some(daemon),
+            socket: Some(socket),
+            identity: Some(cfg.cert()?.node_id),
+            runtime,
+        })
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn is_unraid_ramfs_update(layout: &InstallLayout, etc: &Path) -> bool {
-    matches!(layout, InstallLayout::BinaryDir { dir, .. } if dir == Path::new("/usr/local/bin"))
-        && etc.join("unraid-version").is_file()
-        && etc.join("rc.d/rc.hypha").is_file()
+impl InstallPlatform for NativePlatform {
+    fn running(&self) -> Result<bool> {
+        Ok(service::update_registration()?.is_some_and(|registration| registration.running))
+    }
+    fn stop(&self) -> Result<()> {
+        service::stop_for_update()
+    }
+    fn start(&self) -> Result<()> {
+        service::start_after_update()
+    }
+    fn registered_daemon(&self) -> Option<&Path> {
+        self.daemon.as_deref()
+    }
+    fn probe(&self) -> Result<DaemonHealth> {
+        let path = self.socket.as_ref().context("daemon socket is unknown")?;
+        let reply = self.runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                hypha_client::send_control_request(path, &ControlRequest::Status),
+            )
+            .await?
+        })?;
+        let ControlResponse::Status {
+            daemon_version,
+            paused,
+            readiness,
+            self_id,
+            ..
+        } = reply
+        else {
+            bail!("daemon did not return Status");
+        };
+        ensure!(
+            Some(self_id) == self.identity,
+            "local IPC returned a different node identity"
+        );
+        Ok(DaemonHealth {
+            version: daemon_version,
+            tunnel_ready: readiness.is_some_and(|r| r.tunnel_ready),
+            paused,
+        })
+    }
+    fn verify_bundle(&self, bundle: &Path) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        ensure!(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(bundle)
+                .status()?
+                .success(),
+            "macOS app code signature verification failed"
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = bundle;
+        Ok(())
+    }
+    fn finish(&self, version: &str) -> Result<()> {
+        #[cfg(windows)]
+        service::update_display_version(version)?;
+        #[cfg(not(windows))]
+        let _ = version;
+        Ok(())
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn recover(config: &Path, socket: Option<&Path>, runtime: tokio::runtime::Handle) -> Result<()> {
+    service::require_admin("update recover")?;
+    ignore_hangup();
+    let system = SystemService::lock()?;
+    system.ensure_idle()?;
+    let platform = NativePlatform::new(config, socket, runtime)?;
+    hypha_updater::commit::recover(system.state_dir(), &platform)
+}
 
-    #[test]
-    fn preflight_probes_the_directory_without_leaving_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let directory = InstallLayout::BinaryDir {
-            dir: temp.path().into(),
-            include_desktop: false,
-        };
-        assert!(preflight(&directory).is_ok());
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
-        let missing = InstallLayout::BinaryDir {
-            dir: temp.path().join("missing"),
-            include_desktop: false,
-        };
-        assert!(preflight(&missing)
-            .unwrap_err()
-            .to_string()
-            .contains("administrator privileges"));
+pub(crate) async fn recover_before_start(config: &Path, socket: Option<&Path>) -> Result<()> {
+    if !hypha_updater::commit::recovery_pending(&service::update_state_dir()?)? {
+        return Ok(());
     }
-
-    #[test]
-    fn detects_only_unraid_system_binary_updates() {
-        let etc = tempfile::tempdir().unwrap();
-        let system = InstallLayout::BinaryDir {
-            dir: "/usr/local/bin".into(),
-            include_desktop: false,
-        };
-        let user = InstallLayout::BinaryDir {
-            dir: "/opt/hypha".into(),
-            include_desktop: false,
-        };
-        std::fs::write(etc.path().join("unraid-version"), "7").unwrap();
-        assert!(!is_unraid_ramfs_update(&system, etc.path()));
-        std::fs::create_dir(etc.path().join("rc.d")).unwrap();
-        std::fs::write(etc.path().join("rc.d/rc.hypha"), "").unwrap();
-        assert!(is_unraid_ramfs_update(&system, etc.path()));
-        assert!(!is_unraid_ramfs_update(&user, etc.path()));
-    }
+    let config = config.to_path_buf();
+    let socket = socket.map(Path::to_path_buf);
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || recover(&config, socket.as_deref(), runtime)).await?
 }

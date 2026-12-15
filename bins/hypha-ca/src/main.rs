@@ -132,71 +132,70 @@ enum Commands {
         action: AclCommands,
     },
 
-    /// Generate release signing keys and sign/verify `update-manifest.json` for auto-updates
+    /// Generate release signing keys and sign or verify v2 manifests
     Release {
         #[command(subcommand)]
         action: ReleaseCommands,
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ReleaseChannel {
+    Stable,
+    Beta,
+}
+
+impl From<ReleaseChannel> for hypha_updater::manifest::Channel {
+    fn from(channel: ReleaseChannel) -> Self {
+        match channel {
+            ReleaseChannel::Stable => Self::Stable,
+            ReleaseChannel::Beta => Self::Beta,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ReleaseCommands {
-    /// Generate a dedicated offline Ed25519 keypair for signing release manifests
+    /// Generate an offline Ed25519 release key
     Keygen {
-        /// Output TOML file path (permissions 0600 on Unix; keep offline and out of Git!)
+        #[arg(long)]
+        key_id: String,
         #[arg(long)]
         out: PathBuf,
     },
-
-    /// Build `update-manifest.json` from a release dist directory and sign it into `update-manifest.json.sig`
-    SignManifest {
-        /// Path to release signing key TOML created by `hypha-ca release keygen`
+    /// Validate release archives and sign a v2 manifest
+    Sign {
         #[arg(long)]
         key: PathBuf,
-
-        /// SemVer version being released (e.g. `0.1.0` or `v0.1.1`)
         #[arg(long)]
         version: String,
-
-        /// Base download URL prefix where the release archives will be hosted
-        /// (e.g. `https://github.com/laoxu780/hypha/releases/download/v0.1.0`)
         #[arg(long)]
-        base_url: String,
-
-        /// Directory containing built release archives (`hypha-*.zip`, `hypha-*.tar.gz`)
+        seq: u64,
+        #[arg(long, value_enum, default_value = "stable")]
+        channel: ReleaseChannel,
         #[arg(long)]
         dist_dir: PathBuf,
-
-        /// Optional release notes page URL
+        #[arg(long, required = true)]
+        mirror: Vec<String>,
+        #[arg(long)]
+        min_self_update: String,
+        #[arg(long, default_value_t = 90)]
+        expires_days: u16,
+        #[arg(long)]
+        migration_notice: Option<String>,
         #[arg(long)]
         notes_url: Option<String>,
-
-        /// Optional short release summary shown in update prompts
         #[arg(long)]
-        notes: Option<String>,
-
-        /// RFC3339 timestamp (defaults to current UTC unix timestamp string)
-        #[arg(long)]
-        published_at: Option<String>,
-
-        /// Output directory for `update-manifest.json` and `update-manifest.json.sig` (defaults to `--dist-dir`)
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
+        notes_file: Option<PathBuf>,
     },
-
-    /// Verify a signed `update-manifest.json` and `update-manifest.json.sig` pair
-    VerifyManifest {
-        /// Path to `update-manifest.json`
+    /// Verify the v2 signature, expiry and all release archives
+    Verify {
         #[arg(long)]
         manifest: PathBuf,
-
-        /// Path to `update-manifest.json.sig` (defaults to `<manifest>.sig`)
         #[arg(long)]
-        sig: Option<PathBuf>,
-
-        /// Hex-encoded Ed25519 public key (defaults to embedded Hypha release public key)
+        sig: PathBuf,
         #[arg(long)]
-        pubkey: Option<String>,
+        dist_dir: PathBuf,
     },
 }
 
@@ -251,6 +250,7 @@ enum AclCommands {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReleaseSigningKeyFile {
+    key_id: String,
     release_pub_hex: String,
     release_secret_hex: String,
 }
@@ -268,12 +268,17 @@ impl ReleaseSigningKeyFile {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options.open(path)?;
+        file.write_all(toml::to_string_pretty(self)?.as_bytes())?;
+        file.sync_all()?;
         Ok(())
     }
 }
@@ -612,86 +617,92 @@ fn main() -> Result<()> {
             }
         },
 
-        Commands::Release { action } => match action {
-            ReleaseCommands::Keygen { out } => {
-                let (secret, public) = generate_ed25519_keypair();
-                let key_file = ReleaseSigningKeyFile {
-                    release_pub_hex: hex::encode(public),
-                    release_secret_hex: hex::encode(secret),
-                };
-                key_file.save(&out)?;
-                println!("Generated Hypha release signing keypair!");
-                println!("  Public Key (embed in hypha-updater): {}", key_file.release_pub_hex);
-                println!("  Secret Key saved to                : {}", out.display());
-            }
-            ReleaseCommands::SignManifest {
-                key,
-                version,
-                base_url,
-                dist_dir,
-                notes_url,
-                notes,
-                published_at,
-                out_dir,
-            } => {
-                let key_file = ReleaseSigningKeyFile::load(&key)?;
-                let secret = hypha_updater::parse_hex_key_32(&key_file.release_secret_hex)?;
-                let pub_key = hypha_updater::parse_hex_key_32(&key_file.release_pub_hex)?;
-                let published_at = published_at.unwrap_or_else(|| format!("{}", now_unix_secs()));
-                let manifest = hypha_updater::build_manifest_from_dist(
-                    &version,
-                    published_at,
-                    &base_url,
+        Commands::Release { action } => {
+            match action {
+                ReleaseCommands::Keygen { key_id, out } => {
+                    anyhow::ensure!(
+                        !key_id.is_empty()
+                            && key_id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                        "invalid release key ID"
+                    );
+                    let (secret, public) = generate_ed25519_keypair();
+                    let key = ReleaseSigningKeyFile {
+                        key_id,
+                        release_pub_hex: hex::encode(public),
+                        release_secret_hex: hex::encode(secret),
+                    };
+                    key.save(&out)?;
+                    println!("TrustedReleaseKey {{ key_id: {:?}, public_key_hex: {:?}, revoked: false }}", key.key_id, key.release_pub_hex);
+                    println!("Private key saved to {}", out.display());
+                }
+                ReleaseCommands::Sign {
+                    key,
+                    version,
+                    seq,
+                    channel,
+                    dist_dir,
+                    mirror,
+                    min_self_update,
+                    expires_days,
+                    migration_notice,
                     notes_url,
-                    notes,
-                    &dist_dir,
-                )?;
-                let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-                let sig_b64 = hypha_updater::sign_manifest_bytes(&secret, &manifest_bytes);
-
-                // Self-verify before writing to disk.
-                hypha_updater::verify_manifest_bytes(&pub_key, &manifest_bytes, &sig_b64)?;
-
-                let target_dir = out_dir.unwrap_or(dist_dir);
-                std::fs::create_dir_all(&target_dir)?;
-                let manifest_path = target_dir.join("update-manifest.json");
-                let sig_path = target_dir.join("update-manifest.json.sig");
-                std::fs::write(&manifest_path, &manifest_bytes)?;
-                std::fs::write(&sig_path, format!("{sig_b64}\n"))?;
-
-                println!("Signed Hypha update manifest v{}", manifest.version);
-                println!("  Manifest  : {}", manifest_path.display());
-                println!("  Signature : {}", sig_path.display());
-                println!("  Assets    : {}", manifest.assets.len());
-                println!("  Public Key: {}", key_file.release_pub_hex);
+                    notes_file,
+                } => {
+                    use hypha_updater::{manifest, release};
+                    let key = ReleaseSigningKeyFile::load(&key)?;
+                    let channel = channel.into();
+                    let notes = notes_file.map(std::fs::read_to_string).transpose()?;
+                    let release = release::build_manifest(
+                        &dist_dir,
+                        release::ReleaseOptions {
+                            version,
+                            sequence: seq,
+                            channel,
+                            min_self_update,
+                            expires_days,
+                            migration_notice,
+                            mirrors: mirror,
+                            notes_url,
+                            notes,
+                        },
+                    )?;
+                    let bytes = serde_json::to_vec_pretty(&release)?;
+                    let signature = manifest::sign(
+                        &key.key_id,
+                        &manifest::parse_key(&key.release_secret_hex)?,
+                        &bytes,
+                    );
+                    release::self_verify(
+                        &bytes,
+                        &signature,
+                        &manifest::parse_key(&key.release_pub_hex)?,
+                    )?;
+                    let (m, s) = release.channel.filenames();
+                    std::fs::write(dist_dir.join(m), bytes)?;
+                    std::fs::write(dist_dir.join(s), serde_json::to_vec_pretty(&signature)?)?;
+                    println!(
+                        "Signed Hypha v{} with {} targets",
+                        release.version,
+                        release.targets.len()
+                    );
+                }
+                ReleaseCommands::Verify {
+                    manifest,
+                    sig,
+                    dist_dir,
+                } => {
+                    let manifest = hypha_updater::release::verify_files(&manifest, &sig)?;
+                    hypha_updater::release::verify_dist(&manifest, &dist_dir)?;
+                    println!(
+                        "Verified Hypha v{} with {} targets",
+                        manifest.version,
+                        manifest.targets.len()
+                    );
+                }
             }
-            ReleaseCommands::VerifyManifest {
-                manifest,
-                sig,
-                pubkey,
-            } => {
-                let sig_path = sig.unwrap_or_else(|| {
-                    let mut os = manifest.as_os_str().to_os_string();
-                    os.push(".sig");
-                    PathBuf::from(os)
-                });
-                let manifest_bytes = std::fs::read(&manifest)
-                    .with_context(|| format!("failed reading {}", manifest.display()))?;
-                let sig_text = std::fs::read_to_string(&sig_path)
-                    .with_context(|| format!("failed reading {}", sig_path.display()))?;
-                let key_hex = pubkey
-                    .as_deref()
-                    .unwrap_or(hypha_updater::DEFAULT_RELEASE_PUBLIC_KEY_HEX);
-                let pub_key = hypha_updater::parse_hex_key_32(key_hex)?;
-                let parsed =
-                    hypha_updater::verify_manifest_bytes(&pub_key, &manifest_bytes, &sig_text)?;
-                println!(
-                    "Verified update-manifest.json: v{} ({} assets)",
-                    parsed.version,
-                    parsed.assets.len()
-                );
-            }
-        },
+        }
     }
     Ok(())
 }

@@ -299,6 +299,88 @@ pub(super) fn lifecycle(operation: &str) -> Result<()> {
     Ok(())
 }
 
+/// Query the effective command, including any drop-in, without changing the unit.
+pub(super) fn update_registration() -> Result<Option<UpdateRegistration>> {
+    let manager = manager();
+    let output = manager.systemctl(&[
+        "show",
+        NAME,
+        "-p",
+        "LoadState",
+        "-p",
+        "NeedDaemonReload",
+        "-p",
+        "MainPID",
+        "-p",
+        "ExecStart",
+    ])?;
+    parse_update_registration(&output.stdout)
+}
+
+fn parse_update_registration(raw: &[u8]) -> Result<Option<UpdateRegistration>> {
+    let text = std::str::from_utf8(raw)?;
+    let field = |key| {
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
+            .with_context(|| format!("missing systemd {key} property"))
+    };
+    if field("LoadState")? == "not-found" {
+        return Ok(None);
+    }
+    ensure!(
+        field("LoadState")? == "loaded" && field("NeedDaemonReload")? == "no",
+        "Hypha service is unavailable or requires daemon-reload"
+    );
+    let exec = field("ExecStart")?
+        .strip_prefix("{ path=")
+        .context("unsupported systemd ExecStart")?;
+    let (program, argv) = exec
+        .split_once(" ; argv[]=")
+        .context("missing systemd argv")?;
+    let (argv, properties) = argv
+        .split_once(" ; ignore_errors=")
+        .context("unsupported systemd ExecStart properties")?;
+    ensure!(
+        !properties.contains("{ path=") && Path::new(program).is_absolute(),
+        "expected one absolute systemd executable"
+    );
+    let args = unit_command(format!("[Service]\nExecStart=:{argv}\n").as_bytes())?;
+    ensure!(
+        args.first()
+            .is_some_and(|exe| same_path(Path::new(exe), Path::new(program))),
+        "ambiguous systemd service command"
+    );
+    Ok(Some(UpdateRegistration {
+        daemon: PathBuf::from(program),
+        config: argument(&args, "--config").map(PathBuf::from),
+        socket: argument(&args, "--socket").map(PathBuf::from),
+        running: field("MainPID")?.parse::<u32>()? != 0,
+    }))
+}
+
+pub(super) fn update_lifecycle(operation: &str) -> Result<()> {
+    manager().systemctl(&[operation, NAME])?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn update_reads_effective_service_without_rewriting_drop_ins() {
+    let properties = b"LoadState=loaded\nNeedDaemonReload=no\nMainPID=42\nExecStart={ path=/usr/local/bin/hyphad ; argv[]=/usr/local/bin/hyphad --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock --api-listen 127.0.0.1:8081 ; ignore_errors=no ; pid=42 }\n";
+    let reg = parse_update_registration(properties).unwrap().unwrap();
+    assert_eq!(reg.daemon, Path::new("/usr/local/bin/hyphad"));
+    assert_eq!(
+        reg.config.as_deref(),
+        Some(Path::new("/etc/hypha/node.toml"))
+    );
+    assert_eq!(
+        reg.socket.as_deref(),
+        Some(Path::new("/run/hypha/hypha.sock"))
+    );
+    assert!(reg.running);
+}
+
 const RESOLVED_DROP_IN: &str = "/etc/systemd/resolved.conf.d/99-hypha.conf";
 const RESOLVED_MARKER: &str = "# Managed by Hypha Mesh VPN\n";
 

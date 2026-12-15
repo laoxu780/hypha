@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3624,7 +3624,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-crypto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bincode",
  "chacha20poly1305 0.10.1",
@@ -3639,7 +3639,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -3681,7 +3681,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-router"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bincode",
  "hypha-crypto",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-transport"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "socket2",
@@ -3703,13 +3703,15 @@ dependencies = [
 
 [[package]]
 name = "hypha-updater"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "dirs 5.0.1",
  "ed25519-dalek 2.2.0",
  "flate2",
  "hex",
+ "libc",
  "rustls",
  "rustls-rustcrypto",
  "semver",
@@ -3717,7 +3719,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tempfile",
+ "time",
  "ureq",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -7489,6 +7494,7 @@ dependencies = [
  "powerfmt",
  "serde_core",
  "time-core",
+ "time-macros",
 ]
 
 [[package]]
@@ -7496,6 +7502,16 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "time-macros"
+version = "0.2.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
+dependencies = [
+ "num-conv",
+ "time-core",
+]
 
 [[package]]
 name = "tiny-keccak"

@@ -143,6 +143,8 @@ pub enum AcceptRoutesMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlResponse {
     Status {
+        #[serde(default)]
+        daemon_version: Option<String>,
         network_name: String,
         self_id: NodeId,
         self_name: String,
