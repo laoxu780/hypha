@@ -43,4 +43,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable
-      - run: ./packaging/windows/build_zip.ps1 -Output "$env:RUNNER_TEMP/hypha-windows-x64.zip"
+      - run: choco install innosetup --no-progress -y
+      - run: ./packaging/windows/build_zip.ps1 -Output "$env:RUNNER_TEMP/hypha-windows-x64.zip" -InstallerOutput "$env:RUNNER_TEMP/hypha-windows-x64-setup.exe"

@@ -817,8 +817,9 @@ impl SystemService {
         recovery_state(&platform::manager(), change).map(|_| ())
     }
 
-    pub(crate) fn lifecycle(&self, operation: &str) -> Result<()> {
+    pub(crate) fn lifecycle(&self, operation: &str, if_installed: bool) -> Result<()> {
         self.ensure_idle()?;
+        if if_installed && manager().observe()?.definition.is_none() { return Ok(()); }
         platform::lifecycle(operation)
     }
 

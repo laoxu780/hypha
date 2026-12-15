@@ -31,8 +31,8 @@ hypha/
 │   ├── hypha-ca                   # 离线根 CA 工具 + `hypha-ca release` 更新清单签名工具
 │   └── hypha-desktop                 # 独立原生桌面/托盘客户端（GPUI + tray-icon，视图位于 src/views/）
 ├── packaging/
-│   ├── macos/                     # Info.plist + build_app.sh（按 arm64 / x86_64 分架构构建 Hypha.app）
-│   ├── windows/                   # build_zip.ps1（x86_64-pc-windows-msvc + Wintun 0.14.1）
+│   ├── macos/                     # Info.plist + build_app.sh（按 arm64 / x86_64 构建 Hypha.app、DMG 和 ZIP）
+│   ├── windows/                   # build_zip.ps1 和 Inno Setup（x86_64-pc-windows-msvc + Wintun 0.14.1）
 │   ├── unraid/                    # Slackware .txz 构建脚本、rc.hypha、WebGUI 页面、在线/离线 .plg
 │   └── routeros/                  # RouterOS 7 容器镜像构建（amd64 + arm64）、入口脚本、.rsc 配置
 └── docs/
@@ -114,7 +114,7 @@ git diff --check
      --dist-dir "dist/v<版本号>" \
      --notes-url "https://github.com/laoxu780/hypha/releases/tag/v<版本号>"
    ```
-3. 上传全部 10 个平台发行包（含 `hypha-macos-arm64.zip` 与 `hypha-macos-x64.zip`）、`SHA256SUMS`、`update-manifest.json`、`update-manifest.json.sig`，以及顶层 Unraid 文件（`hypha.plg` + `hypha-unraid-<日期>-x86_64-1.txz`），以同时支持 `hyphactl update` 自动更新与 Unraid 原生插件页在线升级。
+3. 上传签名清单列出的平台发行包（含 `hypha-macos-arm64.zip` 与 `hypha-macos-x64.zip`）、macOS DMG、Windows 安装程序与 Linux `install.sh`、`SHA256SUMS`、`update-manifest.json`、`update-manifest.json.sig`，以及顶层 Unraid 文件（`hypha.plg` + `hypha-unraid-<日期>-x86_64-1.txz`），以同时支持 `hyphactl update` 自动更新与 Unraid 原生插件页在线升级。
 
 ---
 

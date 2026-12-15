@@ -362,7 +362,7 @@ fn apply_macos_bundle(
 ) -> Result<InstallTransaction> {
     let new_app = find_extracted_dir_named(extracted_dir, "Hypha.app")
         .ok_or_else(|| anyhow!("extracted macOS archive does not contain Hypha.app"))?;
-    for bin in [UNIX_CLI, UNIX_DAEMON, MACOS_DESKTOP] {
+    for bin in [UNIX_CLI, UNIX_DAEMON, MACOS_DESKTOP, UNIX_CA] {
         ensure!(
             new_app.join(MACOS_BIN_DIR).join(bin).is_file(),
             "extracted Hypha.app is missing Contents/MacOS/{bin}"
@@ -425,13 +425,12 @@ fn apply_macos_bundle(
     });
 
     if let Some(ca_target) = ca_path {
-        if let Some(new_ca) = find_extracted_file(extracted_dir, UNIX_CA) {
-            match stage_file_replace(&new_ca, ca_target, true) {
-                Ok(entry) => entries.push(entry),
-                Err(err) => {
-                    let _ = InstallTransaction { entries }.rollback();
-                    return Err(err);
-                }
+        let new_ca = new_app.join(MACOS_BIN_DIR).join(UNIX_CA);
+        match stage_file_replace(&new_ca, ca_target, true) {
+            Ok(entry) => entries.push(entry),
+            Err(err) => {
+                let _ = InstallTransaction { entries }.rollback();
+                return Err(err);
             }
         }
     }

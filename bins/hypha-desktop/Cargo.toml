@@ -1,8 +1,11 @@
 [package]
 name = "hypha-desktop"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight cross-platform native system tray / menu bar client for Hypha Mesh VPN"
+
+[build-dependencies]
+embed-resource = "3"
 
 [[bin]]
 name = "hypha"

@@ -342,9 +342,17 @@ enum ServiceCommands {
     },
 
     /// Start the service with its registered settings
-    Start,
+    Start {
+        /// Succeed when no service is installed
+        #[arg(long, hide = true)]
+        if_installed: bool,
+    },
     /// Stop the service while retaining its registration
-    Stop,
+    Stop {
+        /// Succeed when no service is installed
+        #[arg(long, hide = true)]
+        if_installed: bool,
+    },
     /// Restart the service with its registered settings
     Restart,
 
@@ -851,14 +859,17 @@ async fn main() -> Result<()> {
                 }
             }
             ServiceCommands::Status => service::service_status(cli.json).await?,
-            ServiceCommands::Start | ServiceCommands::Stop | ServiceCommands::Restart => {
-                let operation = match action {
-                    ServiceCommands::Start => "start",
-                    ServiceCommands::Stop => "stop",
-                    _ => "restart",
-                };
+            ServiceCommands::Start { if_installed } | ServiceCommands::Stop { if_installed } => {
+                let operation = if matches!(action, ServiceCommands::Start { .. }) { "start" } else { "stop" };
                 service::require_admin(&format!("service {operation}"))?;
-                SystemService::lock()?.lifecycle(operation)?;
+                SystemService::lock()?.lifecycle(operation, if_installed)?;
+                if cli.json { output::print_json(&serde_json::json!({ "operation": operation, "success": true }))?; }
+                else { println!("Hypha service {operation} completed."); }
+            }
+            ServiceCommands::Restart => {
+                let operation = "restart";
+                service::require_admin(&format!("service {operation}"))?;
+                SystemService::lock()?.lifecycle(operation, false)?;
                 if cli.json {
                     output::print_json(
                         &serde_json::json!({ "operation": operation, "success": true }),
