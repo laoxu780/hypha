@@ -2,6 +2,7 @@ pub mod acl;
 pub mod api;
 pub use hypha_config as config;
 pub mod controlplane;
+mod crl;
 pub mod dataplane;
 pub mod dns;
 pub mod engine;

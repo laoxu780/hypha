@@ -1,11 +1,15 @@
+#[cfg(not(target_os = "macos"))]
 use std::collections::HashMap;
 
 use anyhow::Result;
 use hypha_protocol::ControlRequest;
+#[cfg(not(target_os = "macos"))]
 use tray_icon::menu::{IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
-use crate::desktop::{CopyPreference, Preferences, State, Status, UpdateState};
+#[cfg(not(target_os = "macos"))]
+use crate::desktop::{matches_exit_target, CopyPreference};
+use crate::desktop::{Preferences, State, Status, UpdateState};
 use crate::icon::{build_tray_icon, TrayVisualState};
 
 #[derive(Clone)]
@@ -14,9 +18,11 @@ pub enum TrayAction {
     Repair,
     Setup,
     Copy(String),
+    #[cfg(not(target_os = "macos"))]
     Invite,
     Diagnostics,
     Change(ControlRequest),
+    #[cfg(not(target_os = "macos"))]
     CheckUpdate,
     OpenUpdate,
     Quit,
@@ -24,19 +30,24 @@ pub enum TrayAction {
 
 pub struct Tray {
     icon: TrayIcon,
+    visual: TrayVisualState,
+    update_badge: bool,
+    #[cfg(not(target_os = "macos"))]
+    menu: NativeMenu,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct NativeMenu {
     menu: Menu,
-    self_copy: MenuItem,
     invite: MenuItem,
     fix_visible: bool,
     invite_visible: bool,
-    update_badge: bool,
     status: MenuItem,
     fix: MenuItem,
+    open: MenuItem,
     pause: MenuItem,
     ip: MenuItem,
     domain: MenuItem,
-    reflection: MenuItem,
-    local: Submenu,
     devices: Submenu,
     exits: Submenu,
     subnets: Submenu,
@@ -45,9 +56,9 @@ pub struct Tray {
     peers: Vec<Row>,
     exit_rows: Vec<Row>,
     subnet_rows: Vec<Row>,
-    visual: TrayVisualState,
 }
 
+#[cfg(not(target_os = "macos"))]
 struct Row {
     key: String,
     title: String,
@@ -56,6 +67,7 @@ struct Row {
     item: MenuItem,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Row {
     fn new(key: String, title: String, action: Option<TrayAction>, enabled: bool) -> Self {
         let item = MenuItem::new(&title, enabled, None);
@@ -71,15 +83,73 @@ impl Row {
 
 impl Tray {
     pub fn new() -> Result<Self> {
+        let visual = TrayVisualState::PausedOrOffline;
+        let builder = TrayIconBuilder::new()
+            .with_tooltip("Hypha · 正在连接后台服务")
+            .with_icon(build_tray_icon(visual, false));
+        #[cfg(not(target_os = "macos"))]
+        let (builder, menu) = {
+            let menu = NativeMenu::new()?;
+            (
+                builder
+                    .with_menu_on_left_click(false)
+                    .with_menu(Box::new(menu.menu.clone())),
+                menu,
+            )
+        };
+        Ok(Self {
+            icon: builder.build()?,
+            visual,
+            update_badge: false,
+            #[cfg(not(target_os = "macos"))]
+            menu,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn action(&self, id: &MenuId) -> Option<TrayAction> {
+        self.menu.actions.get(id).cloned()
+    }
+
+    pub fn update(
+        &mut self,
+        state: &State,
+        preferences: &Preferences,
+        working: bool,
+        update: &UpdateState,
+    ) {
+        let (visual, mut description) = appearance(state, working);
+        if state.recovery_needed {
+            description.push_str(" · 上次切换待恢复");
+        } else if state.has_pending {
+            description.push_str(" · 新身份待启用");
+        }
+        let update_badge = update
+            .actionable_version(preferences.ignored_update_version.as_deref())
+            .is_some();
+        if self.visual != visual || self.update_badge != update_badge {
+            let _ = self
+                .icon
+                .set_icon(Some(build_tray_icon(visual, update_badge)));
+            self.visual = visual;
+            self.update_badge = update_badge;
+        }
+        let _ = self.icon.set_tooltip(Some(&description));
+        #[cfg(not(target_os = "macos"))]
+        self.menu
+            .update(state, preferences, working, update, &description);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NativeMenu {
+    fn new() -> Result<Self> {
         let menu = Menu::new();
         let status = MenuItem::new("正在连接后台服务…", false, None);
-        let self_copy = MenuItem::new("本机 · 尚未连接", false, None);
         let fix = MenuItem::new("查看异常与修复…", true, None);
         let pause = MenuItem::new("暂停连接", false, None);
         let ip = MenuItem::new("复制虚拟 IP", false, None);
         let domain = MenuItem::new("复制 MagicDNS 域名", false, None);
-        let reflection = MenuItem::new("外网反射 · 无", false, None);
-        let local = Submenu::with_items("本机详情", false, &[&ip, &domain, &reflection])?;
         let devices = Submenu::new("我的设备", false);
         let exits = Submenu::new("出口节点", false);
         let subnets = Submenu::new("局域网子网路由", false);
@@ -89,10 +159,11 @@ impl Tray {
         let update_item = MenuItem::new("检查更新…", true, None);
         let quit = MenuItem::new("退出托盘（后台连接继续）", true, None);
         menu.append_items(&[
-            &self_copy,
             &status,
             &pause,
-            &local,
+            &PredefinedMenuItem::separator(),
+            &ip,
+            &domain,
             &PredefinedMenuItem::separator(),
             &devices,
             &exits,
@@ -103,13 +174,6 @@ impl Tray {
             &update_item,
             &quit,
         ])?;
-        let visual = TrayVisualState::Connecting;
-        let icon = TrayIconBuilder::new()
-            .with_tooltip("Hypha · 正在连接后台服务")
-            .with_menu_on_left_click(false)
-            .with_icon(build_tray_icon(visual, false))
-            .with_menu(Box::new(menu.clone()))
-            .build()?;
         let actions = HashMap::from([
             (open.id().clone(), TrayAction::Open),
             (update_item.id().clone(), TrayAction::CheckUpdate),
@@ -118,20 +182,16 @@ impl Tray {
             (diagnostics.id().clone(), TrayAction::Diagnostics),
         ]);
         Ok(Self {
-            icon,
             menu,
-            self_copy,
             invite,
             fix_visible: false,
             invite_visible: false,
-            update_badge: false,
             status,
             fix,
+            open,
             pause,
             ip,
             domain,
-            reflection,
-            local,
             devices,
             exits,
             subnets,
@@ -140,20 +200,44 @@ impl Tray {
             peers: vec![],
             exit_rows: vec![],
             subnet_rows: vec![],
-            visual,
         })
     }
 
-    pub fn action(&self, id: &MenuId) -> Option<TrayAction> {
-        self.actions.get(id).cloned()
+    fn update_visibility(&mut self, show_fix: bool, show_invite: bool) {
+        self.fix_visible =
+            self.set_visible_after(&self.fix, &self.status, self.fix_visible, show_fix);
+        self.invite_visible =
+            self.set_visible_after(&self.invite, &self.open, self.invite_visible, show_invite);
     }
 
-    pub fn update(
+    fn set_visible_after(
+        &self,
+        item: &MenuItem,
+        anchor: &MenuItem,
+        visible: bool,
+        show: bool,
+    ) -> bool {
+        if visible == show {
+            return visible;
+        }
+        if show {
+            self.menu
+                .items()
+                .iter()
+                .position(|item| item.id() == anchor.id())
+                .is_some_and(|index| self.menu.insert(item, index + 1).is_ok())
+        } else {
+            self.menu.remove(item).is_err()
+        }
+    }
+
+    fn update(
         &mut self,
         state: &State,
         preferences: &Preferences,
         working: bool,
         update: &UpdateState,
+        description: &str,
     ) {
         let ignored_version = preferences.ignored_update_version.as_deref();
         let copy = preferences.copy;
@@ -175,56 +259,10 @@ impl Tray {
             self.actions
                 .insert(self.update_item.id().clone(), TrayAction::CheckUpdate);
         }
-        let (visual, mut description) = appearance(state, working);
-        if state.recovery_needed {
-            description.push_str(" · 上次切换待恢复");
-        } else if state.has_pending {
-            description.push_str(" · 新身份待启用");
-        }
-        let update_badge = update.actionable_version(ignored_version).is_some();
-        if self.visual != visual || self.update_badge != update_badge {
-            let _ = self
-                .icon
-                .set_icon(Some(build_tray_icon(visual, update_badge)));
-            self.visual = visual;
-            self.update_badge = update_badge;
-        }
-        let show_invite = state.can_invite;
-        if self.invite_visible != show_invite {
-            self.invite_visible = if show_invite {
-                self.menu.insert(&self.invite, 2).is_ok()
-            } else {
-                self.menu.remove(&self.invite).is_err()
-            };
-        }
-        let show_fix = !state.initial
-            && (state.warning.is_some()
-                || state.status.is_none()
-                || state.has_pending
-                || state.recovery_needed
-                || state.status.as_ref().is_some_and(|s| {
-                    s.exit_node_status.state == hypha_protocol::ExitNodeState::Failed
-                }));
-        if self.fix_visible != show_fix {
-            self.fix_visible = if show_fix {
-                self.menu.insert(&self.fix, 2).is_ok()
-            } else {
-                self.menu.remove(&self.fix).is_err()
-            };
-        }
+        self.update_visibility(needs_repair(state), state.can_invite);
         self.fix.set_enabled(!working);
         self.invite.set_enabled(!working);
-        let _ = self.icon.set_tooltip(Some(&description));
-        #[cfg(target_os = "linux")]
-        self.icon.set_title(
-            state
-                .status
-                .as_ref()
-                .filter(|status| !status.paused)
-                .and_then(Status::exit_description)
-                .map(|exit| format!("⚠ {exit}")),
-        );
-        self.status.set_text(&description);
+        self.status.set_text(compact(description, 52));
         let repair = state.status.is_some() || state.has_config;
         self.fix.set_text(if state.recovery_needed {
             "恢复上次切换…"
@@ -245,7 +283,6 @@ impl Tray {
                 TrayAction::Setup
             },
         );
-        self.local.set_enabled(state.status.is_some());
         self.pause.set_enabled(!working && state.status.is_some());
         self.devices.set_enabled(
             state
@@ -256,12 +293,9 @@ impl Tray {
         self.exits.set_enabled(state.status.is_some());
         self.subnets.set_enabled(state.status.is_some());
         let Some(status) = &state.status else {
-            self.self_copy.set_text("本机 · 尚未连接");
-            self.self_copy.set_enabled(false);
-            self.actions.remove(self.self_copy.id());
-            for item in [&self.pause, &self.ip, &self.domain, &self.reflection] {
-                self.actions.remove(item.id());
-            }
+            set_copy(&mut self.actions, &self.ip, "复制本机 IP", None);
+            set_copy(&mut self.actions, &self.domain, "复制本机域名", None);
+            self.actions.remove(self.pause.id());
             return;
         };
         self.pause.set_text(if status.paused {
@@ -276,27 +310,18 @@ impl Tray {
             }),
         );
         let domain = status.domain(&status.self_name);
-        let external = status
-            .external_addr
-            .filter(|_| preferences.show_external)
-            .map(|addr| addr.to_string());
-        self.self_copy.set_text(format!(
-            "本机：{} · {}（点击复制）",
-            status.self_name, status.self_ip
-        ));
-        self.self_copy.set_enabled(true);
-        self.actions.insert(
-            self.self_copy.id().clone(),
-            TrayAction::Copy(status.self_ip.to_string()),
-        );
         set_copy(
             &mut self.actions,
             &self.ip,
-            "复制虚拟 IP",
+            "复制本机 IP",
             Some(status.self_ip.to_string()),
         );
-        set_copy(&mut self.actions, &self.domain, "复制域名", Some(domain));
-        set_copy(&mut self.actions, &self.reflection, "外网反射", external);
+        set_copy(
+            &mut self.actions,
+            &self.domain,
+            "复制本机域名",
+            Some(domain),
+        );
 
         let mut peers: Vec<_> = status.peers.iter().collect();
         peers.sort_by_key(|peer| (link_rank(peer), peer.name.to_lowercase(), peer.virtual_ip));
@@ -307,7 +332,7 @@ impl Tray {
                 CopyPreference::Ip => peer.virtual_ip.to_string(),
                 CopyPreference::Domain => status.domain(&peer.name),
             };
-            let title = format!("{} · {} · {detail}", peer.name, value);
+            let title = compact(&format!("{} · {} · {detail}", peer.name, value), 48);
             rows.push((
                 peer.node_id.to_string(),
                 title,
@@ -323,15 +348,18 @@ impl Tray {
                 true,
             ));
         }
-        self.devices.set_text(format!(
-            "我的设备 · {} 在线",
-            peers.iter().filter(|peer| link_rank(peer) < 2).count()
-        ));
+        self.devices
+            .set_text(format!("我的设备 · {} 台在线", online_peer_count(status)));
         sync_rows(&self.devices, &mut self.peers, rows, &mut self.actions);
 
         let requested = status.requested_exit();
-        self.exits
-            .set_text(format!("出口节点：{}", requested.unwrap_or("未启用")));
+        self.exits.set_text(format!(
+            "出口 · {}",
+            compact(
+                requested.map_or("直接上网", |target| status.exit_target_name(target)),
+                18
+            )
+        ));
         let mut rows = vec![(
             "off".into(),
             if status.exit_off() {
@@ -345,7 +373,7 @@ impl Tray {
             !working && status.can_close_exit(),
         )];
         if let Some(detail) = status.exit_description() {
-            rows.insert(0, ("status".into(), detail, None, false));
+            rows.insert(0, ("status".into(), compact(&detail, 40), None, false));
         }
         for peer in peers.into_iter().filter(|peer| {
             peer.is_exit_node
@@ -354,9 +382,8 @@ impl Tray {
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&peer.name))
         }) {
-            let ip = peer.virtual_ip.to_string();
-            let selected =
-                requested.is_some_and(|name| name.eq_ignore_ascii_case(&peer.name) || name == ip);
+            let selected = requested
+                .is_some_and(|target| matches_exit_target(target, &peer.name, peer.virtual_ip));
             let title = format!(
                 "{} {} · {}",
                 if selected { '✓' } else { ' ' },
@@ -367,19 +394,23 @@ impl Tray {
                 peer.node_id.to_string(),
                 title,
                 Some(TrayAction::Change(ControlRequest::SetExitNode {
-                    target: Some(ip),
+                    target: Some(peer.name.clone()),
                 })),
                 !working && !selected && link_rank(peer) < 2,
             ));
         }
         sync_rows(&self.exits, &mut self.exit_rows, rows, &mut self.actions);
 
+        self.subnets.set_text(if status.accept_routes {
+            format!("局域网子网 · 已开启 ({})", status.subnet_routes.len())
+        } else {
+            "局域网子网 · 已关闭".into()
+        });
         let mut rows = vec![(
             "accept".into(),
             format!(
-                "{} 接收远端子网路由 · {}",
+                "{} 接收远端子网",
                 if status.accept_routes { "✓" } else { " " },
-                status.accept_routes_description()
             ),
             Some(TrayAction::Change(ControlRequest::SetAcceptRoutes {
                 enabled: !status.accept_routes,
@@ -407,6 +438,7 @@ impl Tray {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn set_copy(
     actions: &mut HashMap<MenuId, TrayAction>,
     item: &MenuItem,
@@ -422,6 +454,7 @@ fn set_copy(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn sync_rows(
     menu: &Submenu,
     rows: &mut Vec<Row>,
@@ -438,12 +471,13 @@ fn sync_rows(
             actions.remove(row.item.id());
         }
         for (key, title, action, enabled) in data {
-            let row = Row::new(key, title, action, enabled);
+            let row = Row::new(key, compact(&title, 48), action, enabled);
             let _ = menu.append(&row.item);
             rows.push(row);
         }
     } else {
         for (row, (_, title, action, enabled)) in rows.iter_mut().zip(data) {
+            let title = compact(&title, 48);
             if row.title != title {
                 row.item.set_text(&title);
                 row.title = title;
@@ -466,35 +500,69 @@ fn sync_rows(
     }
 }
 
-fn link_rank(peer: &hypha_protocol::PeerStatusInfo) -> u8 {
+pub fn link_rank(peer: &hypha_protocol::PeerStatusInfo) -> u8 {
     if peer.direct_addr.is_some() {
         0
-    } else if !peer.path.is_empty() {
+    } else if peer.next_hop.is_some() || !peer.path.is_empty() {
         1
     } else {
         2
     }
 }
 
-fn link_text(peer: &hypha_protocol::PeerStatusInfo) -> String {
+pub fn link_text(peer: &hypha_protocol::PeerStatusInfo) -> String {
     let method = ["直连", "中继", "离线"][link_rank(peer) as usize];
     peer.rtt_ms
         .map_or_else(|| method.into(), |ms| format!("{method} · {ms} ms"))
 }
 
-fn appearance(state: &State, working: bool) -> (TrayVisualState, String) {
+pub fn compact(label: &str, max: usize) -> String {
+    let mut chars = label.chars();
+    let prefix: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+pub fn needs_repair(state: &State) -> bool {
+    !state.initial
+        && (state.status.is_none()
+            || state.warning.is_some()
+            || state.has_pending
+            || state.recovery_needed
+            || state.status.as_ref().is_some_and(|status| {
+                status.exit_node_status.state == hypha_protocol::ExitNodeState::Failed
+            }))
+}
+
+pub fn online_peer_count(status: &Status) -> usize {
+    if status.paused {
+        0
+    } else {
+        status
+            .peers
+            .iter()
+            .filter(|peer| link_rank(peer) < 2)
+            .count()
+    }
+}
+
+pub fn appearance(state: &State, working: bool) -> (TrayVisualState, String) {
     use TrayVisualState::*;
     let Some(status) = &state.status else {
-        return if working || state.initial {
-            (Connecting, "Hypha · 正在连接…".into())
+        let message = if working || state.initial {
+            "正在连接"
         } else if state.has_config {
-            (Disconnected, "Hypha · 后台服务离线".into())
+            "后台服务离线"
         } else {
-            (Disconnected, "Hypha · 尚未入网".into())
+            "尚未入网"
         };
+        return (PausedOrOffline, format!("Hypha · {message}"));
     };
-    let detail = if status.paused {
-        (Disconnected, "已暂停")
+    let (visual, label) = if status.paused {
+        (PausedOrOffline, "已暂停")
     } else if state.warning.is_some()
         || status.exit_node_status.state == hypha_protocol::ExitNodeState::Failed
     {
@@ -503,21 +571,22 @@ fn appearance(state: &State, working: bool) -> (TrayVisualState, String) {
         && status.readiness.as_ref().is_some_and(|r| r.tunnel_ready)
     {
         (ConnectedExitNode, "已连接")
-    } else if relayed(status) {
-        (ConnectedRelay, "已连接")
+    } else if status.peers.iter().any(|peer| link_rank(peer) == 1) {
+        (ConnectedRelay, "中继连接")
     } else {
         (ConnectedDirect, "已连接")
     };
-    let text = match status.exit_description().filter(|_| !status.paused) {
-        Some(exit) => format!("⚠ Hypha · {exit} · {}", detail.1),
-        None => format!("Hypha · {} · {}", detail.1, status.network_name),
-    };
-    (detail.0, text)
-}
-
-fn relayed(status: &Status) -> bool {
-    status.peers.iter().any(|peer| link_rank(peer) == 1)
-        && !status.peers.iter().any(|peer| link_rank(peer) == 0)
+    let online = online_peer_count(status);
+    let mut text = format!(
+        "Hypha · {} · {label} · {online} 台对端在线",
+        status.network_name
+    );
+    if visual == ConnectedExitNode {
+        if let Some(target) = status.active_exit_node.as_deref() {
+            text.push_str(&format!(" · 出口 {}", status.exit_target_name(target)));
+        }
+    }
+    (visual, text)
 }
 
 #[cfg(test)]
@@ -525,6 +594,46 @@ mod tests {
     use hypha_protocol::ControlResponse;
 
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn native_menu_keeps_optional_actions_next_to_their_anchors() {
+        let mut tray = NativeMenu::new().unwrap();
+        let base = tray.menu.items();
+        let fix = tray.fix.id().clone();
+        let invite = tray.invite.id().clone();
+        let status = tray.status.id().clone();
+        let open = tray.open.id().clone();
+        for (show_fix, show_invite) in [
+            (false, false),
+            (false, true),
+            (true, true),
+            (true, false),
+            (false, false),
+            (true, false),
+            (true, true),
+            (true, true),
+            (false, true),
+            (false, false),
+        ] {
+            tray.update_visibility(show_fix, show_invite);
+            let mut expected = Vec::new();
+            for item in &base {
+                expected.push(item.id());
+                if show_fix && item.id() == &status {
+                    expected.push(&fix);
+                }
+                if show_invite && item.id() == &open {
+                    expected.push(&invite);
+                }
+            }
+            let items = tray.menu.items();
+            assert_eq!(
+                items.iter().map(|item| item.id()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn tray_presentation_from_ipc_status() {
@@ -552,7 +661,8 @@ mod tests {
         };
         state.update_warning();
         let (_, tooltip) = appearance(&state, false);
-        assert!(tooltip.contains(&explanation));
+        assert!(tooltip.contains("连接异常"));
+        assert!(!tooltip.contains("直接上网"));
         assert!(!tooltip.contains("全局出口"));
         println!("native tray tooltip: {tooltip}");
     }

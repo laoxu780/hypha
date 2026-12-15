@@ -197,7 +197,7 @@ pub fn install_service_elevated(
         let out = Command::new("osascript")
             .args(["-e", &script])
             .output()
-            .context("failed to invoke macOS authorization dialog")?;
+            .context("无法唤起 macOS 管理员授权窗口")?;
         if !out.status.success() {
             return Err(authorization_error(&out, "管理员授权操作失败", None));
         }
@@ -223,7 +223,7 @@ pub fn install_service_elevated(
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .context("failed to trigger Windows UAC elevation")?;
+            .context("无法唤起 Windows 管理员授权窗口")?;
         if !out.status.success() {
             let detail = std::fs::read_to_string(result_file.path()).unwrap_or_default();
             return Err(authorization_error(&out, "后台服务安装失败", Some(detail)));
@@ -248,7 +248,9 @@ pub fn install_service_elevated(
         if !flags.is_empty() {
             command.arg(flags);
         }
-        let out = command.output().context("failed to invoke pkexec")?;
+        let out = command
+            .output()
+            .context("无法通过 pkexec 唤起管理员授权窗口")?;
         if !out.status.success() {
             return Err(anyhow!(
                 "系统授权已取消或服务启动失败（{}）{}",
@@ -299,7 +301,7 @@ pub fn is_autostart_enabled() -> bool {
 
 /// Enables or disables automatic login startup for the tray UI (no admin privileges needed).
 pub fn set_autostart(enabled: bool) -> Result<()> {
-    let exe = std::env::current_exe().context("cannot determine Hypha desktop executable path")?;
+    let exe = std::env::current_exe().context("无法确定 Hypha 桌面程序的路径")?;
 
     #[cfg(target_os = "macos")]
     {
@@ -569,4 +571,137 @@ pub fn show_window(window: &mut gpui::Window, cx: &mut gpui::App) {
     }
     window.activate_window();
     cx.activate(true);
+}
+
+#[cfg(target_os = "macos")]
+pub type TrayAnchor = Option<(gpui::DisplayId, gpui::Bounds<gpui::Pixels>)>;
+
+#[cfg(target_os = "windows")]
+pub type TrayAnchor = tray_icon::Rect;
+
+#[cfg(target_os = "macos")]
+pub fn clear_tray_highlight() {
+    use objc2_app_kit::{NSApplication, NSStatusBarButton, NSView};
+
+    fn unhighlight(view: &NSView) -> bool {
+        if let Some(button) = view.downcast_ref::<NSStatusBarButton>() {
+            button.highlight(false);
+            return true;
+        }
+        view.subviews().iter().any(|child| unhighlight(&child))
+    }
+
+    // tray-icon 0.19.3 leaves the menu-less button highlighted on right mouse-up.
+    // Its synchronous callback still has the original status item window.
+    if let Some(marker) = objc2::MainThreadMarker::new() {
+        if let Some(view) = NSApplication::sharedApplication(marker)
+            .currentEvent()
+            .and_then(|event| event.window(marker))
+            .and_then(|window| window.contentView())
+        {
+            unhighlight(&view);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn tray_anchor(rect: tray_icon::Rect) -> TrayAnchor {
+    use gpui::{point, px, size, Bounds};
+    use objc2_app_kit::{NSEvent, NSScreen};
+    use objc2_foundation::{NSNumber, NSString};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayPixelsHigh(display: u32) -> usize;
+    }
+
+    let marker = objc2::MainThreadMarker::new()?;
+    let mouse = NSEvent::mouseLocation();
+    // AppKit reports one global coordinate space in points. Select the screen before
+    // dividing the tray rectangle by its backing scale.
+    let screen = NSScreen::screens(marker).iter().find(|candidate| {
+        let frame = candidate.frame();
+        mouse.x >= frame.origin.x
+            && mouse.x < frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y < frame.origin.y + frame.size.height
+    })?;
+    let number = screen
+        .deviceDescription()
+        .objectForKey(&NSString::from_str("NSScreenNumber"))?
+        .downcast::<NSNumber>()
+        .ok()?;
+    let display = gpui::DisplayId::new(number.unsignedIntValue().into());
+    let frame = screen.frame();
+    let scale = screen.backingScaleFactor();
+    let x = rect.position.x / scale - frame.origin.x;
+    // tray-icon flips the AppKit Y origin using CGDisplayPixelsHigh before scaling.
+    let flipped_origin = unsafe { CGDisplayPixelsHigh(CGMainDisplayID()) } as f64;
+    let y = rect.position.y / scale - (flipped_origin - frame.origin.y - frame.size.height);
+    if x < 0. || x >= frame.size.width || y < -2. || y >= frame.size.height {
+        return None;
+    }
+    Some((
+        display,
+        Bounds::new(
+            point(px(x as f32), px(y as f32)),
+            size(
+                px(rect.size.width as f32 / scale as f32),
+                px(rect.size.height as f32 / scale as f32),
+            ),
+        ),
+    ))
+}
+
+#[cfg(target_os = "windows")]
+pub fn tray_anchor(
+    display: gpui::DisplayId,
+    rect: tray_icon::Rect,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    use gpui::{point, px, size, Bounds};
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MonitorFromPoint(point: Point, flags: u32) -> isize;
+    }
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(monitor: isize, kind: i32, x: *mut u32, y: *mut u32) -> i32;
+    }
+
+    let center = Point {
+        x: rect.position.x as i32 + rect.size.width as i32 / 2,
+        y: rect.position.y as i32 + rect.size.height as i32 / 2,
+    };
+    let (monitor, dpi) = unsafe {
+        let monitor = MonitorFromPoint(center, 2);
+        let (mut x, mut y) = (96, 96);
+        let dpi = if GetDpiForMonitor(monitor, 0, &mut x, &mut y) >= 0 {
+            x
+        } else {
+            96
+        };
+        (monitor, dpi)
+    };
+    if monitor != u64::from(display) as isize {
+        return None;
+    }
+    let scale = dpi.max(1) as f32 / 96.;
+    Some(Bounds::new(
+        point(
+            px(rect.position.x as f32 / scale),
+            px(rect.position.y as f32 / scale),
+        ),
+        size(
+            px(rect.size.width as f32 / scale),
+            px(rect.size.height as f32 / scale),
+        ),
+    ))
 }

@@ -207,6 +207,33 @@ fn t3_rejects_downgrade_replay_and_expiry() {
     assert!(verify(&m, &s).unwrap_err().to_string().contains("expired"));
 }
 #[test]
+fn read_only_check_accepts_an_older_release_but_commit_rejects_it() {
+    let f = Fixture::new();
+    let (bytes, signature) = signed(&f.manifest, "key-2", &SECRET);
+    let checked = finish_check(
+        &f.check_options("2.1.0"),
+        bytes,
+        signature,
+        f.manifest.clone(),
+    )
+    .unwrap();
+    assert_eq!(checked.eligibility, Eligibility::Current);
+    assert!(
+        stage(&checked, &f._root.path().join("cache"), &mut |_| panic!(
+            "unexpected download"
+        ))
+        .is_err()
+    );
+    let options = CommitOptions {
+        current_version: "2.1.0",
+        ..f.options()
+    };
+    let error = commit_using(&options, &Platform::default(), verify).unwrap_err();
+    assert!(error.to_string().contains("downgrade"));
+    f.old_bytes();
+}
+
+#[test]
 fn t4_migration_never_stages_archive() {
     let f = Fixture::new();
     let (m, s) = signed(&f.manifest, "key-2", &SECRET);

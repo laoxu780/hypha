@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{gossip::NatType, packet::NodeId};
+use crate::{gossip::NatType, packet::NodeId, AclMode, AclPolicy};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlRequest {
@@ -52,6 +52,7 @@ pub enum ControlRequest {
         to: String,
         count: u32,
     },
+    AclDetail,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +219,12 @@ pub enum ControlResponse {
         from: String,
         to: String,
         results: Vec<PingResult>,
+    },
+    AclDetail {
+        seq: Option<u64>,
+        mode: Option<AclMode>,
+        policy: Option<AclPolicy>,
+        stats: AclStatusSnapshot,
     },
 }
 

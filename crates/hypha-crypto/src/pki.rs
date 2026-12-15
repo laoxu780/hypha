@@ -1,12 +1,16 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hypha_protocol::{
-    InviteToken, NatReport, NodeCert, NodeId, PeerAdvertisement, RevocationList, SessionResetPayload,
-    SignedAclPolicy, SubnetAdvertisement,
+    InviteToken, NatReport, NodeCert, NodeId, PeerAdvertisement, RevocationList,
+    SessionResetPayload, SignedAclPolicy, SubnetAdvertisement,
 };
 use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 use crate::error::CryptoError;
+
+pub fn ed25519_public_key(secret: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(secret).verifying_key().to_bytes()
+}
 
 pub fn generate_ed25519_keypair() -> ([u8; 32], [u8; 32]) {
     let signing = SigningKey::generate(&mut OsRng);

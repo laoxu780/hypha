@@ -1,6 +1,6 @@
-use gpui::{div, prelude::*, Context, Div};
+use gpui::{div, prelude::*, px, Context, Div};
 use gpui_component::input::Input;
-use hypha_protocol::ControlRequest;
+use hypha_protocol::{AcceptRoutesMode, ControlRequest};
 
 use super::{main_window::MainWindow, widgets::*};
 use crate::{desktop::State, theme::Palette};
@@ -26,187 +26,328 @@ fn toggle_exit(current: bool) -> ControlRequest {
 impl MainWindow {
     pub fn routes(&self, state: &State, palette: Palette, cx: &mut Context<Self>) -> Div {
         let status = state.status.as_ref().unwrap();
-        let available = status.exit_nodes.clone();
         let selected = status.requested_exit().map(str::to_owned);
         let advertised = status.advertised_routes.clone();
         let input = self.routes.read(cx).value();
         let routes = parse_routes(&input);
-        let valid = routes.is_ok();
+        let dirty = routes.as_ref().map_or(true, |routes| *routes != advertised);
         let busy = self.app.read(cx).busy;
-        let app = self.app.clone();
         let accept = status.accept_routes;
         let advertise_exit = status.advertise_exit_node;
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(title("路由与出口"))
-            .child(
-                card(palette)
-                    .child(title("全局出口节点"))
-                    .children(status.exit_description().map(|text| muted(text, palette)))
-                    .children(
-                        available
-                            .is_empty()
-                            .then(|| muted("请在可转发公网流量的节点上启用出口通告。", palette)),
+        let choices = std::iter::once(None).chain(status.exit_nodes.iter().cloned().map(Some));
+        let exits = card(palette)
+            .child(title("全局出口节点"))
+            .children(choices.enumerate().map(|(i, node)| {
+                let active = match (&selected, &node) {
+                    (Some(target), Some(name)) => status.exit_target_matches(target, name),
+                    (None, None) => true,
+                    _ => false,
+                };
+                let peer = node
+                    .as_ref()
+                    .and_then(|name| status.peers.iter().find(|peer| &peer.name == name));
+                let text = node
+                    .clone()
+                    .unwrap_or_else(|| "直接上网（关闭出口）".into());
+                let app = self.app.clone();
+                let enabled = !busy
+                    && if node.is_some() {
+                        !active
+                    } else {
+                        status.can_close_exit()
+                    };
+                div()
+                    .id(("exit-choice", i))
+                    .role(gpui::Role::RadioButton)
+                    .aria_toggled(if active {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if active {
+                        palette.accent.opacity(0.4)
+                    } else {
+                        palette.border
+                    })
+                    .bg(if active {
+                        palette.selected
+                    } else {
+                        palette.subtle
+                    })
+                    .child(
+                        div()
+                            .text_color(if active {
+                                palette.accent
+                            } else {
+                                palette.quiet
+                            })
+                            .child(if active { "◉" } else { "○" }),
                     )
                     .child(
                         div()
-                            .flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(button(
-                                "exit-none",
-                                "关闭出口",
-                                palette,
-                                selected.is_none(),
-                                status.can_close_exit() && !busy,
-                                {
-                                    let app = app.clone();
-                                    move |_, _, cx| {
-                                        app.update(cx, |app, cx| {
-                                            app.change(
-                                                ControlRequest::SetExitNode { target: None },
-                                                cx,
-                                            )
-                                        })
-                                    }
-                                },
-                            ))
-                            .children(available.into_iter().enumerate().map(|(i, node)| {
-                                let app = app.clone();
-                                let active = selected.as_deref() == Some(&node);
-                                button(
-                                    ("exit-choice", i),
-                                    node.clone(),
-                                    palette,
-                                    active,
-                                    !busy,
-                                    move |_, _, cx| {
-                                        app.update(cx, |app, cx| {
-                                            app.change(
-                                                ControlRequest::SetExitNode {
-                                                    target: Some(node.clone()),
-                                                },
-                                                cx,
-                                            )
-                                        })
+                            .flex_1()
+                            .child(title(text))
+                            .children(peer.map(|peer| mono(peer.virtual_ip.to_string()))),
+                    )
+                    .children(peer.map(|peer| {
+                        if peer.direct_addr.is_some() {
+                            badge("直连", palette.success, palette)
+                        } else {
+                            badge("中继", palette.purple, palette)
+                        }
+                    }))
+                    .children(
+                        peer.and_then(|peer| peer.rtt_ms)
+                            .map(|ms| badge(format!("{ms} ms"), palette.success, palette)),
+                    )
+                    .when(enabled, |row| {
+                        row.cursor_pointer().on_click(move |_, _, cx| {
+                            app.update(cx, |app, cx| {
+                                app.change(
+                                    ControlRequest::SetExitNode {
+                                        target: node.clone(),
                                     },
+                                    cx,
                                 )
-                            })),
-                    ),
-            )
-            .child(
-                card(palette)
-                    .child(title("本机出口通告"))
+                            })
+                        })
+                    })
+            }))
+            .children(
+                status
+                    .exit_nodes
+                    .is_empty()
+                    .then(|| muted("请在可转发公网流量的节点上启用出口通告。", palette)),
+            );
+        let titlebar = |name, other: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(title(name))
+                .child(other)
+        };
+        let app = self.app.clone();
+        let advertise = card(palette)
+            .child(titlebar(
+                "将本机通告为出口节点",
+                switch(
+                    "advertise-exit",
+                    palette,
+                    advertise_exit,
+                    !busy,
+                    move |_, _, cx| {
+                        app.update(cx, |app, cx| app.change(toggle_exit(advertise_exit), cx));
+                    },
+                )
+                .aria_label("将本机通告为出口节点")
+                .into_any_element(),
+            ))
+            .child(muted("启用前请配置 IPv4 转发及公网出站 NAT。", palette));
+        let app = self.app.clone();
+        let remote = card(palette)
+            .child(titlebar(
+                "远端子网路由",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .child(muted(
-                        "启用前请配置 IPv4 转发及公网出站 NAT，并确认本机可访问公网。",
+                        if accept {
+                            "接收已开启"
+                        } else {
+                            "接收已关闭"
+                        },
                         palette,
                     ))
-                    .child(button(
-                        "advertise-exit",
-                        if advertise_exit {
-                            "关闭本机出口通告"
-                        } else {
-                            "将本机通告为出口"
-                        },
-                        palette,
-                        advertise_exit,
-                        !busy,
-                        {
-                            let app = app.clone();
-                            move |_, _, cx| {
-                                app.update(cx, |app, cx| {
-                                    app.change(toggle_exit(advertise_exit), cx)
-                                })
-                            }
-                        },
-                    )),
-            )
-            .child(
-                card(palette)
-                    .child(title("远端子网路由"))
-                    .child(muted(status.accept_routes_description(), palette))
-                    .child(button(
+                    .child(switch(
                         "accept-routes",
-                        if accept {
-                            "停止接收远端子网"
-                        } else {
-                            "接收远端子网"
-                        },
                         palette,
                         accept,
                         !busy,
-                        {
-                            let app = app.clone();
-                            move |_, _, cx| {
+                        move |_, _, cx| {
+                            app.update(cx, |app, cx| {
+                                app.change(ControlRequest::SetAcceptRoutes { enabled: !accept }, cx)
+                            });
+                        },
+                    ))
+                    .into_any_element(),
+            ))
+            .children(
+                matches!(
+                    status.accept_routes_mode,
+                    Some(AcceptRoutesMode::TunnelOnly | AcceptRoutesMode::Unavailable)
+                )
+                .then(|| {
+                    callout(
+                        status.accept_routes_description(),
+                        palette.warning_text,
+                        palette.warning_soft,
+                    )
+                }),
+            )
+            .children(status.subnet_routes.iter().enumerate().map(|(i, route)| {
+                let cidr = route.cidr.clone();
+                let app = self.app.clone();
+                let via = if route.direct {
+                    "直连".into()
+                } else {
+                    let relay = state
+                        .mesh
+                        .as_ref()
+                        .and_then(|mesh| {
+                            mesh.subnet_routes.iter().find(|subnet| {
+                                subnet.cidr == route.cidr && subnet.gateway_ip == route.gateway_ip
+                            })
+                        })
+                        .and_then(|subnet| {
+                            subnet
+                                .path
+                                .iter()
+                                .find(|name| name.as_str() != status.self_name)
+                        })
+                        .map(String::as_str)
+                        .unwrap_or(&route.gateway_name);
+                    format!("经 {relay}")
+                };
+                div()
+                    .id(("subnet-row", i))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(8.))
+                    .bg(palette.subtle)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        app.update(cx, |app, cx| app.copy(cidr.clone(), false, cx))
+                    })
+                    .child(
+                        div()
+                            .child(copy_chip(
+                                ("subnet-cidr", i),
+                                route.cidr.clone(),
+                                self.app.clone(),
+                                palette,
+                                false,
+                                cx,
+                            ))
+                            .child(muted(
+                                format!("经由 {} · {}", route.gateway_name, route.gateway_ip),
+                                palette,
+                            )),
+                    )
+                    .child(badge(
+                        format!("{via} · {} ms", route.rtt_ms),
+                        if route.direct {
+                            palette.success
+                        } else {
+                            palette.purple
+                        },
+                        palette,
+                    ))
+            }));
+        let app = self.app.clone();
+        let local = card(palette)
+            .child(titlebar(
+                "本机通告子网",
+                badge(
+                    if advertised.is_empty() {
+                        "未配置".into()
+                    } else {
+                        format!("已通告 {} 条", advertised.len())
+                    },
+                    palette.accent,
+                    palette,
+                )
+                .into_any_element(),
+            ))
+            .child(
+                div()
+                    .rounded(px(8.))
+                    .when(routes.is_err(), |field| {
+                        field.border_1().border_color(palette.danger)
+                    })
+                    .child(Input::new(&self.routes)),
+            )
+            .children(
+                routes
+                    .as_ref()
+                    .err()
+                    .map(|error| div().text_color(palette.danger).child(error.to_string())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button(
+                        "save-routes",
+                        "保存通告",
+                        palette,
+                        true,
+                        !busy && dirty && routes.is_ok(),
+                        move |_, _, cx| {
+                            if let Ok(routes) = &routes {
                                 app.update(cx, |app, cx| {
                                     app.change(
-                                        ControlRequest::SetAcceptRoutes { enabled: !accept },
+                                        ControlRequest::SetAdvertiseRoutes {
+                                            routes: routes.clone(),
+                                        },
                                         cx,
                                     )
-                                })
+                                });
                             }
                         },
                     ))
-                    .children(status.subnet_routes.iter().map(|route| {
-                        mono(format!(
-                            "{}  ·  {} ({})  ·  {} ms",
-                            route.cidr, route.gateway_name, route.gateway_ip, route.rtt_ms
-                        ))
+                    .children(dirty.then(|| {
+                        action(
+                            "reset-routes",
+                            "取消修改",
+                            palette,
+                            ButtonStyle::Ghost,
+                            !busy,
+                            cx.listener(move |view, _, window, cx| {
+                                view.routes.update(cx, |field, cx| {
+                                    field.set_value(advertised.join(", "), window, cx)
+                                });
+                            }),
+                        )
                     })),
-            )
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
             .child(
-                card(palette)
-                    .child(title("本机通告子网"))
-                    .children(
-                        (!advertised.is_empty())
-                            .then(|| muted(format!("已通告 {}", advertised.join(", ")), palette)),
-                    )
-                    .child(Input::new(&self.routes))
-                    .children(
-                        routes
-                            .as_ref()
-                            .err()
-                            .map(|error| div().text_color(palette.danger).child(error.to_string())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(button(
-                                "save-routes",
-                                "保存通告",
-                                palette,
-                                true,
-                                !busy && valid,
-                                move |_, _, cx| {
-                                    if let Ok(routes) = &routes {
-                                        app.update(cx, |app, cx| {
-                                            app.change(
-                                                ControlRequest::SetAdvertiseRoutes {
-                                                    routes: routes.clone(),
-                                                },
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(button(
-                                "reset-routes",
-                                "取消修改",
-                                palette,
-                                false,
-                                true,
-                                cx.listener(move |view, _, window, cx| {
-                                    view.routes.update(cx, |field, cx| {
-                                        field.set_value(advertised.join(", "), window, cx)
-                                    });
-                                }),
-                            )),
-                    ),
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(heading("路由与出口"))
+                    .child(badge(
+                        selected.map_or("当前：直接上网".into(), |node| {
+                            format!("当前出口：{}", status.exit_target_name(&node))
+                        }),
+                        if status.requested_exit().is_some() {
+                            palette.purple
+                        } else {
+                            palette.accent
+                        },
+                        palette,
+                    )),
             )
+            .child(exits)
+            .child(advertise)
+            .child(remote)
+            .child(local)
     }
 }
 

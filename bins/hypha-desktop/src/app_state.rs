@@ -5,7 +5,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, AnyWindowHandle, App, Context};
 use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState};
-use tray_icon::{menu::MenuEvent, TrayIconEvent};
+#[cfg(not(target_os = "macos"))]
+use tray_icon::menu::MenuEvent;
+#[cfg(not(target_os = "linux"))]
+use tray_icon::TrayIconEvent;
 
 use crate::desktop::{self, Paths, Preferences, SetupInput, State, UpdateState};
 use crate::platform;
@@ -19,9 +22,11 @@ pub struct Toast {
 }
 
 pub enum TrayEvent {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     Menu(MenuEvent),
     Open,
+    #[cfg(not(target_os = "linux"))]
+    Popover(platform::TrayAnchor),
     #[cfg(target_os = "linux")]
     Action(TrayAction),
 }
@@ -41,24 +46,32 @@ pub struct AppState {
     pub update: UpdateState,
     pub autostart: bool,
     pub toast: Option<Toast>,
+    pub copied: Option<String>,
     pub setup_progress: Option<u8>,
     pub setup_result: Option<desktop::Status>,
     pub setup_error: Option<String>,
-    pub did_install_service: bool,
     pub busy: bool,
     pub main: Option<AnyWindowHandle>,
     pub setup: Option<AnyWindowHandle>,
+    #[cfg(not(target_os = "linux"))]
+    pub popover: Option<AnyWindowHandle>,
+    #[cfg(not(target_os = "linux"))]
+    pub popover_opening: bool,
+    #[cfg(not(target_os = "linux"))]
+    pub popover_closed_at: Option<Instant>,
     pub main_opening: bool,
     pub setup_opening: bool,
     pub page: Page,
     pub invite: bool,
     pub settings_logs: bool,
+    pub jump_to_logs: bool,
     runtime: tokio::runtime::Runtime,
     #[cfg(not(target_os = "linux"))]
     tray: Option<Tray>,
     #[cfg(target_os = "linux")]
     tray: async_channel::Sender<TrayRefresh>,
     toast_id: u64,
+    copy_id: u64,
     generation: u64,
     dns_probe: Option<(Option<std::net::SocketAddr>, u32, Instant, Option<String>)>,
     next_update: Instant,
@@ -66,34 +79,44 @@ pub struct AppState {
 
 pub fn start(cx: &mut App, paths: Paths, runtime: tokio::runtime::Runtime, show: bool) {
     let (send, events) = async_channel::unbounded();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
         let menu = send.clone();
         MenuEvent::set_event_handler(Some(move |event| {
             let _ = menu.try_send(TrayEvent::Menu(event));
         }));
     }
-    let icon_events = send.clone();
-    TrayIconEvent::set_event_handler(Some(move |event| {
-        if matches!(
-            event,
-            TrayIconEvent::DoubleClick {
-                button: tray_icon::MouseButton::Left,
-                ..
-            }
-        ) || (cfg!(target_os = "macos")
-            && matches!(
-                event,
+    #[cfg(not(target_os = "linux"))]
+    {
+        let icon_events = send.clone();
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            let action = match event {
                 TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
+                    button,
                     button_state: tray_icon::MouseButtonState::Up,
+                    rect,
                     ..
+                } if button == tray_icon::MouseButton::Left
+                    || (cfg!(target_os = "macos") && button == tray_icon::MouseButton::Right) =>
+                {
+                    #[cfg(target_os = "macos")]
+                    let rect = {
+                        if button == tray_icon::MouseButton::Right {
+                            platform::clear_tray_highlight();
+                        }
+                        platform::tray_anchor(rect)
+                    };
+                    TrayEvent::Popover(rect)
                 }
-            ))
-        {
-            let _ = icon_events.try_send(TrayEvent::Open);
-        }
-    }));
+                TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                } => TrayEvent::Open,
+                _ => return,
+            };
+            let _ = icon_events.try_send(action);
+        }));
+    }
 
     #[cfg(not(target_os = "linux"))]
     let tray = Tray::new()
@@ -138,20 +161,7 @@ pub fn start(cx: &mut App, paths: Paths, runtime: tokio::runtime::Runtime, show:
     };
 
     let state = cx.new(|_| AppState::new(paths, runtime, tray, platform::is_autostart_enabled()));
-    let window_state = state.clone();
-    cx.on_window_closed(move |cx, id| {
-        window_state.update(cx, |state, cx| {
-            if state.main.is_some_and(|window| window.window_id() == id) {
-                state.main = None;
-                state.invite = false;
-            }
-            if state.setup.is_some_and(|window| window.window_id() == id) {
-                state.setup = None;
-            }
-            cx.notify();
-        });
-    })
-    .detach();
+    observe_window_closes(&state, cx);
     let actions = state.clone();
     cx.spawn(async move |cx| {
         while let Ok(event) = events.recv().await {
@@ -162,6 +172,31 @@ pub fn start(cx: &mut App, paths: Paths, runtime: tokio::runtime::Runtime, show:
     #[cfg(not(target_os = "linux"))]
     let show = show || state.read(cx).tray.is_none();
     state.update(cx, |state, cx| state.poll_loop(show, cx));
+}
+
+fn observe_window_closes(state: &gpui::Entity<AppState>, cx: &mut App) {
+    let state = state.downgrade();
+    cx.on_window_closed(move |cx, id| {
+        let state = state.clone();
+        // GPUI can report the close synchronously while a tray action is updating AppState.
+        cx.defer(move |cx| {
+            let _ = state.update(cx, |state, cx| {
+                if state.main.is_some_and(|window| window.window_id() == id) {
+                    state.main = None;
+                    state.invite = false;
+                }
+                if state.setup.is_some_and(|window| window.window_id() == id) {
+                    state.setup = None;
+                }
+                #[cfg(not(target_os = "linux"))]
+                if state.popover.is_some_and(|window| window.window_id() == id) {
+                    state.popover = None;
+                }
+                cx.notify();
+            });
+        });
+    })
+    .detach();
 }
 
 fn poll_interval(visible: bool) -> Duration {
@@ -188,20 +223,28 @@ impl AppState {
             update: UpdateState::default(),
             autostart,
             toast: None,
+            copied: None,
             setup_progress: None,
             setup_result: None,
             setup_error: None,
-            did_install_service: false,
             busy: false,
             main: None,
             setup: None,
+            #[cfg(not(target_os = "linux"))]
+            popover: None,
+            #[cfg(not(target_os = "linux"))]
+            popover_opening: false,
+            #[cfg(not(target_os = "linux"))]
+            popover_closed_at: None,
             main_opening: false,
             setup_opening: false,
             page: Page::Devices,
             invite: false,
             settings_logs: false,
+            jump_to_logs: false,
             generation: 0,
             toast_id: 0,
+            copy_id: 0,
             dns_probe: None,
             next_update: Instant::now(),
         }
@@ -222,12 +265,21 @@ impl AppState {
 
     fn tray_event(&mut self, event: TrayEvent, cx: &mut Context<Self>) {
         let action = match event {
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
             TrayEvent::Menu(event) => self.tray.as_ref().and_then(|tray| tray.action(&event.id)),
             TrayEvent::Open => Some(TrayAction::Open),
+            #[cfg(not(target_os = "linux"))]
+            TrayEvent::Popover(anchor) => {
+                views::toggle_popover(anchor, cx);
+                return;
+            }
             #[cfg(target_os = "linux")]
             TrayEvent::Action(action) => Some(action),
         };
+        self.dispatch_tray(action, cx);
+    }
+
+    pub fn dispatch_tray(&mut self, action: Option<TrayAction>, cx: &mut Context<Self>) {
         match action {
             Some(TrayAction::Open) => views::open(cx, WindowKind::Main),
             Some(TrayAction::Repair) => {
@@ -236,6 +288,7 @@ impl AppState {
             }
             Some(TrayAction::Setup) => views::open(cx, WindowKind::Setup { switching: false }),
             Some(TrayAction::Copy(text)) => self.copy(text, true, cx),
+            #[cfg(not(target_os = "macos"))]
             Some(TrayAction::Invite) => {
                 self.page = Page::Devices;
                 self.invite = true;
@@ -250,12 +303,16 @@ impl AppState {
                 );
             }
             Some(TrayAction::Change(request)) => self.change(request, cx),
+            #[cfg(not(target_os = "macos"))]
             Some(TrayAction::CheckUpdate) => self.check_update(true, cx),
             Some(TrayAction::OpenUpdate) => {
                 self.page = Page::Settings;
                 views::open(cx, WindowKind::Main);
             }
-            Some(TrayAction::Quit) => cx.quit(),
+            Some(TrayAction::Quit) => {
+                platform::notify("Hypha", "托盘已退出，后台连接会继续运行");
+                cx.quit();
+            }
             None => {}
         }
     }
@@ -284,11 +341,12 @@ impl AppState {
             error,
         });
         cx.notify();
+        if error {
+            return;
+        }
         let timer = cx.background_executor().clone();
         cx.spawn(async move |state, cx| {
-            timer
-                .timer(Duration::from_secs(if error { 9 } else { 4 }))
-                .await;
+            timer.timer(Duration::from_millis(2600)).await;
             let _ = state.update(cx, |state, cx| {
                 state.dismiss_toast(id, cx);
             });
@@ -304,11 +362,35 @@ impl AppState {
     }
 
     pub fn copy(&mut self, text: String, notify: bool, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.copy_with_message(text, notify, "已复制到剪贴板", cx);
+    }
+
+    pub fn copy_with_message(
+        &mut self,
+        text: String,
+        notify: bool,
+        message: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+        self.copied = Some(text);
+        self.copy_id = self.copy_id.wrapping_add(1);
+        let id = self.copy_id;
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |state, cx| {
+            timer.timer(Duration::from_millis(900)).await;
+            let _ = state.update(cx, |state, cx| {
+                if state.copy_id == id {
+                    state.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         if notify {
-            platform::notify("Hypha", "已复制到剪贴板");
+            platform::notify("Hypha", message);
         }
-        self.toast("已复制到剪贴板", false, cx);
+        self.toast(message, false, cx);
     }
 
     pub fn preferences(&mut self, update: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
@@ -323,6 +405,14 @@ impl AppState {
         }
     }
 
+    fn panel_visible(&self) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        if self.popover.is_some() {
+            return true;
+        }
+        self.main.is_some() || self.setup.is_some()
+    }
+
     fn poll_loop(&mut self, mut open: bool, cx: &mut Context<Self>) {
         let timer = cx.background_executor().clone();
         cx.spawn(async move |entity, cx| loop {
@@ -331,7 +421,7 @@ impl AppState {
                     (
                         state.runtime.handle().clone(),
                         state.paths.clone(),
-                        state.main.is_some() || state.setup.is_some() || open,
+                        state.panel_visible() || open,
                         state.generation,
                         state.dns_probe.clone(),
                         state.busy,
@@ -409,14 +499,19 @@ impl AppState {
                     });
                 }
             }
-            let Ok(visible) =
-                entity.update(cx, |state, _| state.main.is_some() || state.setup.is_some())
-            else {
+            let Ok(visible) = entity.update(cx, |state, _| state.panel_visible()) else {
                 break;
             };
             timer.timer(poll_interval(visible)).await;
         })
         .detach();
+    }
+
+    pub fn spawn_background<T: Send + 'static>(
+        &self,
+        job: impl Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        self.runtime.spawn(job)
     }
 
     pub fn control(
@@ -519,7 +614,6 @@ impl AppState {
                         match result {
                             Ok(status) => {
                                 state.setup_result = Some(status);
-                                state.did_install_service = true;
                                 state.preferences(|p| p.offered_setup = true, cx);
                                 state.toast("后台服务已就绪", false, cx);
                             }
@@ -591,7 +685,9 @@ impl AppState {
                         state.update.error =
                             Some(desktop::localize_update_error(&error, "更新检查失败"));
                         if manual {
-                            state.toast(format!("更新检查失败 · {error:#}"), true, cx);
+                            if let Some(message) = state.update.error.clone() {
+                                state.toast(message, true, cx);
+                            }
                         }
                     }
                 }
@@ -814,6 +910,30 @@ mod tests {
         assert!(preferences.theme.dark(WindowAppearance::Light));
         assert!(!ThemeMode::Light.dark(WindowAppearance::Dark));
         assert!(ThemeMode::System.dark(WindowAppearance::Dark));
+    }
+
+    #[gpui::test]
+    fn closing_a_window_during_tray_state_update_clears_the_handle(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let state = cx.new(|_| {
+            AppState::for_tests(Paths {
+                config: temp.path().join("node.toml"),
+                explicit_socket: None,
+            })
+        });
+        cx.update(|cx| observe_window_closes(&state, cx));
+        let window = cx.add_empty_window();
+        let handle = window.update(|window, _| window.window_handle());
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.main = Some(handle);
+                state.invite = true;
+                handle
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+            });
+        });
+        assert!(cx.read(|cx| state.read(cx).main.is_none() && !state.read(cx).invite));
     }
 
     #[test]

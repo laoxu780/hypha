@@ -9,11 +9,11 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use hypha_crypto::SessionManager;
 use hypha_nat::{discover_local_endpoints, is_stun_packet, HolePuncher};
 use hypha_protocol::{
-    ControlRequest, ControlResponse, InviteToken, MsgType, NodeId, NodeReadiness, Packet,
-    PacketHeader, PeerStatusInfo, PingResult, PunchCoordPayload, RemotePingReqPayload,
+    ControlRequest, ControlResponse, GossipMessage, InviteToken, MsgType, NodeId, NodeReadiness,
+    Packet, PacketHeader, PeerStatusInfo, PingResult, PunchCoordPayload, RemotePingReqPayload,
     RevocationList, RouteInfo, SignedAclPolicy, SubnetRouteStatusInfo,
 };
-use hypha_router::{parse_ipv4_cidr, CrlRejection, MeshRouter};
+use hypha_router::{parse_ipv4_cidr, MeshRouter};
 use hypha_transport::Transport;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{oneshot, watch, Mutex, RwLock};
@@ -28,6 +28,7 @@ use crate::controlplane::{
     maintenance_gossip_and_punch, maintenance_ping_and_prune, refresh_local_interfaces,
     send_stun_probes,
 };
+use crate::crl;
 use crate::dataplane::{
     forward_multihop_packet, handle_data_packet, handle_handshake_init, handle_handshake_resp,
     handle_outbound_tun_packet, handle_session_reset,
@@ -153,6 +154,9 @@ impl HyphaNode {
         }
 
         let mut router = MeshRouter::new(cert.clone(), ca_pub, ed25519_secret, initial_endpoints);
+        if let Some(path) = crl::store_path(options.config_path.as_ref(), &ca_pub) {
+            crl::load(&path, &mut router);
+        }
         let mut config = config;
         let had_default = config
             .advertise_routes
@@ -600,18 +604,34 @@ impl HyphaNodeHandle {
     }
 
     async fn apply_crl_checked(&self, crl: RevocationList) -> Result<()> {
-        {
+        let (local_id, links) = {
             let mut ctrl = self.shared.control.write().await;
-            ctrl.router
-                .ingest_crl_checked(crl)
-                .map_err(|error| match error {
-                    CrlRejection::Signature => anyhow!("CRL signature verification failed"),
-                    CrlRejection::Stale { current_seq } => {
-                        anyhow!("stale CRL sequence: must exceed {current_seq}")
-                    }
-                })?;
-        }
+            let ca_pub = ctrl.ca_pub;
+            let path = crl::store_path(ctrl.config_path.as_ref(), &ca_pub);
+            crl::apply(&mut ctrl.router, &ca_pub, path.as_deref(), crl.clone())?;
+            let links = ctrl
+                .router
+                .direct_links()
+                .iter()
+                .map(|(&id, link)| (id, link.addr))
+                .collect::<Vec<_>>();
+            (ctrl.router.local_id(), links)
+        };
         self.shared.sync_fast_routes().await;
+        let message = GossipMessage {
+            advertisements: Vec::new(),
+            crl: Some(crl),
+            subnets: Vec::new(),
+        };
+        if let Ok(payload) = bincode::serialize(&message) {
+            for (peer, addr) in links {
+                let packet = Packet::new(
+                    PacketHeader::new(MsgType::Gossip, local_id, peer, 0),
+                    payload.clone(),
+                );
+                let _ = self.transport.send_to(&packet.encode(), addr).await;
+            }
+        }
         Ok(())
     }
 
@@ -1349,6 +1369,7 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
                 },
             }
         }
+        ControlRequest::AclDetail => handle.shared.acl.detail(),
         ControlRequest::AclStatus => {
             let st = handle.acl_status();
             ControlResponse::AclStatus {

@@ -1,10 +1,12 @@
-use base64::{engine::general_purpose::STANDARD, Engine};
 use hypha_node::{HyphaNode, NodeConfig, NodeOptions, DEFAULT_CIDR};
-use hypha_protocol::{ControlRequest, ControlResponse, RevocationList};
+use hypha_protocol::{
+    AclAction, AclMode, AclPolicy, AclRule, ControlRequest, ControlResponse, RevocationList,
+    SignedAclPolicy,
+};
 use hypha_transport::{NatBehavior, SimNetwork};
 
 #[tokio::test]
-async fn local_management_applies_signed_crl_and_persists_valid_advertisements() {
+async fn local_management_round_trips_acl_and_persists_crl_and_advertisements() {
     let temporary = tempfile::tempdir().unwrap();
     let config_path = temporary.path().join("node.toml");
     let socket_path = temporary.path().join("hypha.sock");
@@ -44,6 +46,35 @@ async fn local_management_applies_signed_crl_and_persists_valid_advertisements()
                 .unwrap()
         }
     };
+
+    assert!(matches!(request(ControlRequest::AclDetail).await,
+        ControlResponse::AclDetail { seq: None, mode: None, policy: None, stats } if stats.rule_count == 0));
+    let mut signed = SignedAclPolicy {
+        seq: 7,
+        issued_at: 0,
+        mode: AclMode::Audit,
+        policy: AclPolicy {
+            default_action: AclAction::Deny,
+            groups: [("admin".into(), vec!["seed".into()])].into(),
+            rules: vec![AclRule {
+                action: AclAction::Allow,
+                src: vec!["group:admin".into()],
+                dst: vec!["*:*".into()],
+            }],
+        },
+        ca_signature: Vec::new(),
+    };
+    hypha_crypto::sign_acl_policy(&config.ca_secret().unwrap().unwrap(), &mut signed);
+    assert!(matches!(
+        request(ControlRequest::ApplyAcl {
+            policy_b64: signed.encode_b64().unwrap()
+        })
+        .await,
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(request(ControlRequest::AclDetail).await,
+        ControlResponse::AclDetail { seq: Some(7), mode: Some(AclMode::Audit), policy: Some(policy), stats }
+        if policy == signed.policy && stats.seq == Some(7) && stats.rule_count == 1));
 
     let before = std::fs::read(&config_path).unwrap();
     let reply = request(ControlRequest::SetAdvertiseRoutes {
@@ -90,7 +121,7 @@ async fn local_management_applies_signed_crl_and_persists_valid_advertisements()
     };
     let apply = |crl: &RevocationList| {
         request(ControlRequest::ApplyCrl {
-            crl_b64: STANDARD.encode(bincode::serialize(crl).unwrap()),
+            crl_b64: crl.encode_b64().unwrap(),
         })
     };
     assert!(
@@ -105,6 +136,38 @@ async fn local_management_applies_signed_crl_and_persists_valid_advertisements()
         matches!(request(ControlRequest::CrlStatus).await, ControlResponse::CrlStatus { seq: 42, revoked_ids } if revoked_ids == ["000000a1", "000000b2"])
     );
 
+    let mut incomplete = crl.clone();
+    incomplete.seq += 1;
+    incomplete.revoked_ids = vec![0xc3];
+    hypha_crypto::sign_crl(&config.ca_secret().unwrap().unwrap(), &mut incomplete);
+    assert!(
+        matches!(apply(&incomplete).await, ControlResponse::Error { message } if message.contains("previously revoked node IDs"))
+    );
+
+    crl.seq += 1;
+    crl.revoked_ids.push(0xc3);
+    hypha_crypto::sign_crl(&config.ca_secret().unwrap().unwrap(), &mut crl);
+    assert!(matches!(apply(&crl).await, ControlResponse::Ok { .. }));
+
     node.shutdown();
     node.wait_stopped().await.unwrap();
+    let network = SimNetwork::new();
+    let restarted = HyphaNode::new(
+        NodeConfig::load(&config_path).unwrap(),
+        network.add_node(address, NatBehavior::Public),
+        None,
+        NodeOptions {
+            config_path: Some(config_path),
+            ..NodeOptions::fast_for_tests()
+        },
+    )
+    .unwrap()
+    .spawn()
+    .await
+    .unwrap();
+    assert!(
+        matches!(request(ControlRequest::CrlStatus).await, ControlResponse::CrlStatus { seq: 43, revoked_ids } if revoked_ids == ["000000a1", "000000b2", "000000c3"])
+    );
+    restarted.shutdown();
+    restarted.wait_stopped().await.unwrap();
 }

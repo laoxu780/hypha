@@ -108,7 +108,7 @@ pub(crate) fn commit_using(
             .is_none_or(|seq| seq == manifest.release_seq),
         "the staged release changed after confirmation; download it again"
     );
-    match manifest.eligibility(
+    match manifest.install_eligibility(
         options.current_version,
         journal::last_sequence(options.state_dir)?,
         options.channel,

@@ -1,0 +1,1435 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hypha Desktop v0.2.0 — 最终定稿全功能交互原型</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background, transparent);
+    color: var(--foreground, #0f172a);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Prototype switcher strip */
+  .proto-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 12px; padding: 8px 10px; border-radius: var(--radius, 10px);
+    background: var(--muted, #f1f5f9); border: 1px solid var(--border, #e2e8f0);
+    font-size: 12px; color: var(--muted-foreground, #475569);
+  }
+  .proto-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .proto-btn {
+    border: 1px solid var(--border, #cbd5e1); background: var(--card, #ffffff); color: var(--foreground, #0f172a);
+    padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer;
+    transition: background .14s, color .14s;
+  }
+  .proto-btn:hover { background: var(--accent, #e2e8f0); color: var(--accent-foreground, #0f172a); }
+  .proto-btn.active { background: var(--primary, #0d9488); color: var(--primary-foreground, #ffffff); border-color: transparent; }
+
+  /* Scoped Hypha Desktop Design Tokens (Exact Light / Dark Reference) */
+  .hypha-scope {
+    --h-window-bg: #f6f8fa;
+    --h-sidebar-bg: #eef2f6;
+    --h-card-bg: #ffffff;
+    --h-card-subtle: #f8fafc;
+    --h-border: rgba(15, 23, 42, 0.09);
+    --h-border-strong: rgba(15, 23, 42, 0.16);
+    --h-text: #0f172a;
+    --h-text-2: #475569;
+    --h-text-3: #64748b;
+    --h-brand: #0d9488;
+    --h-brand-hover: #0f766e;
+    --h-brand-soft: rgba(13, 148, 136, 0.11);
+    --h-brand-text: #0f766e;
+    --h-nav-hover: rgba(15, 23, 42, 0.045);
+    --h-nav-active: #ffffff;
+    --h-nav-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.05);
+    --h-ok: #10b981;
+    --h-ok-soft: rgba(16, 185, 129, 0.12);
+    --h-ok-text: #047857;
+    --h-warn: #d97706;
+    --h-warn-soft: rgba(245, 158, 11, 0.12);
+    --h-warn-border: rgba(245, 158, 11, 0.28);
+    --h-warn-text: #92400e;
+    --h-purple: #7c3aed;
+    --h-purple-soft: rgba(124, 58, 237, 0.11);
+    --h-danger: #e11d48;
+    --h-danger-soft: rgba(225, 29, 72, 0.10);
+    --h-danger-border: rgba(225, 29, 72, 0.28);
+    --h-input-bg: #ffffff;
+    --h-toggle-off: #cbd5e1;
+    --h-log-bg: #0f172a;
+    --h-log-text: #e2e8f0;
+    --h-shadow: 0 18px 48px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.09);
+    --h-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --h-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--h-text); font-size: 13px; line-height: 1.45;
+  }
+  .hypha-scope.dark {
+    --h-window-bg: #11161d;
+    --h-sidebar-bg: #161c24;
+    --h-card-bg: #1b222c;
+    --h-card-subtle: #151b23;
+    --h-border: rgba(248, 250, 252, 0.08);
+    --h-border-strong: rgba(248, 250, 252, 0.15);
+    --h-text: #f1f5f9;
+    --h-text-2: #94a3b8;
+    --h-text-3: #64748b;
+    --h-brand: #14b8a6;
+    --h-brand-hover: #2dd4bf;
+    --h-brand-soft: rgba(20, 184, 166, 0.16);
+    --h-brand-text: #5eead4;
+    --h-nav-hover: rgba(248, 250, 252, 0.05);
+    --h-nav-active: rgba(248, 250, 252, 0.09);
+    --h-nav-active-shadow: inset 0 0 0 1px rgba(248, 250, 252, 0.08);
+    --h-ok: #34d399;
+    --h-ok-soft: rgba(52, 211, 153, 0.15);
+    --h-ok-text: #6ee7b7;
+    --h-warn: #f59e0b;
+    --h-warn-soft: rgba(245, 158, 11, 0.14);
+    --h-warn-border: rgba(245, 158, 11, 0.30);
+    --h-warn-text: #fcd34d;
+    --h-purple: #a78bfa;
+    --h-purple-soft: rgba(167, 139, 250, 0.16);
+    --h-danger: #fb7185;
+    --h-danger-soft: rgba(251, 113, 133, 0.14);
+    --h-danger-border: rgba(251, 113, 133, 0.30);
+    --h-input-bg: #121820;
+    --h-toggle-off: #334155;
+    --h-log-bg: #0b0f14;
+    --h-log-text: #cbd5e1;
+    --h-shadow: 0 22px 54px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.09);
+    --h-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  }
+
+  .stage-view { display: none; }
+  .stage-view.active { display: block; }
+
+  /* ================= MAIN WINDOW ================= */
+  .hypha-app {
+    position: relative; display: grid; grid-template-columns: 224px minmax(0, 1fr);
+    min-height: 720px; border-radius: 14px; overflow: hidden;
+    background: var(--h-window-bg); box-shadow: var(--h-shadow);
+  }
+
+  .h-sidebar {
+    display: flex; flex-direction: column; background: var(--h-sidebar-bg);
+    border-right: 1px solid var(--h-border); padding: 14px 12px 12px; user-select: none;
+  }
+  .h-traffic { display: flex; gap: 8px; padding: 2px 4px 16px; }
+  .h-dot-mac { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 0.5px rgba(0,0,0,0.18); }
+  .h-dot-mac.r { background: #ff5f57; } .h-dot-mac.y { background: #febc2e; } .h-dot-mac.g { background: #28c840; }
+
+  .h-brand { display: flex; align-items: center; gap: 10px; padding: 0 6px 16px; }
+  .h-logo {
+    width: 30px; height: 30px; border-radius: 8px; background: linear-gradient(135deg, #0d9488, #0f766e);
+    display: grid; place-items: center; color: #fff; box-shadow: 0 2px 8px rgba(13, 148, 136, 0.30); flex-shrink: 0;
+  }
+  .h-brand-name { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.15; }
+  .h-brand-net { font-size: 11px; color: var(--h-text-3); margin-top: 1px; font-family: var(--h-mono); }
+
+  .h-nav { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+  .h-nav-item {
+    display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px;
+    border: none; border-radius: 8px; background: transparent; color: var(--h-text-2);
+    font-size: 13px; font-weight: 500; cursor: pointer; text-align: left;
+  }
+  .h-nav-item[hidden] { display: none; }
+  .h-nav-item:hover { background: var(--h-nav-hover); color: var(--h-text); }
+  .h-nav-item.active { background: var(--h-nav-active); color: var(--h-text); font-weight: 600; box-shadow: var(--h-nav-active-shadow); }
+  .h-nav-item.active svg { color: var(--h-brand); }
+  .h-nav-item svg { width: 16px; height: 16px; flex-shrink: 0; opacity: 0.85; }
+  .h-nav-pill {
+    margin-left: auto; font-size: 11px; font-weight: 600; padding: 1px 6px;
+    border-radius: 999px; background: var(--h-border); color: var(--h-text-2); font-variant-numeric: tabular-nums;
+  }
+  .h-nav-item.active .h-nav-pill { background: var(--h-brand-soft); color: var(--h-brand-text); }
+  .h-update-dot { margin-left: auto; width: 7px; height: 7px; border-radius: 50%; background: var(--h-brand); box-shadow: 0 0 0 3px var(--h-brand-soft); }
+
+  .h-status-card {
+    margin-top: 12px; padding: 12px; border-radius: 10px;
+    background: var(--h-card-bg); border: 1px solid var(--h-border); box-shadow: var(--h-card-shadow);
+  }
+  .h-status-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 10px; }
+  .h-host-line { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .h-live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--h-ok); box-shadow: 0 0 0 3px var(--h-ok-soft); flex-shrink: 0; display: inline-block; }
+  .h-live-dot.paused { background: var(--h-warn); box-shadow: 0 0 0 3px var(--h-warn-soft); }
+  .h-host-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .h-state-tag { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--h-ok-soft); color: var(--h-ok-text); flex-shrink: 0; }
+  .h-state-tag.paused { background: var(--h-warn-soft); color: var(--h-warn-text); }
+  .h-rates {
+    display: flex; flex-direction: column; gap: 3px; padding: 8px 9px; border-radius: 7px;
+    background: var(--h-card-subtle); border: 1px solid var(--h-border); margin-bottom: 10px;
+    font-family: var(--h-mono); font-size: 11.5px; font-variant-numeric: tabular-nums;
+  }
+  .h-rate-row { display: flex; align-items: center; justify-content: space-between; color: var(--h-text-2); }
+  .h-rate-arrow.dn { color: var(--h-brand); font-weight: 700; }
+  .h-rate-arrow.up { color: var(--h-purple); font-weight: 700; }
+  .h-rate-val { color: var(--h-text); font-weight: 500; }
+  .h-pause-btn {
+    width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 6px 10px; border-radius: 7px; border: 1px solid var(--h-border-strong);
+    background: var(--h-card-bg); color: var(--h-text); font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .h-pause-btn:hover { background: var(--h-card-subtle); }
+  .h-pause-btn.resume { background: var(--h-brand); border-color: transparent; color: #fff; }
+  .h-version-foot {
+    margin-top: 8px; padding: 0 4px; display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; color: var(--h-text-3); font-family: var(--h-mono);
+  }
+  .h-foot-ip {
+    border: none; background: transparent; color: var(--h-text-2); font-family: inherit; font-size: inherit;
+    cursor: pointer; padding: 1px 4px; border-radius: 4px;
+  }
+  .h-foot-ip:hover { background: var(--h-brand-soft); color: var(--h-brand-text); }
+
+  /* Main Area */
+  .h-main { display: flex; flex-direction: column; min-width: 0; background: var(--h-window-bg); padding: 20px 24px 24px; position: relative; gap: 12px; }
+  .h-exit-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    max-width: 800px; width: 100%; padding: 8px 12px; border-radius: 9px;
+    background: var(--h-purple-soft); border: 1px solid rgba(124, 58, 237, 0.22);
+    color: var(--h-purple); font-size: 12px; font-weight: 600;
+  }
+  .h-exit-strip[hidden] { display: none; }
+  .h-page { display: none; flex-direction: column; gap: 14px; max-width: 800px; width: 100%; }
+  .h-page.active { display: flex; }
+  .h-page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .h-page-head h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+  .h-page-sub { margin: 3px 0 0; font-size: 12.5px; color: var(--h-text-2); }
+
+  /* Cards & Standard Controls */
+  .h-card { background: var(--h-card-bg); border: 1px solid var(--h-border); border-radius: 12px; padding: 15px 17px; box-shadow: var(--h-card-shadow); }
+  .h-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+  .h-card-title { margin: 0; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 7px; }
+  .h-card-desc { margin: 0; font-size: 12.5px; color: var(--h-text-2); }
+
+  .h-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    padding: 6px 12px; border-radius: 8px; border: 1px solid var(--h-border-strong);
+    background: var(--h-card-bg); color: var(--h-text); font-size: 12.5px; font-weight: 500;
+    cursor: pointer; white-space: nowrap; transition: background .12s, opacity .12s;
+  }
+  .h-btn:hover:not(:disabled) { background: var(--h-card-subtle); }
+  .h-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .h-btn.primary { background: var(--h-brand); border-color: transparent; color: #fff; font-weight: 600; }
+  .h-btn.primary:hover:not(:disabled) { background: var(--h-brand-hover); }
+  .h-btn.ghost { border-color: transparent; background: transparent; color: var(--h-text-2); }
+  .h-btn.ghost:hover:not(:disabled) { background: var(--h-nav-hover); color: var(--h-text); }
+  .h-btn.danger { color: var(--h-danger); border-color: var(--h-danger-border); background: var(--h-danger-soft); font-weight: 600; }
+  .h-btn.warn { color: var(--h-warn-text); border-color: var(--h-warn-border); background: var(--h-warn-soft); font-weight: 600; }
+  .h-btn.sm { padding: 4px 8px; font-size: 11.5px; border-radius: 6px; }
+
+  .h-switch {
+    position: relative; width: 38px; height: 22px; border-radius: 999px; border: none;
+    padding: 0; background: var(--h-toggle-off); cursor: pointer; transition: background .18s; flex-shrink: 0;
+  }
+  .h-switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px;
+    border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.22); transition: transform .18s;
+  }
+  .h-switch.on { background: var(--h-brand); }
+  .h-switch.on::after { transform: translateX(16px); }
+
+  .h-callout {
+    display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; border-radius: 8px;
+    margin-top: 8px; font-size: 12px; background: var(--h-warn-soft);
+    border: 1px solid var(--h-warn-border); color: var(--h-warn-text);
+  }
+  .h-callout.danger { background: var(--h-danger-soft); border-color: var(--h-danger-border); color: var(--h-danger); }
+  .h-callout.info { background: var(--h-brand-soft); border-color: rgba(13,148,136,0.22); color: var(--h-brand-text); }
+  .h-callout svg { width: 15px; height: 15px; flex-shrink: 0; margin-top: 1px; }
+
+  .h-list { display: flex; flex-direction: column; margin-top: 10px; border: 1px solid var(--h-border); border-radius: 9px; overflow: hidden; background: var(--h-card-subtle); }
+  .h-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 13px; background: var(--h-card-bg); border-bottom: 1px solid var(--h-border);
+  }
+  .h-row:last-child { border-bottom: none; }
+  .h-row.clickable { cursor: pointer; }
+  .h-row.clickable:hover { background: var(--h-card-subtle); }
+  .h-row.selected { background: var(--h-brand-soft); }
+  .h-radio-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .h-radio { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--h-border-strong); display: grid; place-items: center; flex-shrink: 0; }
+  .h-row.selected .h-radio { border-color: var(--h-brand); }
+  .h-row.selected .h-radio::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--h-brand); }
+  .h-row-title { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .h-row-meta { font-size: 11.5px; color: var(--h-text-2); margin-top: 2px; }
+  .h-mono { font-family: var(--h-mono); font-variant-numeric: tabular-nums; }
+
+  .h-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; background: var(--h-card-subtle);
+    border: 1px solid var(--h-border); color: var(--h-text-2); white-space: nowrap;
+  }
+  .h-badge.ok { background: var(--h-ok-soft); border-color: transparent; color: var(--h-ok-text); }
+  .h-badge.brand { background: var(--h-brand-soft); border-color: transparent; color: var(--h-brand-text); }
+  .h-badge.purple { background: var(--h-purple-soft); border-color: transparent; color: var(--h-purple); }
+  .h-badge.warn { background: var(--h-warn-soft); border-color: transparent; color: var(--h-warn-text); }
+  .h-badge.danger { background: var(--h-danger-soft); border-color: transparent; color: var(--h-danger); }
+
+  .h-input, .h-select {
+    width: 100%; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--h-border-strong);
+    background: var(--h-input-bg); color: var(--h-text); font-size: 12.5px; font-family: var(--h-mono); outline: none;
+  }
+  .h-input.sans, .h-select.sans { font-family: inherit; }
+  .h-input:focus, .h-select:focus { border-color: var(--h-brand); box-shadow: 0 0 0 3px var(--h-brand-soft); }
+  .h-input.invalid { border-color: var(--h-danger); }
+  .h-field-error { margin-top: 5px; font-size: 11.5px; color: var(--h-danger); }
+  .h-btn-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+
+  /* Inline copy chips */
+  .h-peer-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+  .h-inline-copy {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px;
+    border: 1px solid var(--h-border); background: var(--h-card-subtle); color: var(--h-text-2);
+    font-family: var(--h-mono); font-size: 11.5px; cursor: pointer; transition: border-color .12s, background .12s, color .12s;
+  }
+  .h-inline-copy:hover { border-color: var(--h-brand); background: var(--h-brand-soft); color: var(--h-brand-text); }
+  .h-inline-copy.copied { border-color: var(--h-ok); background: var(--h-ok-soft); color: var(--h-ok-text); }
+  .h-inline-copy svg { width: 11px; height: 11px; opacity: 0.65; }
+  .h-chevron { width: 14px; height: 14px; color: var(--h-text-3); transition: transform .15s; flex-shrink: 0; }
+  .dev-row.expanded .h-chevron { transform: rotate(180deg); }
+
+  .h-identity-grid { display: grid; grid-template-columns: 1fr 1fr 185px; gap: 12px; align-items: center; }
+  .h-kv-label { font-size: 11px; color: var(--h-text-3); margin-bottom: 4px; font-weight: 500; }
+  .h-copy-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px;
+    border: 1px solid var(--h-border); background: var(--h-card-subtle); color: var(--h-text);
+    font-family: var(--h-mono); font-size: 12.5px; font-weight: 600; cursor: pointer;
+  }
+  .h-copy-chip:hover { border-color: var(--h-brand); background: var(--h-brand-soft); }
+  .h-copy-chip svg { width: 13px; height: 13px; color: var(--h-text-3); }
+  .h-id-footer { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--h-border); display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--h-text-2); align-items: center; }
+
+  .h-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .h-pills { display: flex; gap: 4px; flex-wrap: wrap; }
+  .h-pill { padding: 4px 9px; border-radius: 999px; border: 1px solid var(--h-border); background: var(--h-card-bg); color: var(--h-text-2); font-size: 11.5px; font-weight: 500; cursor: pointer; }
+  .h-pill.active { background: var(--h-brand); color: #fff; border-color: transparent; }
+
+  .h-dev-detail { display: none; padding: 12px 14px; background: var(--h-card-subtle); border-bottom: 1px solid var(--h-border); }
+  .h-dev-detail.open { display: block; }
+  .h-detail-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .h-detail-val { font-size: 12px; font-weight: 500; color: var(--h-text); word-break: break-all; }
+  .h-ping-box { background: var(--h-card-bg); border: 1px solid var(--h-border); border-radius: 10px; padding: 11px 13px; font-family: var(--h-mono); font-size: 11.5px; }
+  .h-ping-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; font-family: inherit; font-weight: 600; font-size: 12.5px; }
+
+  /* Segmented Control, Topology & Matrix */
+  .h-seg { display: inline-flex; padding: 3px; border-radius: 8px; background: var(--h-sidebar-bg); border: 1px solid var(--h-border); gap: 2px; }
+  .h-seg button { border: none; background: transparent; color: var(--h-text-2); padding: 4px 11px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer; }
+  .h-seg button.active { background: var(--h-card-bg); color: var(--h-text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+  .h-topo-svg { width: 100%; height: 190px; display: block; border-radius: 8px; background: var(--h-card-subtle); border: 1px solid var(--h-border); }
+  .h-matrix { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 10px; }
+  .h-matrix th, .h-matrix td { padding: 7px 8px; border: 1px solid var(--h-border); text-align: center; }
+  .h-matrix th { background: var(--h-card-subtle); font-weight: 600; }
+  .h-cell-d { background: var(--h-ok-soft); color: var(--h-ok-text); font-weight: 600; font-family: var(--h-mono); cursor: pointer; }
+  .h-cell-r { background: var(--h-purple-soft); color: var(--h-purple); font-weight: 600; font-family: var(--h-mono); cursor: pointer; }
+  .h-cell-d:hover, .h-cell-r:hover { outline: 2px solid var(--h-brand); outline-offset: -2px; }
+  .h-cell-x { color: var(--h-text-3); }
+
+  /* Security Policy (ACL & CRL) */
+  .policy-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 14px; border-radius: 10px; background: var(--h-card-subtle); border: 1px solid var(--h-border); }
+  .groups-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
+  .group-box { padding: 10px 11px; border-radius: 9px; background: var(--h-card-subtle); border: 1px solid var(--h-border); }
+  .group-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  .group-name { font-family: var(--h-mono); font-weight: 700; font-size: 12px; color: var(--h-brand-text); }
+  .m-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 5px; background: var(--h-card-bg); border: 1px solid var(--h-border); font-family: var(--h-mono); font-size: 11.5px; }
+  .m-chip button { border: none; background: transparent; color: var(--h-text-3); cursor: pointer; padding: 0; }
+  .rule-list { display: flex; flex-direction: column; border: 1px solid var(--h-border); border-radius: 9px; overflow: hidden; margin-top: 8px; }
+  .rule-row { display: grid; grid-template-columns: 30px 64px 1fr 20px 1.35fr auto; align-items: center; gap: 8px; padding: 8px 11px; background: var(--h-card-bg); border-bottom: 1px solid var(--h-border); }
+  .rule-row:last-child { border-bottom: none; }
+  .rule-row.matched-allow { background: var(--h-ok-soft); }
+  .rule-row.matched-deny { background: var(--h-danger-soft); }
+  .rule-action-btn { border: none; border-radius: 999px; padding: 3px 8px; font-size: 11px; font-weight: 700; cursor: pointer; }
+  .rule-action-btn.allow { background: var(--h-ok-soft); color: var(--h-ok-text); }
+  .rule-action-btn.deny { background: var(--h-danger-soft); color: var(--h-danger); }
+  .tok { padding: 2px 6px; border-radius: 5px; font-family: var(--h-mono); font-size: 11.5px; background: var(--h-card-subtle); border: 1px solid var(--h-border); }
+  .tok.grp { background: var(--h-brand-soft); border-color: transparent; color: var(--h-brand-text); font-weight: 600; }
+  .tok.exit { background: var(--h-purple-soft); border-color: transparent; color: var(--h-purple); font-weight: 600; }
+  .icon-op { border: none; background: transparent; color: var(--h-text-3); width: 22px; height: 22px; border-radius: 5px; cursor: pointer; }
+  .icon-op:hover { background: var(--h-nav-hover); color: var(--h-text); }
+  .sim-grid { display: grid; grid-template-columns: 135px 1fr 84px auto; gap: 8px; align-items: end; margin-top: 8px; }
+  .sim-result { margin-top: 9px; padding: 9px 12px; border-radius: 8px; display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
+  .sim-result.allow { background: var(--h-ok-soft); color: var(--h-ok-text); }
+  .sim-result.deny { background: var(--h-danger-soft); color: var(--h-danger); }
+  .toml-area { width: 100%; min-height: 220px; padding: 11px 13px; border-radius: 9px; background: var(--h-log-bg); color: var(--h-log-text); border: 1px solid var(--h-border); font-family: var(--h-mono); font-size: 11.8px; line-height: 1.6; outline: none; }
+
+  /* Settings & Logs */
+  .h-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 9px 0; border-bottom: 1px solid var(--h-border); }
+  .h-setting-row:first-of-type { padding-top: 3px; }
+  .h-setting-row:last-of-type { border-bottom: none; padding-bottom: 2px; }
+  .h-setting-label { font-weight: 500; font-size: 13px; white-space: nowrap; }
+  .h-setting-sub { font-size: 11.5px; color: var(--h-text-2); margin-top: 1px; }
+  .h-log-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .h-log-view { background: var(--h-log-bg); color: var(--h-log-text); border-radius: 9px; padding: 10px 12px; font-family: var(--h-mono); font-size: 11.2px; line-height: 1.6; max-height: 195px; overflow-y: auto; border: 1px solid var(--h-border); }
+  .h-log-line { display: flex; gap: 8px; white-space: pre-wrap; word-break: break-word; }
+  .h-log-ts { color: #64748b; flex-shrink: 0; }
+  .h-log-lvl { font-weight: 700; width: 42px; flex-shrink: 0; }
+  .h-log-lvl.INFO { color: #34d399; } .h-log-lvl.WARN { color: #fbbf24; } .h-log-lvl.ERROR { color: #fb7185; }
+  .h-progress-wrap { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: var(--h-card-subtle); border: 1px solid var(--h-border); }
+  .h-progress-track { height: 6px; border-radius: 999px; background: var(--h-border); overflow: hidden; margin: 7px 0 4px; }
+  .h-progress-fill { height: 100%; border-radius: 999px; background: var(--h-brand); transition: width .2s; }
+
+  /* ================= TRAY & SETUP STAGES ================= */
+  .tray-stage { border-radius: 14px; overflow: hidden; background: linear-gradient(150deg, #dbeafe 0%, #ccfbf1 48%, #e2e8f0 100%); box-shadow: var(--h-shadow); min-height: 620px; padding-bottom: 24px; }
+  .hypha-scope.dark .tray-stage { background: linear-gradient(150deg, #0f172a 0%, #11242a 50%, #171726 100%); }
+  .mac-menubar { height: 30px; padding: 0 14px; background: rgba(255,255,255,0.74); backdrop-filter: blur(14px); border-bottom: 1px solid rgba(15,23,42,0.08); display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 600; color: #0f172a; }
+  .hypha-scope.dark .mac-menubar { background: rgba(15,23,42,0.80); border-bottom-color: rgba(255,255,255,0.08); color: #f1f5f9; }
+  .tray-demo-grid { display: grid; grid-template-columns: 332px minmax(0, 1fr); gap: 20px; padding: 18px 22px 0; align-items: start; }
+  .tray-popover { background: var(--h-card-bg); border: 1px solid var(--h-border-strong); border-radius: 14px; box-shadow: 0 20px 50px rgba(15,23,42,0.24); overflow: hidden; }
+  .tp-head { padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--h-border); background: var(--h-card-subtle); }
+  .tp-section { padding: 10px 12px; border-bottom: 1px solid var(--h-border); }
+  .tp-section:last-child { border-bottom: none; }
+  .tp-label { font-size: 11px; font-weight: 600; color: var(--h-text-3); display: flex; justify-content: space-between; margin-bottom: 6px; }
+  .tp-exit-pills { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .tp-exit-btn { padding: 6px; border-radius: 7px; border: 1px solid var(--h-border); background: var(--h-card-subtle); color: var(--h-text-2); font-size: 11.5px; font-weight: 500; cursor: pointer; }
+  .tp-exit-btn.active { background: var(--h-brand-soft); border-color: var(--h-brand); color: var(--h-brand-text); font-weight: 600; }
+  .icon-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+  .icon-card { padding: 10px; border-radius: 9px; background: var(--h-card-subtle); border: 1px solid var(--h-border); cursor: pointer; text-align: center; }
+  .icon-card.active { border-color: var(--h-brand); background: var(--h-brand-soft); }
+
+  .setup-stage { border-radius: 14px; padding: 26px 20px; background: var(--h-sidebar-bg); box-shadow: var(--h-shadow); display: flex; justify-content: center; }
+  .setup-win { width: 100%; max-width: 470px; background: var(--h-card-bg); border: 1px solid var(--h-border-strong); border-radius: 14px; padding: 16px 22px 22px; box-shadow: 0 20px 48px rgba(15,23,42,0.16); }
+
+  /* Modals & Toast */
+  .h-modal-bg { position: absolute; inset: 0; background: rgba(15,23,42,0.44); backdrop-filter: blur(3px); display: none; align-items: center; justify-content: center; z-index: 40; padding: 18px; }
+  .h-modal-bg.open { display: flex; }
+  .h-modal { width: 100%; max-width: 430px; background: var(--h-card-bg); border: 1px solid var(--h-border-strong); border-radius: 14px; padding: 18px 20px; box-shadow: 0 24px 60px rgba(0,0,0,0.35); }
+  .h-qr-box { display: flex; gap: 14px; align-items: center; padding: 12px; border-radius: 10px; background: var(--h-card-subtle); border: 1px solid var(--h-border); margin-top: 10px; }
+  .h-qr-svg { width: 84px; height: 84px; background: #fff; padding: 5px; border-radius: 8px; flex-shrink: 0; border: 1px solid rgba(15,23,42,0.08); }
+  .h-toast {
+    position: fixed; right: 20px; bottom: 20px; display: flex; align-items: center; gap: 10px;
+    padding: 9px 12px; border-radius: 10px; background: #0f172a; color: #f8fafc; font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(15,23,42,0.30); z-index: 60; opacity: 0; pointer-events: none; transform: translateY(8px); transition: opacity .16s, transform .16s;
+  }
+  .hypha-scope.dark .h-toast { background: #f8fafc; color: #0f172a; }
+  .h-toast.show { opacity: 1; pointer-events: auto; transform: translateY(0); }
+
+  @media (max-width: 780px) {
+    .hypha-app { grid-template-columns: 184px minmax(0, 1fr); }
+    .tray-demo-grid, .groups-grid, .h-identity-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+  <div class="proto-group">
+    <button class="proto-btn active" data-stage="main" type="button">主窗口</button>
+    <button class="proto-btn" data-stage="tray" type="button">系统托盘</button>
+    <button class="proto-btn" data-stage="setup" type="button">首启 / 建网向导</button>
+  </div>
+  <div class="proto-group">
+    <button class="proto-btn active" data-ca="yes" type="button">✦ 管理员（CA 节点 · 5 栏）</button>
+    <button class="proto-btn" data-ca="no" type="button">普通成员（无私钥 · 4 栏）</button>
+  </div>
+  <div class="proto-group">
+    <button class="proto-btn active" data-theme="system" type="button">跟随系统</button>
+    <button class="proto-btn" data-theme="light" type="button">浅色</button>
+    <button class="proto-btn" data-theme="dark" type="button">深色</button>
+  </div>
+</div>
+
+<div class="hypha-scope" id="scope">
+
+  <!-- ==================== STAGE 1: MAIN WINDOW ==================== -->
+  <div class="stage-view active" id="stage-main">
+    <div class="hypha-app">
+      <aside class="h-sidebar">
+        <div class="h-traffic" aria-hidden="true"><span class="h-dot-mac r"></span><span class="h-dot-mac y"></span><span class="h-dot-mac g"></span></div>
+        <div class="h-brand">
+          <div class="h-logo" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M9.8 10.2 6.5 7.5M14.2 10.2 17.5 7.5M9.8 13.8 6.5 16.5M14.2 13.8 17.5 16.5"/></svg>
+          </div>
+          <div><div class="h-brand-name">Hypha</div><div class="h-brand-net">default · 100.64.0.0/10</div></div>
+        </div>
+
+        <nav class="h-nav">
+          <button class="h-nav-item active" data-page="devices" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M7 20h10M12 16v4"/></svg>
+            <span>设备</span><span class="h-nav-pill">3/4</span>
+          </button>
+          <button class="h-nav-item" data-page="routes" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M7 17L17 7M17 7H8M17 7v9"/><path d="M17 17H7v-9" opacity=".35"/></svg>
+            <span>路由与出口</span>
+          </button>
+          <button class="h-nav-item" data-page="topology" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.3 10.8 15.7 7.2M8.3 13.2 15.7 16.8M18 8.5v7"/></svg>
+            <span>拓扑与诊断</span>
+          </button>
+          <!-- Dynamically shown ONLY for CA admin nodes (has_ca_key == true) -->
+          <button class="h-nav-item" id="nav-security" data-page="security" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>安全策略</span><span class="h-nav-pill" id="nav-rule-cnt">4</span>
+          </button>
+          <button class="h-nav-item" data-page="settings" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>系统设置</span><span class="h-update-dot" title="发现新版本"></span>
+          </button>
+        </nav>
+
+        <div class="h-status-card">
+          <div class="h-status-top">
+            <div class="h-host-line"><span class="h-live-dot" id="live-dot"></span><span class="h-host-name">mac</span></div>
+            <span class="h-state-tag" id="state-tag">已连接</span>
+          </div>
+          <div class="h-rates">
+            <div class="h-rate-row"><span><span class="h-rate-arrow dn">↓</span> 下载</span><span class="h-rate-val" id="rate-dn">1.24 MB/s</span></div>
+            <div class="h-rate-row"><span><span class="h-rate-arrow up">↑</span> 上传</span><span class="h-rate-val" id="rate-up">386 KB/s</span></div>
+          </div>
+          <button class="h-pause-btn" id="pause-btn" type="button">⏸ 暂停连接</button>
+        </div>
+        <div class="h-version-foot">
+          <span>v0.2.0</span>
+          <button class="h-foot-ip" data-copy="100.64.0.2" data-copy-label="本机虚拟 IP" type="button" title="全页一键复制本机 IP">100.64.0.2</button>
+        </div>
+      </aside>
+
+      <main class="h-main">
+        <!-- Cross-page Active Exit Node Banner (hidden when off) -->
+        <div class="h-exit-strip" id="global-exit-strip" hidden>
+          <span id="global-exit-text">当前全局出口：routeros (1 ms)</span>
+          <button class="h-btn sm" id="global-exit-off" type="button">关闭出口</button>
+        </div>
+
+        <!-- ========== PAGE 1: 设备 ========== -->
+        <section class="h-page active" id="page-devices">
+          <div class="h-page-head">
+            <div><h1>设备</h1><p class="h-page-sub">3 台设备在线 · 2 直连 · 1 中继</p></div>
+            <button class="h-btn primary" id="invite-open-btn" type="button">＋ 邀请设备</button>
+          </div>
+
+          <div class="h-card">
+            <div class="h-identity-grid">
+              <div>
+                <div class="h-kv-label">本机 MagicDNS</div>
+                <button class="h-copy-chip" data-copy="mac.hypha" data-copy-label="MagicDNS 域名" type="button"><span>mac.hypha</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+              </div>
+              <div>
+                <div class="h-kv-label">本机虚拟 IP</div>
+                <button class="h-copy-chip" data-copy="100.64.0.2" data-copy-label="虚拟 IP" type="button"><span>100.64.0.2</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+              </div>
+              <div>
+                <div class="h-kv-label" style="display:flex;justify-content:space-between;"><span>实时流量趋势</span><span class="h-mono" style="color:var(--h-brand)">60s</span></div>
+                <svg viewBox="0 0 180 38" style="width:100%;height:34px;display:block;">
+                  <defs><linearGradient id="spkFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0d9488" stop-opacity="0.28"/><stop offset="100%" stop-color="#0d9488" stop-opacity="0.0"/></linearGradient></defs>
+                  <path d="M0 32 L18 28 L36 22 L54 25 L72 14 L90 17 L108 10 L126 15 L144 8 L162 12 L180 9 L180 38 L0 38 Z" fill="url(#spkFill)"/>
+                  <path d="M0 32 L18 28 L36 22 L54 25 L72 14 L90 17 L108 10 L126 15 L144 8 L162 12 L180 9" fill="none" stroke="#0d9488" stroke-width="1.8" stroke-linecap="round"/>
+                  <path d="M0 35 L18 33 L36 30 L54 31 L72 26 L90 28 L108 24 L126 27 L144 22 L162 25 L180 23" fill="none" stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="3 2"/>
+                </svg>
+              </div>
+            </div>
+            <div class="h-id-footer">
+              <span class="h-badge brand" id="self-ca-badge">CA 管理节点</span>
+              <span>运行时长：<strong>2天 4小时</strong></span>
+              <span class="h-mono">累计：↓ 4.28 GB · ↑ 1.12 GB</span>
+              <button class="h-inline-copy" data-copy="203.0.113.42:51820" data-copy-label="外网端点" type="button">外网 203.0.113.42:51820</button>
+            </div>
+          </div>
+
+          <div class="h-toolbar">
+            <div class="h-pills" id="dev-filters">
+              <button class="h-pill active" data-filter="all" type="button">全部 4</button>
+              <button class="h-pill" data-filter="direct" type="button">直连 2</button>
+              <button class="h-pill" data-filter="relay" type="button">中继 1</button>
+              <button class="h-pill" data-filter="exit" type="button">出口 2</button>
+              <button class="h-pill" data-filter="offline" type="button">离线 1</button>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <select class="h-select sans" id="dev-sort" style="width:105px;padding:4px 7px;font-size:12px;">
+                <option value="status">按状态排序</option><option value="rtt">按延迟排序</option><option value="name">按名称排序</option>
+              </select>
+              <input class="h-input sans" id="dev-search" style="width:160px;padding:4px 9px;font-size:12px;" placeholder="搜索名称 / IP / ID…">
+            </div>
+          </div>
+
+          <div class="h-list" style="margin-top:0;">
+            <div class="h-row clickable dev-row" data-id="routeros" data-tags="online direct exit">
+              <div>
+                <div class="h-row-title"><span class="h-live-dot"></span> routeros <span class="h-badge purple">Exit</span> <span class="h-badge">1 子网</span></div>
+                <div class="h-peer-chips">
+                  <button class="h-inline-copy" data-copy="100.64.0.4" data-copy-label="虚拟 IP" type="button">100.64.0.4<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                  <button class="h-inline-copy" data-copy="routeros.hypha" data-copy-label="MagicDNS 域名" type="button">routeros.hypha<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;"><span class="h-badge ok">直连 · 1 ms</span><button class="h-btn sm" data-ping="routeros" type="button">Ping</button><svg class="h-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></div>
+            </div>
+            <div class="h-dev-detail" id="detail-routeros">
+              <div class="h-detail-grid">
+                <div><div class="h-kv-label">Node ID (Hex)</div><button class="h-inline-copy" data-copy="12cf23a7" data-copy-label="Node ID" type="button">12cf23a7</button></div>
+                <div><div class="h-kv-label">直连端点</div><div class="h-detail-val h-mono">192.168.16.250:51820</div></div>
+                <div><div class="h-kv-label">实时速率</div><div class="h-detail-val h-mono">↓ 840 KB/s · ↑ 210 KB/s</div></div>
+                <div><div class="h-kv-label">传输能力</div><div style="display:flex;gap:4px;"><span class="h-badge">IPv4</span><span class="h-badge">LAN</span><span class="h-badge">UDP</span></div></div>
+                <div><div class="h-kv-label">通告子网</div><div class="h-detail-val h-mono">192.168.16.0/24</div></div>
+                <div><div class="h-kv-label">路由路径</div><div class="h-detail-val h-mono">mac → routeros</div></div>
+              </div>
+            </div>
+
+            <div class="h-row clickable dev-row" data-id="hk-relay" data-tags="online direct exit">
+              <div>
+                <div class="h-row-title"><span class="h-live-dot"></span> hk-relay <span class="h-badge brand">Relay</span> <span class="h-badge purple">Exit</span></div>
+                <div class="h-peer-chips">
+                  <button class="h-inline-copy" data-copy="100.64.0.1" data-copy-label="虚拟 IP" type="button">100.64.0.1<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                  <button class="h-inline-copy" data-copy="hk-relay.hypha" data-copy-label="MagicDNS 域名" type="button">hk-relay.hypha<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;"><span class="h-badge ok">直连 · 28 ms</span><button class="h-btn sm" data-ping="hk-relay" type="button">Ping</button><svg class="h-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></div>
+            </div>
+            <div class="h-dev-detail" id="detail-hk-relay">
+              <div class="h-detail-grid">
+                <div><div class="h-kv-label">Node ID (Hex)</div><button class="h-inline-copy" data-copy="9a01f4c2" data-copy-label="Node ID" type="button">9a01f4c2</button></div>
+                <div><div class="h-kv-label">公网端点</div><div class="h-detail-val h-mono">203.0.113.10:51820</div></div>
+                <div><div class="h-kv-label">传输能力</div><div style="display:flex;gap:4px;"><span class="h-badge">IPv4</span><span class="h-badge">IPv6</span><span class="h-badge">TCP</span></div></div>
+              </div>
+            </div>
+
+            <div class="h-row clickable dev-row" data-id="unraid-nas" data-tags="online relay">
+              <div>
+                <div class="h-row-title"><span class="h-live-dot" style="background:var(--h-purple);box-shadow:0 0 0 3px var(--h-purple-soft);"></span> unraid-nas <span class="h-badge">1 子网</span></div>
+                <div class="h-peer-chips">
+                  <button class="h-inline-copy" data-copy="100.64.0.5" data-copy-label="虚拟 IP" type="button">100.64.0.5<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                  <button class="h-inline-copy" data-copy="unraid-nas.hypha" data-copy-label="MagicDNS 域名" type="button">unraid-nas.hypha<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;"><span class="h-badge purple">中继 · 32 ms</span><button class="h-btn sm" data-ping="unraid-nas" type="button">Ping</button><svg class="h-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></div>
+            </div>
+            <div class="h-dev-detail" id="detail-unraid-nas">
+              <div class="h-detail-grid">
+                <div><div class="h-kv-label">Node ID (Hex)</div><button class="h-inline-copy" data-copy="77e2b910" data-copy-label="Node ID" type="button">77e2b910</button></div>
+                <div><div class="h-kv-label">中继路径</div><div class="h-detail-val h-mono">mac → hk-relay → unraid-nas</div></div>
+                <div><div class="h-kv-label">通告子网</div><div class="h-detail-val h-mono">10.20.0.0/24</div></div>
+              </div>
+            </div>
+
+            <div class="h-row clickable dev-row" data-id="iphone-pro" data-tags="offline">
+              <div>
+                <div class="h-row-title"><span class="h-live-dot" style="background:var(--h-text-3);box-shadow:none;"></span> <span style="color:var(--h-text-2)">iphone-pro</span></div>
+                <div class="h-peer-chips">
+                  <button class="h-inline-copy" data-copy="100.64.0.8" data-copy-label="虚拟 IP" type="button">100.64.0.8<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                  <button class="h-inline-copy" data-copy="iphone-pro.hypha" data-copy-label="MagicDNS 域名" type="button">iphone-pro.hypha<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                  <span style="font-size:11px;color:var(--h-text-3)">· 42 分钟前在线</span>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;"><span class="h-badge">离线</span><svg class="h-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></div>
+            </div>
+            <div class="h-dev-detail" id="detail-iphone-pro">
+              <div class="h-detail-grid">
+                <div><div class="h-kv-label">Node ID (Hex)</div><button class="h-inline-copy" data-copy="4d81c0ef" data-copy-label="Node ID" type="button">4d81c0ef</button></div>
+                <div><div class="h-kv-label">最后在线</div><div class="h-detail-val">42 分钟前</div></div>
+                <div class="ca-only-block"><div class="h-kv-label">应急吊销命令</div><button class="h-inline-copy" data-copy="hypha-ca revoke --node-id 4d81c0ef" data-copy-label="吊销命令" type="button">复制吊销命令</button></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="h-ping-box" id="ping-box" hidden>
+            <div class="h-ping-head"><span id="ping-title">Ping 结果</span><button class="h-btn ghost sm" id="ping-close" type="button">×</button></div>
+            <div id="ping-body" style="color:var(--h-text-2);line-height:1.6;"></div>
+          </div>
+        </section>
+
+        <!-- ========== PAGE 2: 路由与出口 ========== -->
+        <section class="h-page" id="page-routes">
+          <div class="h-page-head">
+            <div><h1>路由与出口</h1><p class="h-page-sub">管理全局互联网出口节点与跨局域网子网路由</p></div>
+            <span class="h-badge brand" id="exit-summary-badge">当前：直接上网</span>
+          </div>
+
+          <div class="h-card">
+            <div class="h-card-head"><h2 class="h-card-title">全局出口节点</h2><span class="h-badge">2 个可用出口</span></div>
+            <div class="h-list" id="exit-node-list">
+              <div class="h-row clickable selected" data-exit="off"><div class="h-radio-wrap"><span class="h-radio"></span><div><div class="h-row-title">直接上网（关闭出口）</div><div class="h-row-meta">公网流量走本机默认网关</div></div></div><span class="h-badge brand">默认</span></div>
+              <div class="h-row clickable" data-exit="routeros"><div class="h-radio-wrap"><span class="h-radio"></span><div><div class="h-row-title">routeros <span class="h-badge ok">直连</span></div><div class="h-row-meta h-mono">100.64.0.4 · 家庭软路由出口</div></div></div><span class="h-badge ok h-mono">1 ms</span></div>
+              <div class="h-row clickable" data-exit="hk-relay"><div class="h-radio-wrap"><span class="h-radio"></span><div><div class="h-row-title">hk-relay <span class="h-badge ok">直连</span></div><div class="h-row-meta h-mono">100.64.0.1 · 云端公网中继</div></div></div><span class="h-badge ok h-mono">28 ms</span></div>
+            </div>
+          </div>
+
+          <div class="h-card">
+            <div class="h-card-head"><h2 class="h-card-title">将本机通告为出口节点</h2><button class="h-switch" id="toggle-adv-exit" type="button"></button></div>
+            <p class="h-card-desc">允许同网其他设备经由本机访问公网。启用前请确认已配置 IPv4 转发与出站 NAT。</p>
+          </div>
+
+          <div class="h-card">
+            <div class="h-card-head">
+              <h2 class="h-card-title">远端子网路由</h2>
+              <div style="display:flex;align-items:center;gap:8px;"><span style="font-size:12px;color:var(--h-text-2)" id="accept-label">接收已开启</span><button class="h-switch on" id="toggle-accept" type="button"></button></div>
+            </div>
+            <div class="h-callout">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+              <span>macOS 平台提示：仅已进入隧道的流量可使用远端子网，不会自动修改系统路由表。</span>
+            </div>
+            <div class="h-list" id="subnet-list">
+              <div class="h-row clickable" data-copy="192.168.16.0/24" data-copy-label="子网">
+                <div><div class="h-row-title h-mono">192.168.16.0/24 <span class="h-badge">点击复制</span></div><div class="h-row-meta">经由 <strong>routeros</strong> · <span class="h-mono">100.64.0.4</span></div></div>
+                <span class="h-badge ok h-mono">直连 · 1 ms</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="h-card">
+            <div class="h-card-head"><h2 class="h-card-title">本机通告子网</h2><span class="h-badge" id="adv-status">未配置</span></div>
+            <input class="h-input" id="adv-input" placeholder="例如 192.168.1.0/24, 10.0.0.0/24">
+            <div class="h-field-error" id="adv-error" hidden></div>
+            <div class="h-btn-row">
+              <button class="h-btn primary" id="adv-save" type="button" disabled>保存通告</button>
+              <button class="h-btn ghost" id="adv-cancel" type="button" hidden>取消修改</button>
+              <button class="h-btn sm ghost" id="adv-fill-lan" type="button">填入检测到网段 (192.168.31.0/24)</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========== PAGE 3: 拓扑与诊断 ========== -->
+        <section class="h-page" id="page-topology">
+          <div class="h-page-head">
+            <div><h1>拓扑与诊断</h1><p class="h-page-sub">网络拓扑、跨节点连通矩阵与本机快速体检</p></div>
+            <select class="h-select sans" style="width:140px;padding:5px 8px;"><option>视角：mac (本机)</option><option>视角：routeros</option><option>视角：hk-relay</option></select>
+          </div>
+          <div class="h-card">
+            <svg class="h-topo-svg" viewBox="0 0 700 190">
+              <line x1="120" y1="95" x2="350" y2="48" stroke="#10b981" stroke-width="2.2"/>
+              <line x1="120" y1="95" x2="350" y2="142" stroke="#10b981" stroke-width="2.2"/>
+              <line x1="350" y1="48" x2="570" y2="95" stroke="#10b981" stroke-width="2.2"/>
+              <path d="M 120 95 Q 350 98 570 95" fill="none" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.8"/>
+              <rect x="208" y="56" width="44" height="18" rx="9" fill="#0d9488"/><text x="230" y="69" text-anchor="middle" fill="#fff" font-size="10.5" font-family="monospace">28 ms</text>
+              <rect x="212" y="116" width="38" height="18" rx="9" fill="#10b981"/><text x="231" y="129" text-anchor="middle" fill="#fff" font-size="10.5" font-family="monospace">1 ms</text>
+              <rect x="442" y="58" width="38" height="18" rx="9" fill="#10b981"/><text x="461" y="71" text-anchor="middle" fill="#fff" font-size="10.5" font-family="monospace">4 ms</text>
+              <g transform="translate(55,71)"><rect width="130" height="48" rx="10" fill="var(--h-card-bg)" stroke="#0d9488" stroke-width="2"/><circle cx="16" cy="18" r="4" fill="#10b981"/><text x="26" y="22" fill="var(--h-text)" font-size="12.5" font-weight="700">mac (本机)</text><text x="16" y="38" fill="var(--h-text-2)" font-size="10.5" font-family="monospace">100.64.0.2</text></g>
+              <g transform="translate(285,24)"><rect width="132" height="48" rx="10" fill="var(--h-card-bg)" stroke="var(--h-border-strong)" stroke-width="1.4"/><circle cx="16" cy="18" r="4" fill="#10b981"/><text x="26" y="22" fill="var(--h-text)" font-size="12.5" font-weight="600">hk-relay</text><text x="16" y="38" fill="var(--h-text-2)" font-size="10.5" font-family="monospace">100.64.0.1 · Relay</text></g>
+              <g transform="translate(285,118)"><rect width="132" height="48" rx="10" fill="var(--h-card-bg)" stroke="var(--h-border-strong)" stroke-width="1.4"/><circle cx="16" cy="18" r="4" fill="#10b981"/><text x="26" y="22" fill="var(--h-text)" font-size="12.5" font-weight="600">routeros</text><text x="16" y="38" fill="var(--h-text-2)" font-size="10.5" font-family="monospace">100.64.0.4 · Exit</text></g>
+              <g transform="translate(505,71)"><rect width="138" height="48" rx="10" fill="var(--h-card-bg)" stroke="var(--h-border-strong)" stroke-width="1.4"/><circle cx="16" cy="18" r="4" fill="#7c3aed"/><text x="26" y="22" fill="var(--h-text)" font-size="12.5" font-weight="600">unraid-nas</text><text x="16" y="38" fill="var(--h-text-2)" font-size="10.5" font-family="monospace">100.64.0.5 · 中继</text></g>
+            </svg>
+          </div>
+          <div class="h-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div class="h-seg" id="diag-tabs">
+                <button class="active" data-diag="matrix" type="button">N×N 连通矩阵</button>
+                <button data-diag="dijkstra" type="button">Dijkstra 路由表</button>
+                <button data-diag="doctor" type="button">本机快速体检</button>
+              </div>
+              <span style="font-size:11.5px;color:var(--h-text-3)">点击矩阵单元格可直接实测跨节点 Ping</span>
+            </div>
+            <div id="diag-matrix">
+              <table class="h-matrix">
+                <thead><tr><th>源 \ 目标</th><th>mac</th><th>routeros</th><th>hk-relay</th><th>unraid-nas</th></tr></thead>
+                <tbody>
+                  <tr><th>mac</th><td class="h-cell-x">—</td><td class="h-cell-d" data-mping="mac → routeros (1.1 ms)">D · 1ms</td><td class="h-cell-d" data-mping="mac → hk-relay (28.0 ms)">D · 28ms</td><td class="h-cell-r" data-mping="mac → hk-relay → unraid-nas (32.1 ms)">R · 32ms</td></tr>
+                  <tr><th>routeros</th><td class="h-cell-d" data-mping="routeros → mac (1.0 ms)">D · 1ms</td><td class="h-cell-x">—</td><td class="h-cell-d" data-mping="routeros → hk-relay (27.2 ms)">D · 27ms</td><td class="h-cell-r" data-mping="routeros → hk-relay → unraid-nas (31.4 ms)">R · 31ms</td></tr>
+                  <tr><th>hk-relay</th><td class="h-cell-d" data-mping="hk-relay → mac (28.1 ms)">D · 28ms</td><td class="h-cell-d" data-mping="hk-relay → routeros (27.0 ms)">D · 27ms</td><td class="h-cell-x">—</td><td class="h-cell-d" data-mping="hk-relay → unraid-nas (4.1 ms)">D · 4ms</td></tr>
+                  <tr><th>unraid-nas</th><td class="h-cell-r" data-mping="unraid-nas → hk-relay → mac (32.3 ms)">R · 32ms</td><td class="h-cell-r" data-mping="unraid-nas → hk-relay → routeros (31.2 ms)">R · 31ms</td><td class="h-cell-d" data-mping="unraid-nas → hk-relay (4.0 ms)">D · 4ms</td><td class="h-cell-x">—</td></tr>
+                </tbody>
+              </table>
+              <div class="h-ping-box" id="matrix-ping-box" style="margin-top:10px;" hidden>
+                <div class="h-ping-head"><span>跨节点实测 Ping</span><button class="h-btn ghost sm" id="mping-close" type="button">×</button></div>
+                <div id="mping-body" style="color:var(--h-text-2)"></div>
+              </div>
+            </div>
+            <div id="diag-dijkstra" hidden>
+              <table class="h-matrix">
+                <thead><tr><th>目标</th><th>虚拟 IP</th><th>下一跳</th><th>模式</th><th>RTT / Cost</th></tr></thead>
+                <tbody>
+                  <tr><td><strong>routeros</strong></td><td class="h-mono">100.64.0.4</td><td class="h-mono">routeros</td><td><span class="h-badge ok">直连</span></td><td class="h-mono">1 ms / 1</td></tr>
+                  <tr><td><strong>hk-relay</strong></td><td class="h-mono">100.64.0.1</td><td class="h-mono">hk-relay</td><td><span class="h-badge ok">直连</span></td><td class="h-mono">28 ms / 28</td></tr>
+                  <tr><td><strong>unraid-nas</strong></td><td class="h-mono">100.64.0.5</td><td class="h-mono">hk-relay</td><td><span class="h-badge purple">中继</span></td><td class="h-mono">32 ms / 42</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div id="diag-doctor" hidden>
+              <div class="h-list">
+                <div class="h-row"><div><div class="h-row-title">TUN 虚拟网卡与本地 IPC</div><div class="h-row-meta h-mono">utun4 就绪 · hyphad v0.2.0</div></div><span class="h-badge ok">正常</span></div>
+                <div class="h-row"><div><div class="h-row-title">MagicDNS 系统分流解析</div><div class="h-row-meta h-mono">/etc/resolver/hypha -> 100.64.0.2:53</div></div><span class="h-badge ok">正常</span></div>
+                <div class="h-row">
+                  <div><div class="h-row-title">代理软件 Fake-IP 冲突检测</div><div class="h-row-meta">检测到 198.18.0.0/15，建议放行 *.hypha 与 100.64.0.0/10</div></div>
+                  <div style="display:flex;gap:6px;align-items:center;"><button class="h-btn sm" data-copy="fake-ip-filter: ['+.hypha']\ntun:\n  route-exclude-address: ['100.64.0.0/10']" data-copy-label="代理放行配置" type="button">复制放行配置</button><span class="h-badge warn">注意</span></div>
+                </div>
+              </div>
+              <div class="h-btn-row"><button class="h-btn sm" id="jump-logs" type="button">查看详细后台日志 →</button></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========== PAGE 4: 安全策略 (CA 管理员专属；普通节点隐藏) ========== -->
+        <section class="h-page" id="page-security">
+          <div class="h-page-head">
+            <div>
+              <h1>安全策略</h1>
+              <p class="h-page-sub" id="sec-summary">已生效 ACL seq #12 · 观察模式 · 4 条规则 · CRL seq #3（已吊销 1 台）</p>
+            </div>
+            <div class="h-seg" id="sec-tabs">
+              <button class="active" data-sectab="acl" type="button">访问控制（ACL）</button>
+              <button data-sectab="crl" type="button">临时禁用与吊销（CRL）</button>
+            </div>
+          </div>
+
+          <div id="panel-acl" style="display:flex;flex-direction:column;gap:12px;">
+            <div class="policy-bar">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="font-size:12px;color:var(--h-text-2)">生效模式</span>
+                <div class="h-seg" id="acl-mode-seg"><button class="active" data-mode="audit" type="button">观察模式</button><button data-mode="enforce" type="button">强制生效</button></div>
+                <span style="font-size:12px;color:var(--h-text-2)">默认</span>
+                <div class="h-seg" id="acl-default-seg"><button class="active" data-def="deny" type="button">拒绝</button><button data-def="allow" type="button">允许</button></div>
+              </div>
+              <div class="h-seg" id="acl-view-seg"><button class="active" data-view="visual" type="button">可视化编辑</button><button data-view="toml" type="button">TOML 源码</button></div>
+            </div>
+
+            <div id="acl-visual" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="h-card">
+                <div class="h-card-head"><h2 class="h-card-title">设备分组（Groups）</h2><button class="h-btn sm" id="add-group-btn" type="button">＋ 新建分组</button></div>
+                <div class="groups-grid" id="groups-grid"></div>
+              </div>
+              <div class="h-card">
+                <div class="h-card-head"><h2 class="h-card-title">访问规则（首条命中生效）</h2><button class="h-btn sm primary" id="toggle-add-rule" type="button">＋ 新增规则</button></div>
+                <div class="rule-list" id="rule-list"></div>
+                <div id="add-rule-panel" hidden style="margin-top:10px;padding:10px;border-radius:9px;background:var(--h-card-subtle);border:1px dashed var(--h-border-strong);display:grid;grid-template-columns:80px 1fr 1.2fr auto;gap:8px;align-items:end;">
+                  <div><div class="h-kv-label">动作</div><select class="h-select sans" id="nr-action"><option value="allow">允许</option><option value="deny">拒绝</option></select></div>
+                  <div><div class="h-kv-label">源</div><input class="h-input" id="nr-src" value="group:guest"></div>
+                  <div><div class="h-kv-label">目标与端口</div><input class="h-input" id="nr-dst" value="routeros:80,443"></div>
+                  <div style="display:flex;gap:4px;"><button class="h-btn sm primary" id="nr-confirm" type="button">添加</button><button class="h-btn sm ghost" id="nr-cancel" type="button">取消</button></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="h-card" id="acl-toml-card" hidden>
+              <div class="h-card-head"><h2 class="h-card-title">acl.toml 源码</h2><button class="h-btn sm" data-toast="已复制 acl.toml 源码" type="button">复制 TOML</button></div>
+              <textarea class="toml-area" id="toml-area" spellcheck="false"></textarea>
+            </div>
+
+            <div class="h-card">
+              <div class="h-card-head"><h2 class="h-card-title">规则演练器（防锁死模拟）</h2><span class="h-badge">实时本地模拟</span></div>
+              <div class="sim-grid">
+                <div><div class="h-kv-label">源设备</div><select class="h-select" id="sim-from"><option value="mac">mac</option><option value="routeros">routeros</option><option value="unraid-nas">unraid-nas</option><option value="iphone-pro">iphone-pro</option></select></div>
+                <div><div class="h-kv-label">目标与端口</div><input class="h-input" id="sim-to" value="unraid-nas:8096"></div>
+                <div><div class="h-kv-label">协议</div><select class="h-select" id="sim-proto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select></div>
+                <button class="h-btn primary" id="sim-run" type="button">模拟测试</button>
+              </div>
+              <div class="sim-result allow" id="sim-result"><span id="sim-result-text"></span><span class="h-mono" id="sim-result-rule"></span></div>
+            </div>
+
+            <div class="h-callout danger" id="lockout-warn" hidden>
+              <span><strong>⚠ 防锁死拦截</strong>：当前草稿在「强制生效」下会拒绝本机 <span class="h-mono">mac</span> 访问核心中继，已锁定发布，请先修复规则。</span>
+            </div>
+
+            <div class="h-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:11px 15px;">
+              <span style="font-size:12px;color:var(--h-text-2);" id="dirty-hint">策略与当前全网一致（seq #12）</span>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="h-btn" id="acl-reset" type="button">还原</button>
+                <button class="h-btn primary" id="acl-publish" type="button">签名并全网发布 (seq #13)</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="panel-crl" style="display:none;flex-direction:column;gap:12px;">
+            <div class="h-callout info" style="margin-top:0;">
+              <span><strong>区分两种封禁</strong>：「临时禁用」通过 ACL 置顶拒绝规则实现，<strong>随时可 1 秒恢复</strong>；「永久吊销」写入全网累计 CRL 黑名单，<strong>旧证书永久作废</strong>（物理机需重新邀请入网）。</span>
+            </div>
+            <div class="h-card">
+              <div class="h-card-head"><h2 class="h-card-title">网络设备权限控制</h2><button class="h-btn sm" data-toast="已打开选择 CA 签名 CRL 文件" type="button">导入签名 CRL</button></div>
+              <div class="h-list" id="crl-active-list"></div>
+            </div>
+            <div class="h-card">
+              <div class="h-card-head"><h2 class="h-card-title">永久吊销黑名单（CRL）</h2><span class="h-badge danger h-mono" id="crl-seq-badge">seq #3 · 1 台</span></div>
+              <div class="h-list" id="crl-revoked-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========== PAGE 5: 系统设置 ========== -->
+        <section class="h-page" id="page-settings">
+          <div class="h-page-head">
+            <div><h1>系统设置</h1><p class="h-page-sub">应用外观、软件更新、服务维护与按需展开的后台日志</p></div>
+          </div>
+
+          <div class="h-card">
+            <div class="h-card-head"><h2 class="h-card-title">通用与外观</h2></div>
+            <div class="h-setting-row">
+              <div><div class="h-setting-label">外观主题</div><div class="h-setting-sub">跟随系统或手动切换浅色 / 深色</div></div>
+              <div class="h-seg" id="theme-seg">
+                <button class="active" data-theme="system" type="button">跟随系统</button>
+                <button data-theme="light" type="button">浅色</button>
+                <button data-theme="dark" type="button">深色</button>
+              </div>
+            </div>
+            <div class="h-setting-row">
+              <div><div class="h-setting-label">托盘点击设备默认复制</div><div class="h-setting-sub">菜单栏快捷点击对端时的默认复制内容</div></div>
+              <div class="h-seg" id="tray-copy-seg"><button class="active" type="button">虚拟 IP</button><button type="button">MagicDNS</button></div>
+            </div>
+            <div class="h-setting-row">
+              <div><div class="h-setting-label">登录后自动启动托盘</div><div class="h-setting-sub">开机静默常驻菜单栏</div></div>
+              <button class="h-switch on" data-simple-switch type="button"></button>
+            </div>
+          </div>
+
+          <div class="h-card">
+            <div class="h-card-head">
+              <h2 class="h-card-title">软件更新</h2>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <div class="h-seg" id="chan-seg"><button class="active" type="button">稳定版</button><button type="button">测试版</button></div>
+                <span class="h-badge brand" id="upd-badge">发现 v0.2.1</span>
+              </div>
+            </div>
+            <div class="h-setting-row">
+              <div><div class="h-setting-label">当前版本 v0.2.0</div><div class="h-setting-sub">上次检查 3 分钟前 · 用户态后台预下载</div></div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="h-btn sm ghost" id="upd-ignore-btn" type="button">忽略此版本</button>
+                <button class="h-btn sm" id="upd-check-btn" type="button">检查更新</button>
+                <button class="h-btn sm primary" id="upd-dl-btn" type="button">下载 v0.2.1 (17.6 MB)</button>
+              </div>
+            </div>
+            <div class="h-progress-wrap" id="upd-progress" hidden>
+              <div style="display:flex;justify-content:space-between;font-size:12px;"><span id="upd-stage-text">正在下载（无需管理员密码）…</span><span class="h-mono" id="upd-pct">0%</span></div>
+              <div class="h-progress-track"><div class="h-progress-fill" id="upd-fill" style="width:0%"></div></div>
+              <div style="font-size:11px;color:var(--h-text-3)">源：官方发布镜像 · 自动校验签名与完整性</div>
+            </div>
+          </div>
+
+          <!-- Non-CA Member Read-Only Security Summary (shown only when has_ca_key == false) -->
+          <div class="h-card" id="member-security-card" hidden>
+            <div class="h-card-head">
+              <div><h2 class="h-card-title">网络安全策略</h2><p class="h-card-desc" style="margin-top:2px;">当前节点为普通成员，策略由网络管理员统一签发并全网同步</p></div>
+              <span class="h-badge ok">已启用 · seq #12</span>
+            </div>
+            <div class="h-btn-row" style="margin-top:8px;">
+              <button class="h-btn sm" data-toast="离线根 CA 管理员可在此导入已签名的 ACL / CRL 文件推送全网" type="button">离线管理员导入签名策略…</button>
+            </div>
+          </div>
+
+          <!-- Collapsible Log Viewer & Service Maintenance -->
+          <div class="h-card">
+            <div class="h-card-head">
+              <div><h2 class="h-card-title">服务维护与后台日志</h2><p class="h-card-desc" style="margin-top:2px;">日志默认折叠隐藏，排查问题时按需展开查看</p></div>
+              <div style="display:flex;gap:6px;">
+                <button class="h-btn sm" id="log-toggle-btn" type="button">查看实时日志 ⌄</button>
+                <button class="h-btn sm primary" data-toast="已导出脱敏诊断报告 hypha-diag-20261215.txt" type="button">导出脱敏报告</button>
+              </div>
+            </div>
+            <div id="log-drawer" hidden style="margin-top:10px;padding-top:10px;border-top:1px solid var(--h-border);">
+              <div class="h-log-bar">
+                <div class="h-pills" id="log-filters">
+                  <button class="h-pill active" data-lvl="ALL" type="button">全部</button>
+                  <button class="h-pill" data-lvl="INFO" type="button">INFO</button>
+                  <button class="h-pill" data-lvl="WARN" type="button">WARN</button>
+                  <button class="h-pill" data-lvl="ERROR" type="button">ERROR</button>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input class="h-input sans" id="log-search" style="width:140px;padding:4px 8px;font-size:12px;" placeholder="过滤关键词…">
+                  <button class="h-btn sm" id="log-refresh" type="button">刷新</button>
+                  <button class="h-btn sm" data-toast="已复制筛选日志" type="button">复制</button>
+                </div>
+              </div>
+              <div class="h-log-view" id="log-view"></div>
+            </div>
+            <div class="h-btn-row" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--h-border);">
+              <button class="h-btn sm" data-toast="已安装 hyphactl 到 /usr/local/bin/hyphactl" type="button">安装 hyphactl 到 PATH</button>
+              <button class="h-btn sm" data-stage-jump="setup" type="button">切换 / 创建网络</button>
+              <button class="h-btn sm" data-toast="已打开配置目录" type="button">打开配置目录</button>
+              <button class="h-btn sm danger" id="uninstall-open-btn" type="button">卸载后台服务</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Invite Modal -->
+        <div class="h-modal-bg" id="invite-modal">
+          <div class="h-modal">
+            <div class="h-card-head"><h2 style="margin:0;font-size:16px;">邀请新设备加入</h2><button class="h-btn ghost sm" id="invite-close" type="button">×</button></div>
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              <div><div class="h-kv-label">设备名（合法 DNS 标签）</div><input class="h-input" value="studio-mac"></div>
+              <div style="display:grid;grid-template-columns:1fr 110px;gap:8px;">
+                <div><div class="h-kv-label">固定虚拟 IP（可选）</div><input class="h-input" placeholder="自动分配"></div>
+                <div><div class="h-kv-label">有效期（小时）</div><input class="h-input" type="number" value="24"></div>
+              </div>
+              <div class="h-qr-box">
+                <svg class="h-qr-svg" viewBox="0 0 21 21" shape-rendering="crispEdges"><rect width="21" height="21" fill="#fff"/><path fill="#0f172a" d="M0 0h7v7H0zM1 1v5h5V1zM2 2h3v3H2zM14 0h7v7h-7zM15 1v5h5V1zM16 2h3v3h-3zM0 14h7v7H0zM1 15v5h5v-5zM2 16h3v3H2zM9 1h1v2H9zM11 2h2v1h-2zM9 5h3v1H9zM8 8h2v2H8zM11 8h2v3h-2zM14 9h3v2h-3zM18 9h2v1h-2zM1 9h2v2H1zM4 10h3v1H4zM9 12h4v2H9zM15 13h2v2h-2zM18 12h3v2h-3zM9 15h2v2H9zM12 16h3v2h-3zM16 17h2v3h-2zM19 16h2v2h-2zM10 19h3v2h-3z"/></svg>
+                <div style="min-width:0;flex:1;"><div style="font-size:12px;font-weight:600;margin-bottom:4px;">已生成签名邀请码 · 100.64.0.9</div><div class="h-mono" style="font-size:11px;color:var(--h-text-2);word-break:break-all;background:var(--h-card-bg);padding:5px 7px;border-radius:6px;border:1px solid var(--h-border);">hypha2_eyJuZXQiOiJkZWZhdWx0In0...</div></div>
+              </div>
+              <div class="h-btn-row" style="justify-content:flex-end;">
+                <button class="h-btn" data-copy="hyphactl join hypha2_eyJuZXQiOiJkZWZhdWx0In0..." data-copy-label="CLI 命令" type="button">复制 CLI 命令</button>
+                <button class="h-btn primary" data-copy="hypha2_eyJuZXQiOiJkZWZhdWx0In0..." data-copy-label="邀请码" type="button">复制邀请码</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Uninstall Service Modal (merges Leave Network checkbox!) -->
+        <div class="h-modal-bg" id="uninstall-modal">
+          <div class="h-modal">
+            <div class="h-card-head"><h2 style="margin:0;font-size:16px;color:var(--h-danger);">卸载后台服务</h2><button class="h-btn ghost sm" id="uninst-close" type="button">×</button></div>
+            <p style="margin:0 0 12px;font-size:12.5px;color:var(--h-text-2);">将请求一次管理员权限，停止并卸载系统后台服务与 MagicDNS 规则。当前 Mesh 连接会立即断开。</p>
+            <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;padding:9px 11px;border-radius:8px;background:var(--h-card-subtle);border:1px solid var(--h-border);cursor:pointer;margin-bottom:14px;">
+              <input type="checkbox" id="uninst-wipe"><span>同时备份并清除本地网络配置（彻底退出当前网络）</span>
+            </label>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button class="h-btn" id="uninst-cancel" type="button">取消</button>
+              <button class="h-btn danger" id="uninst-confirm" type="button">确认卸载</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Permanent Revoke Confirmation Modal -->
+        <div class="h-modal-bg" id="revoke-modal">
+          <div class="h-modal">
+            <div class="h-card-head"><h2 style="margin:0;font-size:16px;color:var(--h-danger);">确认永久吊销设备证书？</h2><button class="h-btn ghost sm" id="rev-close" type="button">×</button></div>
+            <p style="margin:0 0 10px;font-size:12.5px;color:var(--h-text-2);">吊销<strong>不可逆</strong>，旧证书将永久写入全网累计黑名单（物理机如需恢复必须重新签发邀请码）。如果只想暂时阻止访问，请取消并改用「临时禁用」。</p>
+            <div style="padding:9px 11px;border-radius:8px;background:var(--h-card-subtle);border:1px solid var(--h-border);font-family:var(--h-mono);font-size:12px;margin-bottom:14px;" id="rev-target-info"></div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button class="h-btn" id="rev-cancel" type="button">取消</button>
+              <button class="h-btn danger" id="rev-confirm" type="button">确认永久吊销</button>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- ==================== STAGE 2: SYSTEM TRAY ==================== -->
+  <div class="stage-view" id="stage-tray">
+    <div class="tray-stage">
+      <div class="mac-menubar">
+        <div style="display:flex;gap:14px;align-items:center;"><span></span><span>Finder</span><span style="opacity:.65;font-weight:400;">文件</span></div>
+        <div style="display:flex;align-items:center;gap:12px;font-weight:500;">
+          <span title="macOS 菜单栏默认只显示 16x16 图标，适配刘海屏" style="display:inline-flex;align-items:center;padding:2px 6px;border-radius:5px;background:rgba(13,148,136,0.16);"><svg id="menubar-svg" width="16" height="16" viewBox="0 0 24 24"></svg></span>
+          <span style="opacity:.75;">Wi‑Fi</span><span>19:28</span>
+        </div>
+      </div>
+      <div class="tray-demo-grid">
+        <div class="tray-popover">
+          <div class="tp-head">
+            <div style="display:flex;align-items:center;gap:9px;">
+              <div class="h-logo" style="width:26px;height:26px;border-radius:7px;"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M9.8 10.2 6.5 7.5M14.2 10.2 17.5 7.5M9.8 13.8 6.5 16.5M14.2 13.8 17.5 16.5"/></svg></div>
+              <div><div style="font-weight:700;font-size:13px;">Hypha · default</div><div style="font-size:11px;color:var(--h-ok-text);font-weight:600;" id="tp-status-sub">● 已连接 · 3 台在线</div></div>
+            </div>
+            <button class="h-switch on" id="tp-master-switch" type="button"></button>
+          </div>
+          <div class="tp-section">
+            <div class="tp-label"><span>本机 · mac</span><span class="h-mono">↓ 1.2 MB/s · ↑ 386 KB/s</span></div>
+            <div class="h-peer-chips" style="margin-top:0;">
+              <button class="h-inline-copy" data-copy="100.64.0.2" data-copy-label="本机 IP" type="button">100.64.0.2</button>
+              <button class="h-inline-copy" data-copy="mac.hypha" data-copy-label="本机域名" type="button">mac.hypha</button>
+            </div>
+          </div>
+          <div class="tp-section">
+            <div class="tp-label"><span>在线设备（点击直接复制）</span><span>3 台</span></div>
+            <div style="display:flex;flex-direction:column;gap:7px;">
+              <div><div style="font-weight:600;font-size:12px;">routeros <span class="h-mono" style="color:var(--h-ok-text);font-size:10.5px;">1ms</span></div><div class="h-peer-chips" style="margin-top:3px;"><button class="h-inline-copy" data-copy="100.64.0.4" data-copy-label="虚拟 IP" type="button">100.64.0.4</button><button class="h-inline-copy" data-copy="routeros.hypha" data-copy-label="域名" type="button">routeros.hypha</button></div></div>
+              <div><div style="font-weight:600;font-size:12px;">hk-relay <span class="h-mono" style="color:var(--h-ok-text);font-size:10.5px;">28ms</span></div><div class="h-peer-chips" style="margin-top:3px;"><button class="h-inline-copy" data-copy="100.64.0.1" data-copy-label="虚拟 IP" type="button">100.64.0.1</button><button class="h-inline-copy" data-copy="hk-relay.hypha" data-copy-label="域名" type="button">hk-relay.hypha</button></div></div>
+              <div><div style="font-weight:600;font-size:12px;">unraid-nas <span class="h-mono" style="color:var(--h-purple);font-size:10.5px;">中继 32ms</span></div><div class="h-peer-chips" style="margin-top:3px;"><button class="h-inline-copy" data-copy="100.64.0.5" data-copy-label="虚拟 IP" type="button">100.64.0.5</button><button class="h-inline-copy" data-copy="unraid-nas.hypha" data-copy-label="域名" type="button">unraid-nas.hypha</button></div></div>
+            </div>
+          </div>
+          <div class="tp-section">
+            <div class="tp-label"><span>全局出口节点</span><span id="tp-exit-label">直接上网</span></div>
+            <div class="tp-exit-pills" id="tp-exit-pills">
+              <button class="tp-exit-btn active" data-tp-exit="直接上网" type="button">直接上网</button>
+              <button class="tp-exit-btn" data-tp-exit="routeros" type="button">routeros</button>
+              <button class="tp-exit-btn" data-tp-exit="hk-relay" type="button">hk-relay</button>
+            </div>
+          </div>
+          <div style="padding:8px 12px;display:flex;justify-content:space-between;background:var(--h-card-subtle);">
+            <button class="h-btn sm primary" id="tp-open-main" type="button">打开主界面</button>
+            <button class="h-btn sm ghost" data-toast="托盘已退出，后台 hyphad 保持运行" type="button">退出托盘</button>
+          </div>
+        </div>
+        <div class="h-card">
+          <h2 class="h-card-title">6 态语义托盘图标（点选预览顶部菜单栏）</h2>
+          <p class="h-card-desc" style="margin-top:4px;">菜单栏默认只放 16×16 图标适配刘海屏；设备 > 6 台时托盘弹窗限高滚动并自动出现搜索框。</p>
+          <div class="icon-grid" id="icon-states">
+            <div class="icon-card active" data-istate="direct"><div id="ic-direct"></div><div style="font-size:11.5px;font-weight:600;margin-top:4px;">直连正常</div></div>
+            <div class="icon-card" data-istate="relay"><div id="ic-relay"></div><div style="font-size:11.5px;font-weight:600;margin-top:4px;">中继转发</div></div>
+            <div class="icon-card" data-istate="exit"><div id="ic-exit"></div><div style="font-size:11.5px;font-weight:600;margin-top:4px;">全局出口</div></div>
+            <div class="icon-card" data-istate="warn"><div id="ic-warn"></div><div style="font-size:11.5px;font-weight:600;margin-top:4px;">异常告警</div></div>
+            <div class="icon-card" data-istate="update"><div id="ic-update"></div><div style="font-size:11.5px;font-weight:600;margin-top:4px;">新版本</div></div>
+            <div class="icon-card" data-istate="off"><div id="ic-off"></div><div style="font-size:11.5px;font-weight:600;margin-top:4px;">暂停/离线</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== STAGE 3: SETUP WIZARD ==================== -->
+  <div class="stage-view" id="stage-setup">
+    <div class="setup-stage">
+      <div class="setup-win">
+        <div class="h-traffic" style="padding:0 0 12px;"><span class="h-dot-mac r"></span><span class="h-dot-mac y"></span><span class="h-dot-mac g"></span></div>
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
+          <div class="h-logo"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M9.8 10.2 6.5 7.5M14.2 10.2 17.5 7.5M9.8 13.8 6.5 16.5M14.2 13.8 17.5 16.5"/></svg></div>
+          <div><div style="font-size:16px;font-weight:700;">欢迎使用 Hypha</div><div style="font-size:12px;color:var(--h-text-2);">零命令行加入现有网络，或直接创建全新 Mesh</div></div>
+        </div>
+        <div class="h-seg" id="setup-tabs" style="width:100%;display:grid;grid-template-columns:1fr 1fr;margin-bottom:14px;">
+          <button class="active" data-stab="join" type="button">加入已有网络</button>
+          <button data-stab="create" type="button">创建新网络</button>
+        </div>
+        <div id="stab-join" style="display:flex;flex-direction:column;gap:10px;">
+          <div><div class="h-kv-label">粘贴邀请码或 hyphactl join 命令</div><textarea class="h-input" rows="2">hypha2_eyJuZXQiOiJob21lLW1lc2giLCJpcCI6IjEwMC42NC4wLjE1In0...</textarea></div>
+          <div class="h-callout info" style="margin-top:0;"><span><strong>✓ 已解析</strong> · 网络 <span class="h-mono">home-mesh</span> · IP <span class="h-mono">100.64.0.15</span> · 23 小时后过期</span></div>
+          <div><div class="h-kv-label">本机设备名</div><input class="h-input" value="macbook-pro"></div>
+          <button class="h-btn primary" style="width:100%;padding:9px;" data-toast="将请求 1 次管理员权限安装服务并自动连通" type="button">加入网络并启用服务</button>
+        </div>
+        <div id="stab-create" style="display:none;flex-direction:column;gap:10px;">
+          <div><div class="h-kv-label">新网络名称</div><input class="h-input" value="my-mesh"></div>
+          <div><div class="h-kv-label">本机设备名（将作为首个 CA 管理节点）</div><input class="h-input" value="macbook-pro"></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div><div class="h-kv-label">虚拟网段 CIDR</div><input class="h-input" value="100.64.0.0/10"></div>
+            <div><div class="h-kv-label">MagicDNS 后缀</div><input class="h-input" value="hypha"></div>
+          </div>
+          <button class="h-btn primary" style="width:100%;padding:9px;" data-toast="正在本地生成根 CA 与节点证书并启动后台服务" type="button">创建网络并启用服务</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="h-toast" id="toast" role="status"><span id="toast-text"></span></div>
+</div>
+
+<script>
+(() => {
+  const scope = document.getElementById('scope');
+  const toastEl = document.getElementById('toast');
+  const toastText = document.getElementById('toast-text');
+  let toastTimer = null;
+  function showToast(msg) {
+    toastText.textContent = msg; toastEl.classList.add('show');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+  }
+
+  // Stage & Page navigation
+  function switchStage(s) {
+    document.querySelectorAll('[data-stage]').forEach(b => b.classList.toggle('active', b.dataset.stage === s));
+    document.querySelectorAll('.stage-view').forEach(v => v.classList.toggle('active', v.id === 'stage-' + s));
+  }
+  function goPage(p) {
+    switchStage('main');
+    document.querySelectorAll('.h-nav-item').forEach(i => i.classList.toggle('active', i.dataset.page === p));
+    document.querySelectorAll('.h-page').forEach(pg => pg.classList.toggle('active', pg.id === 'page-' + p));
+  }
+  document.querySelectorAll('[data-stage]').forEach(b => b.onclick = () => switchStage(b.dataset.stage));
+  document.querySelectorAll('[data-stage-jump]').forEach(b => b.onclick = () => switchStage(b.dataset.stageJump));
+  document.querySelectorAll('.h-nav-item').forEach(b => b.onclick = () => goPage(b.dataset.page));
+  document.getElementById('tp-open-main').onclick = () => goPage('devices');
+
+  // Theme (system / light / dark)
+  let themeMode = 'system';
+  const mqDark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  function applyTheme(m, notify) {
+    themeMode = m;
+    const isDark = m === 'dark' || (m === 'system' && mqDark && mqDark.matches);
+    scope.classList.toggle('dark', Boolean(isDark));
+    document.querySelectorAll('[data-theme]').forEach(b => b.classList.toggle('active', b.dataset.theme === m));
+    if (notify) showToast('外观主题：' + (m === 'system' ? '跟随系统' : m === 'dark' ? '深色' : '浅色'));
+  }
+  document.querySelectorAll('.proto-bar [data-theme]').forEach(b => b.onclick = () => applyTheme(b.dataset.theme, false));
+  document.querySelectorAll('#theme-seg [data-theme]').forEach(b => b.onclick = () => applyTheme(b.dataset.theme, true));
+  if (mqDark && mqDark.addEventListener) mqDark.addEventListener('change', () => { if (themeMode === 'system') applyTheme('system', false); });
+  applyTheme('system', false);
+
+  // Role-based UI (CA Admin 5-tab vs Regular Member 4-tab)
+  let hasCa = true;
+  function setCaMode(isCa) {
+    hasCa = isCa;
+    document.querySelectorAll('[data-ca]').forEach(b => b.classList.toggle('active', (b.dataset.ca === 'yes') === isCa));
+    document.getElementById('nav-security').hidden = !isCa;
+    document.getElementById('member-security-card').hidden = isCa;
+    document.getElementById('invite-open-btn').disabled = !isCa;
+    document.getElementById('invite-open-btn').title = isCa ? '' : '仅持有 CA 私钥的节点可签发邀请码';
+    document.getElementById('self-ca-badge').textContent = isCa ? 'CA 管理节点' : '普通成员节点';
+    document.getElementById('self-ca-badge').className = isCa ? 'h-badge brand' : 'h-badge';
+    document.querySelectorAll('.ca-only-block').forEach(el => el.style.display = isCa ? '' : 'none');
+    if (!isCa && document.getElementById('page-security').classList.contains('active')) goPage('devices');
+    showToast(isCa ? '已切换为：管理员（CA 节点 · 展示「安全策略」）' : '已切换为：普通成员（隐藏「安全策略」· 精简 4 栏）');
+  }
+  document.querySelectorAll('[data-ca]').forEach(b => b.onclick = () => setCaMode(b.dataset.ca === 'yes'));
+
+  // Global Exit Node synchronization (Routes page + cross-page strip + Tray)
+  function setExitNode(val) {
+    document.querySelectorAll('#exit-node-list .h-row').forEach(r => r.classList.toggle('selected', r.dataset.exit === val));
+    const isOff = val === 'off';
+    document.getElementById('exit-summary-badge').textContent = isOff ? '当前：直接上网' : '当前出口：' + val;
+    const strip = document.getElementById('global-exit-strip');
+    strip.hidden = isOff;
+    if (!isOff) document.getElementById('global-exit-text').textContent = `当前全局出口：${val}（全局流量经此节点转发）`;
+    document.getElementById('tp-exit-label').textContent = isOff ? '直接上网' : val;
+    document.querySelectorAll('#tp-exit-pills .tp-exit-btn').forEach(x => x.classList.toggle('active', x.dataset.tpExit === (isOff ? '直接上网' : val)));
+    setMenubarState(isOff ? 'direct' : 'exit');
+  }
+  document.querySelectorAll('#exit-node-list .h-row').forEach(r => r.onclick = () => { setExitNode(r.dataset.exit); showToast(r.dataset.exit === 'off' ? '已关闭全局出口' : '已切换全局出口：' + r.dataset.exit); });
+  document.getElementById('global-exit-off').onclick = () => { setExitNode('off'); showToast('已关闭全局出口'); };
+  document.querySelectorAll('#tp-exit-pills .tp-exit-btn').forEach(b => b.onclick = () => { const v = b.dataset.tpExit === '直接上网' ? 'off' : b.dataset.tpExit; setExitNode(v); showToast('已切换出口：' + b.dataset.tpExit); });
+
+  // Pause / Resume
+  let paused = false;
+  document.getElementById('pause-btn').onclick = (e) => {
+    paused = !paused;
+    document.getElementById('live-dot').classList.toggle('paused', paused);
+    const t = document.getElementById('state-tag'); t.classList.toggle('paused', paused); t.textContent = paused ? '已暂停' : '已连接';
+    document.getElementById('rate-dn').textContent = paused ? '0.0 B/s' : '1.24 MB/s';
+    document.getElementById('rate-up').textContent = paused ? '0.0 B/s' : '386 KB/s';
+    e.currentTarget.classList.toggle('resume', paused);
+    e.currentTarget.textContent = paused ? '▶ 恢复连接' : '⏸ 暂停连接';
+    showToast(paused ? '已暂停连接' : '已恢复连接');
+  };
+
+  // Routes switches & CIDR validation
+  document.getElementById('toggle-adv-exit').onclick = (e) => showToast(e.currentTarget.classList.toggle('on') ? '已通告本机为出口节点' : '已关闭本机出口通告');
+  document.getElementById('toggle-accept').onclick = (e) => { const on = e.currentTarget.classList.toggle('on'); document.getElementById('accept-label').textContent = on ? '接收已开启' : '接收已关闭'; document.getElementById('subnet-list').style.opacity = on ? '1' : '0.45'; showToast(on ? '已开启接收远端子网' : '已关闭接收远端子网'); };
+  let savedAdv = '';
+  const advInput = document.getElementById('adv-input'), advSave = document.getElementById('adv-save'), advCancel = document.getElementById('adv-cancel'), advErr = document.getElementById('adv-error');
+  const cidrRe = /^(\d{1,3}\.){3}\d{1,3}\/(\d|[12]\d|3[0-2])$/;
+  function validateAdv() {
+    const raw = advInput.value.trim(), dirty = raw !== savedAdv;
+    advCancel.hidden = !dirty;
+    if (!raw) { advErr.hidden = true; advInput.classList.remove('invalid'); advSave.disabled = !dirty; return true; }
+    const bad = raw.split(/[,\n]+/).map(s=>s.trim()).filter(Boolean).find(p => !cidrRe.test(p) || p.split('/')[0].split('.').some(o=>Number(o)>255));
+    if (bad) { advErr.textContent = 'CIDR 格式无效：' + bad; advErr.hidden = false; advInput.classList.add('invalid'); advSave.disabled = true; return false; }
+    advErr.hidden = true; advInput.classList.remove('invalid'); advSave.disabled = !dirty; return true;
+  }
+  advInput.oninput = validateAdv;
+  advCancel.onclick = () => { advInput.value = savedAdv; validateAdv(); };
+  document.getElementById('adv-fill-lan').onclick = () => { advInput.value = '192.168.31.0/24'; validateAdv(); };
+  advSave.onclick = () => { if (!validateAdv()) return; savedAdv = advInput.value.trim(); const n = savedAdv ? savedAdv.split(/[,\n]+/).filter(Boolean).length : 0; const st = document.getElementById('adv-status'); st.textContent = n ? `已通告 ${n} 条` : '未配置'; st.className = n ? 'h-badge ok' : 'h-badge'; validateAdv(); showToast('已热更新本机通告子网'); };
+
+  // Devices filter, expand & ping
+  let devFilter = 'all';
+  function applyDevFilter() {
+    const q = (document.getElementById('dev-search').value || '').trim().toLowerCase();
+    document.querySelectorAll('.dev-row').forEach(r => {
+      const ok = (devFilter === 'all' || (r.dataset.tags || '').includes(devFilter)) && (!q || r.textContent.toLowerCase().includes(q));
+      r.style.display = ok ? '' : 'none';
+      const d = document.getElementById('detail-' + r.dataset.id);
+      if (d && !ok) { d.classList.remove('open'); r.classList.remove('expanded'); }
+    });
+  }
+  document.querySelectorAll('#dev-filters .h-pill').forEach(p => p.onclick = () => { devFilter = p.dataset.filter; document.querySelectorAll('#dev-filters .h-pill').forEach(x=>x.classList.toggle('active', x===p)); applyDevFilter(); });
+  document.getElementById('dev-search').oninput = applyDevFilter;
+  document.querySelectorAll('.dev-row').forEach(r => r.onclick = (e) => { if (e.target.closest('button')) return; const d = document.getElementById('detail-' + r.dataset.id); if (d) { r.classList.toggle('expanded', d.classList.toggle('open')); } });
+  document.querySelectorAll('[data-ping]').forEach(b => b.onclick = (e) => { e.stopPropagation(); document.getElementById('ping-title').textContent = '实测 Ping · ' + b.dataset.ping; document.getElementById('ping-body').innerHTML = 'seq=1 · 0.9 ms<br>seq=2 · 1.1 ms<br>seq=3 · 1.0 ms<br>seq=4 · 1.2 ms<br><strong style="color:var(--h-ok-text)">汇总：发送 4 / 收到 4 / 丢包 0% / 平均 1.1 ms</strong>'; document.getElementById('ping-box').hidden = false; });
+  document.getElementById('ping-close').onclick = () => { document.getElementById('ping-box').hidden = true; };
+
+  // Topology tabs & Matrix Ping
+  document.querySelectorAll('#diag-tabs button').forEach(b => b.onclick = () => { const m = b.dataset.diag; document.querySelectorAll('#diag-tabs button').forEach(x=>x.classList.toggle('active', x===b)); ['matrix','dijkstra','doctor'].forEach(k => document.getElementById('diag-' + k).hidden = k !== m); });
+  document.querySelectorAll('[data-mping]').forEach(c => c.onclick = () => { document.getElementById('mping-body').textContent = '路径：' + c.dataset.mping + ' · 3/3 成功 · 0% 丢包'; document.getElementById('matrix-ping-box').hidden = false; });
+  document.getElementById('mping-close').onclick = () => { document.getElementById('matrix-ping-box').hidden = true; };
+
+  // Collapsible Logs
+  const logs = [
+    { ts: '19:21:02', lvl: 'INFO', mod: 'engine', msg: 'Noise IK handshake completed with routeros (direct, 1ms)' },
+    { ts: '19:21:04', lvl: 'INFO', mod: 'dns', msg: 'MagicDNS listening on 100.64.0.2:53 (*.hypha verified)' },
+    { ts: '19:22:18', lvl: 'WARN', mod: 'nat', msg: 'Direct UDP punch to unraid-nas timed out; using relay hk-relay (32ms)' },
+    { ts: '19:24:41', lvl: 'WARN', mod: 'doctor', msg: 'Detected 198.18.0.0/15 Fake-IP route; ensure *.hypha bypasses proxy' },
+    { ts: '19:25:15', lvl: 'ERROR', mod: 'peer', msg: 'Peer iphone-pro keepalive expired (42m ago); marked offline' }
+  ];
+  let logLvl = 'ALL';
+  function renderLogs() {
+    const q = (document.getElementById('log-search').value || '').trim().toLowerCase();
+    const items = logs.filter(l => (logLvl === 'ALL' || l.lvl === logLvl) && (!q || (l.mod + ' ' + l.msg).toLowerCase().includes(q)));
+    document.getElementById('log-view').innerHTML = items.length ? items.map(l => `<div class="h-log-line"><span class="h-log-ts">${l.ts}</span><span class="h-log-lvl ${l.lvl}">${l.lvl}</span><span style="color:#94a3b8">[${l.mod}]</span><span>${l.msg}</span></div>`).join('') : '<div style="color:#64748b">无匹配日志</div>';
+  }
+  renderLogs();
+  const logDrawer = document.getElementById('log-drawer'), logToggleBtn = document.getElementById('log-toggle-btn');
+  function setLogsOpen(open) { logDrawer.hidden = !open; logToggleBtn.textContent = open ? '收起日志 ⌃' : '查看实时日志 ⌄'; }
+  logToggleBtn.onclick = () => setLogsOpen(logDrawer.hidden);
+  document.getElementById('jump-logs').onclick = () => { goPage('settings'); setLogsOpen(true); showToast('已展开实时后台日志'); };
+  document.querySelectorAll('#log-filters .h-pill').forEach(p => p.onclick = () => { logLvl = p.dataset.lvl; document.querySelectorAll('#log-filters .h-pill').forEach(x=>x.classList.toggle('active', x===p)); renderLogs(); });
+  document.getElementById('log-search').oninput = renderLogs;
+  document.getElementById('log-refresh').onclick = () => { logs.push({ ts: '19:28:11', lvl: 'INFO', mod: 'ipc', msg: 'Refreshed daemon snapshot (tunnel_ready=true)' }); renderLogs(); showToast('已刷新日志'); };
+
+  // Software Update two-phase demo + Ignore
+  let dlReady = false, ignoredUpd = false;
+  const updBtn = document.getElementById('upd-dl-btn'), updIgnore = document.getElementById('upd-ignore-btn');
+  updIgnore.onclick = () => {
+    ignoredUpd = !ignoredUpd;
+    updIgnore.textContent = ignoredUpd ? '恢复提醒' : '忽略此版本';
+    document.getElementById('upd-badge').textContent = ignoredUpd ? '已忽略 v0.2.1' : '发现 v0.2.1';
+    document.getElementById('upd-badge').className = ignoredUpd ? 'h-badge' : 'h-badge brand';
+    showToast(ignoredUpd ? '已忽略 v0.2.1 更新提醒' : '已恢复 v0.2.1 更新提醒');
+  };
+  updBtn.onclick = () => {
+    if (dlReady) { showToast('已触发 1 次管理员授权，1 秒内原子切换并重启'); return; }
+    document.getElementById('upd-progress').hidden = false; updBtn.disabled = true;
+    let p = 0;
+    const t = setInterval(() => {
+      p = Math.min(100, p + 25); document.getElementById('upd-fill').style.width = p + '%'; document.getElementById('upd-pct').textContent = p + '%';
+      if (p >= 100) { clearInterval(t); dlReady = true; document.getElementById('upd-stage-text').textContent = '✓ 签名与完整性校验通过，已就绪'; updBtn.disabled = false; updBtn.textContent = '立即重启更新至 v0.2.1'; showToast('v0.2.1 已在用户态下载就绪'); }
+    }, 200);
+  };
+  document.getElementById('upd-check-btn').onclick = () => showToast('发现新版本 v0.2.1（当前 v0.2.0）');
+
+  // Security Policy (ACL & Temporary Block vs Permanent CRL)
+  let aclSeq = 12, crlSeq = 3, aclDirty = false, lastMatchedRule = -1;
+  let policy = defaultPolicy();
+  let crlActive = [
+    { name: 'routeros', ip: '100.64.0.4', id: '12cf23a7', online: true, blocked: false },
+    { name: 'hk-relay', ip: '100.64.0.1', id: '9a01f4c2', online: true, blocked: false },
+    { name: 'unraid-nas', ip: '100.64.0.5', id: '77e2b910', online: true, blocked: false },
+    { name: 'iphone-pro', ip: '100.64.0.8', id: '4d81c0ef', online: false, blocked: false }
+  ];
+  let crlRevoked = [{ name: 'old-laptop', ip: '100.64.0.6', id: 'a3f901cc', at: '2026-12-10' }];
+  function defaultPolicy() {
+    return {
+      mode: 'audit', default_action: 'deny',
+      groups: { admin: ['mac'], infra: ['hk-relay', 'routeros', 'unraid-nas'], guest: ['iphone-pro'] },
+      rules: [
+        { action: 'allow', src: ['group:admin'], dst: ['*:*'] },
+        { action: 'allow', src: ['group:infra'], dst: ['group:infra:icmp,22,8081'] },
+        { action: 'allow', src: ['group:guest'], dst: ['unraid-nas:443,8096'] },
+        { action: 'allow', src: ['group:admin'], dst: ['exit:routeros'] }
+      ]
+    };
+  }
+  function toToml() {
+    let s = `mode = "${policy.mode}"\ndefault_action = "${policy.default_action}"\n\n[groups]\n`;
+    Object.entries(policy.groups).forEach(([k, m]) => { s += `${k} = [${m.map(x=>`"${x}"`).join(', ')}]\n`; });
+    policy.rules.forEach((r, i) => { s += `\n# 规则 #${i+1}\n[[rules]]\naction = "${r.action}"\nsrc = [${r.src.map(x=>`"${x}"`).join(', ')}]\ndst = [${r.dst.map(x=>`"${x}"`).join(', ')}]\n`; });
+    return s;
+  }
+  function matchSrc(spec, n) { return spec === '*' || (spec.startsWith('group:') ? (policy.groups[spec.slice(6)] || []).includes(n) : spec === n); }
+  function matchDst(spec, tgt, proto) {
+    if (spec === '*:*' || spec === '*') return true;
+    if (tgt.startsWith('exit:')) return spec === tgt || spec === 'exit:*';
+    const [th, tp = ''] = tgt.split(':'), ci = spec.lastIndexOf(':');
+    const dh = ci >= 0 ? spec.slice(0, ci) : spec, dp = ci >= 0 ? spec.slice(ci + 1) : '*';
+    const hostOk = dh === '*' || dh === th || (dh.startsWith('group:') && (policy.groups[dh.slice(6)] || []).includes(th));
+    if (!hostOk) return false;
+    if (dp === '*') return true;
+    const ps = dp.split(',').map(x=>x.trim().toLowerCase());
+    return proto === 'icmp' ? ps.includes('icmp') : ps.includes(tp);
+  }
+  function evalAcl(f, t, p) {
+    for (let i = 0; i < policy.rules.length; i++) {
+      const r = policy.rules[i];
+      if (r.src.some(s => matchSrc(s, f)) && r.dst.some(d => matchDst(d, t, p))) return { action: r.action, ruleIndex: i };
+    }
+    return { action: policy.default_action, ruleIndex: -1 };
+  }
+  function renderAcl() {
+    document.querySelectorAll('#acl-mode-seg button').forEach(b => b.classList.toggle('active', b.dataset.mode === policy.mode));
+    document.querySelectorAll('#acl-default-seg button').forEach(b => b.classList.toggle('active', b.dataset.def === policy.default_action));
+    const grid = document.getElementById('groups-grid'); grid.innerHTML = '';
+    const nodes = ['mac', 'routeros', 'hk-relay', 'unraid-nas', 'iphone-pro'];
+    Object.entries(policy.groups).forEach(([g, ms]) => {
+      const u = nodes.filter(n => !ms.includes(n));
+      const box = document.createElement('div'); box.className = 'group-box';
+      box.innerHTML = `<div class="group-head"><span class="group-name">group:${g}</span>${u.length ? `<button class="h-btn sm ghost" data-add-g="${g}" type="button">＋ ${u[0]}</button>` : ''}</div><div style="display:flex;flex-wrap:wrap;gap:4px;">${ms.map(m=>`<span class="m-chip">${m}<button data-rm-g="${g}" data-rm-m="${m}" type="button">×</button></span>`).join('')}</div>`;
+      grid.appendChild(box);
+    });
+    grid.querySelectorAll('[data-rm-g]').forEach(b => b.onclick = () => { policy.groups[b.dataset.rmG] = policy.groups[b.dataset.rmG].filter(x=>x!==b.dataset.rmM); aclDirty = true; renderAcl(); });
+    grid.querySelectorAll('[data-add-g]').forEach(b => b.onclick = () => { const n = nodes.find(x => !policy.groups[b.dataset.addG].includes(x)); if (n) { policy.groups[b.dataset.addG].push(n); aclDirty = true; renderAcl(); } });
+    document.getElementById('toml-area').value = toToml();
+    runSim();
+    const lock = policy.mode === 'enforce' && evalAcl('mac', 'hk-relay:8081', 'tcp').action === 'deny';
+    document.getElementById('lockout-warn').hidden = !lock;
+    document.getElementById('acl-publish').disabled = lock;
+    document.getElementById('nav-rule-cnt').textContent = String(policy.rules.length);
+    document.getElementById('sec-summary').textContent = `已生效 ACL seq #${aclSeq} · ${policy.mode === 'audit' ? '观察模式' : '强制生效'} · ${policy.rules.length} 条规则 · CRL seq #${crlSeq}（已吊销 ${crlRevoked.length} 台）`;
+    document.getElementById('dirty-hint').textContent = aclDirty ? `有未发布草稿（发布将升至 seq #${aclSeq+1}）` : `策略与当前全网一致（seq #${aclSeq}）`;
+    document.getElementById('acl-publish').textContent = `签名并全网发布 (seq #${aclSeq+1})`;
+  }
+  function renderRules() {
+    const rl = document.getElementById('rule-list'); rl.innerHTML = '';
+    policy.rules.forEach((r, i) => {
+      const row = document.createElement('div');
+      row.className = 'rule-row' + (i === lastMatchedRule ? (r.action === 'allow' ? ' matched-allow' : ' matched-deny') : '');
+      const tc = t => t.startsWith('group:') ? 'tok grp' : t.startsWith('exit:') ? 'tok exit' : 'tok';
+      row.innerHTML = `<span class="h-mono" style="font-size:11.5px;color:var(--h-text-3)">#${i+1}</span><button class="rule-action-btn ${r.action}" data-ta="${i}" type="button">${r.action==='allow'?'✓ 允许':'✕ 拒绝'}</button><div style="display:flex;flex-wrap:wrap;gap:4px;">${r.src.map(t=>`<span class="${tc(t)}">${t}</span>`).join('')}</div><span style="color:var(--h-text-3)">→</span><div style="display:flex;flex-wrap:wrap;gap:4px;">${r.dst.map(t=>`<span class="${tc(t)}">${t}</span>`).join('')}</div><div><button class="icon-op" data-del="${i}" type="button">×</button></div>`;
+      rl.appendChild(row);
+    });
+    rl.querySelectorAll('[data-ta]').forEach(b => b.onclick = () => { const i = Number(b.dataset.ta); policy.rules[i].action = policy.rules[i].action === 'allow' ? 'deny' : 'allow'; aclDirty = true; renderAcl(); });
+    rl.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { policy.rules.splice(Number(b.dataset.del), 1); aclDirty = true; renderAcl(); });
+  }
+  function runSim() {
+    const f = document.getElementById('sim-from').value, t = document.getElementById('sim-to').value.trim() || 'unraid-nas:8096', p = document.getElementById('sim-proto').value;
+    const res = evalAcl(f, t, p); lastMatchedRule = res.ruleIndex;
+    const box = document.getElementById('sim-result'); box.className = 'sim-result ' + res.action;
+    document.getElementById('sim-result-text').textContent = (res.action==='allow'?'✓ 允许：':'✕ 拒绝：') + `${f} → ${t} (${p.toUpperCase()})`;
+    document.getElementById('sim-result-rule').textContent = res.ruleIndex >= 0 ? `命中规则 #${res.ruleIndex+1}` : '命中默认策略';
+    renderRules();
+  }
+  document.querySelectorAll('#sec-tabs button').forEach(b => b.onclick = () => { const t = b.dataset.sectab; document.querySelectorAll('#sec-tabs button').forEach(x=>x.classList.toggle('active', x===b)); document.getElementById('panel-acl').style.display = t === 'acl' ? 'flex' : 'none'; document.getElementById('panel-crl').style.display = t === 'crl' ? 'flex' : 'none'; });
+  document.querySelectorAll('#acl-mode-seg button').forEach(b => b.onclick = () => { policy.mode = b.dataset.mode; aclDirty = true; renderAcl(); });
+  document.querySelectorAll('#acl-default-seg button').forEach(b => b.onclick = () => { policy.default_action = b.dataset.def; aclDirty = true; renderAcl(); });
+  document.querySelectorAll('#acl-view-seg button').forEach(b => b.onclick = () => { const v = b.dataset.view; document.querySelectorAll('#acl-view-seg button').forEach(x=>x.classList.toggle('active', x===b)); document.getElementById('acl-visual').style.display = v==='visual'?'flex':'none'; document.getElementById('acl-toml-card').hidden = v!=='toml'; });
+  document.getElementById('add-group-btn').onclick = () => { const g = 'team' + (Object.keys(policy.groups).length+1); policy.groups[g] = []; aclDirty = true; renderAcl(); };
+  const arp = document.getElementById('add-rule-panel');
+  document.getElementById('toggle-add-rule').onclick = () => arp.hidden = !arp.hidden;
+  document.getElementById('nr-cancel').onclick = () => arp.hidden = true;
+  document.getElementById('nr-confirm').onclick = () => { policy.rules.push({ action: document.getElementById('nr-action').value, src: [document.getElementById('nr-src').value.trim()], dst: [document.getElementById('nr-dst').value.trim()] }); arp.hidden = true; aclDirty = true; renderAcl(); };
+  document.getElementById('sim-run').onclick = runSim; document.getElementById('sim-from').onchange = runSim; document.getElementById('sim-proto').onchange = runSim;
+  document.getElementById('acl-reset').onclick = () => { policy = defaultPolicy(); aclDirty = false; renderAcl(); showToast('已还原策略'); };
+  document.getElementById('acl-publish').onclick = () => { aclSeq++; aclDirty = false; renderAcl(); showToast(`✓ 已签名并全网推送 ACL (seq #${aclSeq})`); };
+
+  // CRL + Reversible Temporary Block
+  let pendingRev = null;
+  const revModal = document.getElementById('revoke-modal');
+  function renderCrl() {
+    const al = document.getElementById('crl-active-list');
+    al.innerHTML = crlActive.map(d => `<div class="h-row"><div><div class="h-row-title"><span class="h-live-dot" style="${d.online?'':'background:var(--h-text-3);box-shadow:none;'}"></span>${d.name} <span class="h-badge h-mono">${d.ip}</span> ${d.blocked?'<span class="h-badge warn">已临时禁用 (ACL)</span>':''}</div><div class="h-row-meta h-mono">Node ID: ${d.id}</div></div><div style="display:flex;gap:6px;"><button class="h-btn sm ${d.blocked?'primary':'warn'}" data-blk="${d.id}" type="button">${d.blocked?'恢复访问':'临时禁用'}</button><button class="h-btn sm danger" data-rev="${d.id}" type="button">永久吊销</button></div></div>`).join('');
+    al.querySelectorAll('[data-blk]').forEach(b => b.onclick = () => {
+      const d = crlActive.find(x => x.id === b.dataset.blk);
+      d.blocked = !d.blocked;
+      if (d.blocked) { policy.rules.unshift({ action: 'deny', src: [d.name], dst: ['*:*'] }); }
+      else { policy.rules = policy.rules.filter(r => !(r.action === 'deny' && r.src.length === 1 && r.src[0] === d.name && r.dst[0] === '*:*')); }
+      aclDirty = true; renderAcl(); renderCrl();
+      showToast(d.blocked ? `已添加置顶 ACL 临时禁用 ${d.name}（随时可恢复）` : `已移除临时禁用规则，恢复 ${d.name} 访问`);
+    });
+    al.querySelectorAll('[data-rev]').forEach(b => b.onclick = () => { pendingRev = crlActive.find(x => x.id === b.dataset.rev); document.getElementById('rev-target-info').textContent = `设备名：${pendingRev.name}\n虚拟 IP：${pendingRev.ip}\nNode ID：${pendingRev.id}`; revModal.classList.add('open'); });
+    document.getElementById('crl-revoked-list').innerHTML = crlRevoked.map(d => `<div class="h-row"><div><div class="h-row-title" style="color:var(--h-text-2)">${d.name} <span class="h-badge danger">已永久吊销</span></div><div class="h-row-meta h-mono">Node ID: ${d.id} · 原 IP: ${d.ip} · ${d.at}</div></div></div>`).join('');
+    document.getElementById('crl-seq-badge').textContent = `seq #${crlSeq} · ${crlRevoked.length} 台`;
+  }
+  document.getElementById('rev-close').onclick = () => revModal.classList.remove('open');
+  document.getElementById('rev-cancel').onclick = () => revModal.classList.remove('open');
+  document.getElementById('rev-confirm').onclick = () => {
+    if (!pendingRev) return;
+    crlActive = crlActive.filter(x => x.id !== pendingRev.id);
+    crlRevoked.unshift({ ...pendingRev, at: '刚刚' });
+    crlSeq++; revModal.classList.remove('open');
+    showToast(`✓ 已签发累计 CRL (seq #${crlSeq}) 并全网永久吊销 ${pendingRev.name}`);
+    pendingRev = null; renderCrl(); renderAcl();
+  };
+
+  // Tray Icons
+  function traySvg(st, sz = 24) {
+    const m = {
+      direct: { r: '#0d9488', c: '#10b981', b: '' },
+      relay:  { r: '#0284c7', c: '#38bdf8', b: '' },
+      exit:   { r: '#7c3aed', c: '#a78bfa', b: '<path d="M16 4h4v4M15 9l5-5" stroke="#7c3aed" stroke-width="2.2" fill="none" stroke-linecap="round"/>' },
+      warn:   { r: '#d97706', c: '#f59e0b', b: '<circle cx="19" cy="19" r="4.5" fill="#f59e0b"/><text x="19" y="21.5" text-anchor="middle" fill="#fff" font-size="7" font-weight="800">!</text>' },
+      update: { r: '#0d9488', c: '#10b981', b: '<circle cx="19.5" cy="4.5" r="3.5" fill="#2563eb" stroke="#fff" stroke-width="1.2"/>' },
+      off:    { r: '#94a3b8', c: '#94a3b8', b: '' }
+    }[st];
+    return `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.2" stroke="${m.r}" stroke-width="2.2" ${st==='relay'?'stroke-dasharray="4 2.5"':''}/><circle cx="12" cy="12" r="3.4" fill="${m.c}"/><circle cx="6.2" cy="7.5" r="1.6" fill="${m.r}"/><circle cx="17.8" cy="16.5" r="1.6" fill="${m.r}"/>${m.b}</svg>`;
+  }
+  ['direct','relay','exit','warn','update','off'].forEach(s => document.getElementById('ic-' + s).innerHTML = traySvg(s, 26));
+  function setMenubarState(s) {
+    document.getElementById('menubar-svg').outerHTML = traySvg(s, 16).replace('<svg ', '<svg id="menubar-svg" ');
+    document.querySelectorAll('#icon-states .icon-card').forEach(c => c.classList.toggle('active', c.dataset.istate === s));
+  }
+  setMenubarState('direct');
+  document.querySelectorAll('#icon-states .icon-card').forEach(c => c.onclick = () => setMenubarState(c.dataset.istate));
+  document.getElementById('tp-master-switch').onclick = (e) => { const on = e.currentTarget.classList.toggle('on'); document.getElementById('tp-status-sub').textContent = on ? '● 已连接 · 3 台在线' : '● 已暂停 · 后台待命'; setMenubarState(on ? 'direct' : 'off'); };
+
+  // Setup tabs, Modals, Simple switches & Copy
+  document.querySelectorAll('#setup-tabs button').forEach(b => b.onclick = () => { const m = b.dataset.stab; document.querySelectorAll('#setup-tabs button').forEach(x=>x.classList.toggle('active', x===b)); document.getElementById('stab-join').style.display = m==='join'?'flex':'none'; document.getElementById('stab-create').style.display = m==='create'?'flex':'none'; });
+  document.querySelectorAll('#tray-copy-seg button, #chan-seg button').forEach(b => b.onclick = () => { b.parentElement.querySelectorAll('button').forEach(x=>x.classList.remove('active')); b.classList.add('active'); showToast('已切换为：' + b.textContent); });
+  document.querySelectorAll('[data-simple-switch]').forEach(s => s.onclick = () => { s.classList.toggle('on'); showToast('设置已保存'); });
+  document.querySelectorAll('[data-copy]').forEach(el => el.onclick = (e) => { e.stopPropagation(); const v = el.dataset.copy, l = el.dataset.copyLabel ? el.dataset.copyLabel + '：' : ''; if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(v).catch(()=>{}); if (el.classList.contains('h-inline-copy')) { el.classList.add('copied'); setTimeout(()=>el.classList.remove('copied'), 900); } showToast('已复制' + l + v); });
+  document.querySelectorAll('[data-toast]').forEach(el => el.onclick = () => showToast(el.dataset.toast));
+
+  const invModal = document.getElementById('invite-modal');
+  document.getElementById('invite-open-btn').onclick = () => invModal.classList.add('open');
+  document.getElementById('invite-close').onclick = () => invModal.classList.remove('open');
+
+  const unModal = document.getElementById('uninstall-modal');
+  document.getElementById('uninstall-open-btn').onclick = () => unModal.classList.add('open');
+  document.getElementById('uninst-close').onclick = () => unModal.classList.remove('open');
+  document.getElementById('uninst-cancel').onclick = () => unModal.classList.remove('open');
+  document.getElementById('uninst-confirm').onclick = () => {
+    const wipe = document.getElementById('uninst-wipe').checked;
+    unModal.classList.remove('open');
+    showToast(wipe ? '已卸载后台服务并备份清理本地配置（退出网络）' : '已卸载后台服务（保留本地配置）');
+  };
+
+  renderAcl();
+  renderCrl();
+})();
+</script>
+</body>
+</html>

@@ -15,6 +15,7 @@ use hypha_transport::Transport;
 use tokio::net::lookup_host;
 
 use crate::config::{now_unix_ms, now_unix_secs};
+use crate::crl;
 use crate::nat_status::{publish_nat_report, PROBE_TIMEOUT};
 use crate::state::SharedNode;
 
@@ -54,7 +55,7 @@ pub(crate) async fn handle_stun_response(shared: &SharedNode, data: &[u8], from:
 pub(crate) async fn handle_gossip(shared: &SharedNode, packet: Packet) {
     // 3-tier backwards-compatible deserialization for seamless zero-downtime rolling upgrades:
     // v3 (advertisements + crl + subnets) -> v2 (advertisements + crl) -> v1 (advertisements only).
-    let msg = if let Ok(m) = bincode::deserialize::<GossipMessage>(&packet.payload) {
+    let mut msg = if let Ok(m) = bincode::deserialize::<GossipMessage>(&packet.payload) {
         m
     } else if let Ok((advertisements, crl)) = bincode::deserialize::<(
         Vec<hypha_protocol::PeerAdvertisement>,
@@ -79,7 +80,20 @@ pub(crate) async fn handle_gossip(shared: &SharedNode, packet: Packet) {
     };
     let updated = {
         let mut ctrl = shared.control.write().await;
-        ctrl.router.ingest_gossip(msg, now_unix_secs())
+        let mut revoked = false;
+        if let Some(crl) = msg.crl.take().filter(|crl| {
+            ctrl.router
+                .crl()
+                .is_none_or(|current| crl.seq > current.seq)
+        }) {
+            let ca_pub = ctrl.ca_pub;
+            let path = crl::store_path(ctrl.config_path.as_ref(), &ca_pub);
+            match crl::apply(&mut ctrl.router, &ca_pub, path.as_deref(), crl) {
+                Ok(()) => revoked = true,
+                Err(error) => tracing::warn!(%error, "could not apply gossiped Mesh CRL"),
+            }
+        }
+        usize::from(revoked) + ctrl.router.ingest_gossip(msg, now_unix_secs())
     };
     if updated > 0 {
         tracing::debug!(

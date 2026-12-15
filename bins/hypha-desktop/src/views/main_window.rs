@@ -3,8 +3,8 @@ use gpui_component::input::InputState;
 use hypha_protocol::{MatrixSnapshot, MeshSnapshot, PingResult};
 
 use super::{
-    open, widgets::*, ClosePanel, FocusSearch, Page, ShowDevices, ShowRoutes, ShowSettings,
-    ShowTopology, WindowKind,
+    open, widgets::*, ClosePanel, FocusSearch, Page, ShowDevices, ShowRoutes, ShowSecurity,
+    ShowSettings, ShowTopology, WindowKind,
 };
 use crate::{
     app_state::AppState,
@@ -16,10 +16,19 @@ pub struct MainWindow {
     pub app: Entity<AppState>,
     pub search: Entity<InputState>,
     pub routes: Entity<InputState>,
+    route_baseline: String,
+    identity: Option<u32>,
     pub invite_name: Entity<InputState>,
+    pub invite_hours: Entity<InputState>,
+    pub invite_relay: bool,
+    pub invite_generation: u64,
     pub invite_ip: Entity<InputState>,
-    pub remote_from: Entity<InputState>,
-    pub remote_to: Entity<InputState>,
+    pub security: super::security::SecurityEditor,
+    pub sort: super::devices::DeviceSort,
+    pub diagnosis_tab: usize,
+    pub hide_offline: bool,
+    pub offline_import: bool,
+    pub clear_identity: bool,
     pub log_search: Entity<InputState>,
     pub filter: super::devices::DeviceFilter,
     pub expanded: Option<u32>,
@@ -27,12 +36,16 @@ pub struct MainWindow {
     pub perspective: Option<Box<MeshSnapshot>>,
     pub graph_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub matrix: Option<(MatrixSnapshot, std::time::SystemTime)>,
+    pub log_polling: bool,
+    pub log_reading: bool,
     pub logs: Option<String>,
     pub log_level: &'static str,
     pub log_autoscroll: bool,
     pub log_scroll: gpui::ScrollHandle,
+    pub log_anchor: gpui::ScrollAnchor,
+    pub content_scroll: gpui::ScrollHandle,
     pub crl: Option<(u64, Vec<String>)>,
-    pub invite_token: Option<String>,
+    pub invite_token: Option<super::invite_modal::Invitation>,
     pub invite_replace: bool,
     pub confirm: Option<super::settings::Confirmation>,
     pub working: Option<&'static str>,
@@ -53,22 +66,54 @@ impl MainWindow {
             .as_ref()
             .map(|s| s.advertised_routes.join(", "))
             .unwrap_or_default();
-        let search = entry(window, cx, "搜索设备名、IP 或节点 ID", "");
-        let routes = entry(window, cx, "192.168.1.0/24, 10.0.0.0/24", routes);
+        let search = entry(window, cx, "搜索名称 / IP / ID", "");
+        let route_baseline = routes;
+        let routes = entry(
+            window,
+            cx,
+            "192.168.1.0/24, 10.0.0.0/24",
+            route_baseline.clone(),
+        );
+        let identity = app
+            .read(cx)
+            .state
+            .status
+            .as_ref()
+            .map(|status| status.self_id);
         let invite_name = entry(window, cx, "设备名称", "");
         let invite_ip = entry(window, cx, "固定 IP（选填）", "");
+        let invite_hours = entry(window, cx, "有效期（小时）", "24");
         let log_search = entry(window, cx, "搜索日志", "");
-        for field in [&search, &routes, &invite_name, &invite_ip, &log_search] {
+        for field in [
+            &search,
+            &routes,
+            &invite_name,
+            &invite_ip,
+            &invite_hours,
+            &log_search,
+        ] {
             watch(field, cx);
         }
+        let content_scroll = gpui::ScrollHandle::new();
         Self {
+            log_anchor: gpui::ScrollAnchor::for_handle(content_scroll.clone()),
+            content_scroll,
+            security: super::security::SecurityEditor::new(window, cx),
+            sort: Default::default(),
+            diagnosis_tab: 0,
+            hide_offline: false,
+            offline_import: false,
+            clear_identity: false,
             app,
             search,
             routes,
+            route_baseline,
+            identity,
             invite_name,
             invite_ip,
-            remote_from: entry(window, cx, "源设备", ""),
-            remote_to: entry(window, cx, "目标设备", ""),
+            invite_hours,
+            invite_relay: false,
+            invite_generation: 0,
             log_search,
             filter: Default::default(),
             expanded: None,
@@ -76,6 +121,8 @@ impl MainWindow {
             perspective: None,
             graph_bounds: Default::default(),
             matrix: None,
+            log_polling: false,
+            log_reading: false,
             logs: None,
             log_level: "全部",
             log_autoscroll: true,
@@ -139,117 +186,238 @@ impl MainWindow {
         );
     }
 
-    fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub(super) fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Security && !self.app.read(cx).state.has_ca_key {
+            return;
+        }
+        if self.app.read(cx).page != page {
+            self.content_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
         self.app.update(cx, |app, cx| {
             app.page = page;
             cx.notify();
         });
-        if page == Page::Settings {
-            self.load_crl(cx);
+        if page == Page::Security {
+            self.load_acl(cx);
+        }
+        if page == Page::Settings && self.app.read(cx).settings_logs && !self.log_polling {
+            self.start_log_polling(cx);
         }
     }
 
     fn sidebar(&self, palette: Palette, cx: &mut Context<Self>) -> gpui::Div {
         let app = self.app.read(cx);
-        let page = app.page;
-        let status = app.state.status.clone();
-        let version = app.update.current_version.clone();
-        let mesh = app.state.mesh.as_ref();
-        let rates = mesh.map(|mesh| {
-            format!(
-                "↓ {}/s   ↑ {}/s",
-                bytes(mesh.total_rx_bps),
-                bytes(mesh.total_tx_bps)
-            )
-        });
+        let status = app.state.status.as_ref();
+        let mesh = app.state.mesh.as_deref();
         let update = app
             .update
             .actionable_version(app.preferences.ignored_update_version.as_deref())
             .is_some();
-        let busy = app.busy;
+        let network = status.map_or("未连接网络", |status| status.network_name.as_str());
+        let cidr = app
+            .state
+            .cidr
+            .as_deref()
+            .or_else(|| mesh.map(|mesh| mesh.cidr.as_str()));
+        let counts = mesh.map(|mesh| {
+            format!(
+                "{}/{}",
+                if status.is_some_and(|status| status.paused) {
+                    0
+                } else {
+                    mesh.nodes.iter().filter(|node| node.online).count()
+                },
+                mesh.nodes.len()
+            )
+        });
+        let rules = mesh.map(|mesh| mesh.acl.rule_count.to_string());
+        let paused = status.is_some_and(|status| status.paused);
+        let (label, color) = if paused {
+            ("已暂停", palette.warning)
+        } else if status.is_some() {
+            ("已连接", palette.success)
+        } else {
+            ("离线", palette.quiet)
+        };
+        let rate = |label, value| {
+            div()
+                .debug_selector(|| format!("sidebar-rate-{label}"))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .whitespace_nowrap()
+                .child(muted(label, palette))
+                .child(mono(format!("{}/s", bytes(value))))
+        };
+        let state = self.app.clone();
         div()
-            .w(px(216.))
+            .w(px(224.))
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
-            .p_4()
-            .gap_2()
+            .px(px(12.))
+            .pb(px(12.))
+            .pt(px(if cfg!(target_os = "linux") { 18. } else { 42. }))
+            .gap(px(12.))
             .bg(palette.sidebar)
             .border_r_1()
             .border_color(palette.border)
             .child(
                 div()
-                    .text_2xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .mb_3()
-                    .child("Hypha"),
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(brand(palette))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(title("Hypha"))
+                            .child(
+                                mono(network.to_owned())
+                                    .truncate()
+                                    .text_color(palette.muted),
+                            )
+                            .children(
+                                cidr.map(|cidr| mono(cidr.to_owned()).text_color(palette.quiet)),
+                            ),
+                    ),
             )
-            .children(
-                Page::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (section, label))| {
-                        button(
-                            ("nav", i),
-                            if section == Page::Settings && update {
-                                format!("{label}  ●")
-                            } else {
-                                label.to_owned()
-                            },
-                            palette,
-                            page == section,
-                            true,
-                            cx.listener(move |view, _, _, cx| view.go(section, cx)),
-                        )
-                    }),
+            .child(
+                div().flex().flex_col().gap(px(3.)).children(
+                    Page::ALL
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, (page, _))| *page != Page::Security || app.state.has_ca_key)
+                        .map(|(i, (page, label))| {
+                            let active = page == app.page;
+                            let icon = ["monitor", "route", "network", "shield", "settings"][i];
+                            div()
+                                .debug_selector(|| format!("nav-{i}"))
+                                .id(("nav", i))
+                                .role(gpui::Role::Button)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .p(px(9.))
+                                .rounded(px(8.))
+                                .text_size(px(13.))
+                                .text_color(if active { palette.text } else { palette.muted })
+                                .when(active, |row| {
+                                    row.bg(palette.nav_active)
+                                        .shadow_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                })
+                                .hover(move |row| {
+                                    row.bg(if active {
+                                        palette.nav_active
+                                    } else {
+                                        palette.nav_hover
+                                    })
+                                })
+                                .child(line_icon(
+                                    icon,
+                                    if active {
+                                        palette.accent
+                                    } else {
+                                        palette.muted
+                                    },
+                                    16.,
+                                ))
+                                .child(div().flex_1().child(label))
+                                .children(
+                                    match page {
+                                        Page::Devices => counts.clone(),
+                                        Page::Security => rules.clone(),
+                                        _ => None,
+                                    }
+                                    .map(|count| badge(count, palette.muted, palette)),
+                                )
+                                .children(
+                                    (page == Page::Settings && update)
+                                        .then(|| dot(palette.accent).size(px(7.))),
+                                )
+                                .on_click(cx.listener(move |view, _, _, cx| view.go(page, cx)))
+                        }),
+                ),
             )
             .child(div().flex_1())
             .child(
                 card(palette)
-                    .child(muted(format!("v{version}"), palette))
-                    .child(match status {
-                        Some(status) => {
-                            let paused = status.paused;
-                            let app = self.app.clone();
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(status.self_name)
-                                .child(muted(
-                                    if paused {
-                                        "已暂停"
-                                    } else {
-                                        "后台已连接"
-                                    },
-                                    palette,
-                                ))
-                                .children(rates.map(mono))
-                                .child(button(
-                                    "pause",
-                                    if paused {
-                                        "恢复连接"
-                                    } else {
-                                        "暂停连接"
-                                    },
-                                    palette,
-                                    false,
-                                    !busy,
-                                    move |_, _, cx| {
-                                        app.update(cx, |app, cx| {
-                                            app.change(
-                                                hypha_protocol::ControlRequest::SetPaused {
-                                                    paused: !paused,
-                                                },
-                                                cx,
-                                            )
-                                        })
-                                    },
-                                ))
-                        }
-                        None => muted("后台服务离线", palette),
-                    }),
+                    .px(px(10.))
+                    .py(px(10.))
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(dot(color))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(
+                                        status
+                                            .map_or("本机", |status| status.self_name.as_str())
+                                            .to_owned(),
+                                    ),
+                            )
+                            .child(badge(label, color, palette)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(7.))
+                            .bg(palette.subtle)
+                            .p(px(6.))
+                            .child(rate("↓ 下载", mesh.map_or(0, |mesh| mesh.total_rx_bps)))
+                            .child(rate("↑ 上传", mesh.map_or(0, |mesh| mesh.total_tx_bps))),
+                    )
+                    .child(button(
+                        "pause",
+                        if paused {
+                            "▶ 恢复连接"
+                        } else {
+                            "Ⅱ 暂停连接"
+                        },
+                        palette,
+                        paused,
+                        status.is_some() && !app.busy,
+                        move |_, _, cx| {
+                            state.update(cx, |app, cx| {
+                                app.change(
+                                    hypha_protocol::ControlRequest::SetPaused { paused: !paused },
+                                    cx,
+                                )
+                            });
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        mono(format!("v{}", app.update.current_version)).text_color(palette.quiet),
+                    )
+                    .children(status.map(|status| {
+                        copy_chip(
+                            "sidebar-ip",
+                            status.self_ip.to_string(),
+                            self.app.clone(),
+                            palette,
+                            false,
+                            cx,
+                        )
+                    })),
             )
     }
 }
@@ -258,16 +426,50 @@ impl gpui::Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app = self.app.read(cx);
         let dark = app.preferences.theme.dark(window.appearance());
-        let page = app.page;
+        let page = if app.page == Page::Security && !app.state.has_ca_key {
+            Page::Devices
+        } else {
+            app.page
+        };
         let state = app.state.clone();
-        let invite = app.invite;
+        let jump_to_logs = app.jump_to_logs && page == Page::Settings;
+        let invite = app.invite && app.state.can_invite;
         let busy = app.busy;
         let palette = Palette::new(dark);
         use_theme(dark, window, cx);
+        if let Some(status) = &state.status {
+            let changed_identity = self.identity != Some(status.self_id);
+            let advertised = status.advertised_routes.join(", ");
+            if changed_identity
+                || (self.routes.read(cx).value().as_str() == self.route_baseline
+                    && self.route_baseline != advertised)
+            {
+                self.routes.update(cx, |field, cx| {
+                    field.set_value(advertised.clone(), window, cx)
+                });
+            }
+            self.route_baseline = advertised;
+            if changed_identity {
+                self.identity = Some(status.self_id);
+                self.expanded = None;
+                self.perspective = None;
+                self.matrix = None;
+                self.ping = None;
+                self.security.revoke = None;
+                self.invite_token = None;
+                self.invite_generation = self.invite_generation.wrapping_add(1);
+            }
+        }
+        if jump_to_logs {
+            self.log_anchor.scroll_to(window, cx);
+            let app = self.app.clone();
+            window.on_next_frame(move |_, cx| app.update(cx, |app, _| app.jump_to_logs = false));
+        }
         let content = if page != Page::Settings && state.status.is_none() {
             let app = self.app.clone();
             card(palette)
-                .child(title(if state.initial {
+                .child(line_icon("network", palette.quiet, 22.))
+                .child(heading(if state.initial {
                     "正在连接后台服务…"
                 } else {
                     "后台服务离线"
@@ -280,25 +482,46 @@ impl gpui::Render for MainWindow {
                     },
                     palette,
                 ))
-                .child(button(
-                    "offline-setup",
-                    if state.has_config {
-                        "启动或修复后台服务"
-                    } else {
-                        "设置 Hypha 网络"
-                    },
-                    palette,
-                    true,
-                    !busy,
-                    move |_, _, cx| {
-                        app.update(cx, |_, cx| open(cx, WindowKind::Setup { switching: false }))
-                    },
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(button(
+                            "offline-setup",
+                            if state.has_config {
+                                "启动后台服务"
+                            } else {
+                                "设置 Hypha 网络"
+                            },
+                            palette,
+                            true,
+                            !busy,
+                            move |_, _, cx| {
+                                app.update(cx, |_, cx| {
+                                    open(cx, WindowKind::Setup { switching: false })
+                                })
+                            },
+                        ))
+                        .child(action(
+                            "offline-switch",
+                            "切换或加入网络",
+                            palette,
+                            ButtonStyle::Secondary,
+                            !busy,
+                            cx.listener(|view, _, _, cx| {
+                                view.app.update(cx, |_, cx| {
+                                    open(cx, WindowKind::Setup { switching: true })
+                                })
+                            }),
+                        )),
+                )
         } else {
             match page {
                 Page::Devices => self.devices(&state, palette, cx),
                 Page::Routes => self.routes(&state, palette, cx),
                 Page::Topology => self.topology(&state, palette, cx),
+                Page::Security => self.security(&state, palette, window, cx),
                 Page::Settings => self.settings(&state, palette, cx),
             }
         };
@@ -312,12 +535,7 @@ impl gpui::Render for MainWindow {
                     false,
                     true,
                     cx.listener(|view, _, _, cx| {
-                        view.app.update(cx, |app, cx| {
-                            app.settings_logs = true;
-                            cx.notify();
-                        });
-                        view.go(Page::Settings, cx);
-                        view.read_logs(cx);
+                        view.show_logs(cx);
                     }),
                 ))
         });
@@ -327,31 +545,75 @@ impl gpui::Render for MainWindow {
                 palette,
             ))
         });
-        let update = self.app.read(cx);
-        let update_banner = (page != Page::Settings)
-            .then(|| {
-                update
-                    .update
-                    .actionable_version(update.preferences.ignored_update_version.as_deref())
-                    .map(|version| {
-                        let message = if update.update.staged.is_some() {
-                            format!("v{version} 已下载就绪")
-                        } else {
-                            format!("发现 Hypha v{version}")
-                        };
-                        card(palette).child(button(
-                            "update-banner",
-                            message,
-                            palette,
-                            false,
-                            true,
-                            cx.listener(|view, _, _, cx| view.go(Page::Settings, cx)),
-                        ))
+        let exit_strip = state.status.as_ref().and_then(|status| {
+            let exit_state = status.exit_node_status.state;
+            if status.exit_off()
+                || exit_state == hypha_protocol::ExitNodeState::Unknown && !status.can_close_exit()
+            {
+                return None;
+            }
+            let message = if exit_state == hypha_protocol::ExitNodeState::Active {
+                status
+                    .active_exit_node
+                    .as_ref()
+                    .filter(|_| {
+                        status
+                            .readiness
+                            .as_ref()
+                            .is_some_and(|ready| ready.tunnel_ready)
+                            && !status.paused
                     })
-            })
-            .flatten();
+                    .map(|node| {
+                        let rtt = status
+                            .peers
+                            .iter()
+                            .find(|peer| &peer.name == node)
+                            .and_then(|peer| peer.rtt_ms)
+                            .map_or_else(String::new, |ms| format!(" ({ms} ms)"));
+                        format!("当前全局出口：{node}{rtt}")
+                    })
+                    .or_else(|| status.exit_description())?
+            } else {
+                status.exit_description()?
+            };
+            let app = self.app.clone();
+            let color = if status.active_exit_node.is_some() {
+                palette.purple
+            } else {
+                palette.warning
+            };
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(8.))
+                    .debug_selector(|| "global-exit".into())
+                    .bg(color.opacity(0.12))
+                    .text_color(color)
+                    .child(message)
+                    .child(action(
+                        "close-global-exit",
+                        "关闭出口",
+                        palette,
+                        ButtonStyle::Secondary,
+                        status.can_close_exit() && !busy,
+                        move |_, _, cx| {
+                            app.update(cx, |app, cx| {
+                                app.change(
+                                    hypha_protocol::ControlRequest::SetExitNode { target: None },
+                                    cx,
+                                )
+                            })
+                        },
+                    )),
+            )
+        });
         let activity = self.working.map(|message| muted(message, palette));
         let overlay = invite.then(|| self.invite_modal(palette, cx));
+        let revoke = self.revoke_confirmation(palette, cx);
         let confirmation = self
             .confirm
             .map(|action| self.confirmation(action, palette, cx));
@@ -363,9 +625,18 @@ impl gpui::Render for MainWindow {
             .bg(palette.surface)
             .text_color(palette.text)
             .font_family(ui_font())
+            .text_size(px(13.))
             .on_action(cx.listener(|view, _: &ShowDevices, _, cx| view.go(Page::Devices, cx)))
             .on_action(cx.listener(|view, _: &ShowRoutes, _, cx| view.go(Page::Routes, cx)))
             .on_action(cx.listener(|view, _: &ShowTopology, _, cx| view.go(Page::Topology, cx)))
+            .on_action(cx.listener(|view, _: &ShowSecurity, _, cx| {
+                let page = if view.app.read(cx).state.has_ca_key {
+                    Page::Security
+                } else {
+                    Page::Settings
+                };
+                view.go(page, cx);
+            }))
             .on_action(cx.listener(|view, _: &ShowSettings, _, cx| view.go(Page::Settings, cx)))
             .on_action(cx.listener(|view, _: &FocusSearch, window, cx| {
                 view.go(Page::Devices, cx);
@@ -374,32 +645,59 @@ impl gpui::Render for MainWindow {
             }))
             .on_action(cx.listener(|view, _: &ClosePanel, _, cx| {
                 view.confirm = None;
+                view.security.revoke = None;
+                view.dismiss_invite(cx);
                 view.ping = None;
-                view.app.update(cx, |app, cx| {
-                    app.invite = false;
-                    cx.notify();
-                });
                 cx.notify();
             }))
             .child(self.sidebar(palette, cx))
             .child(
                 div()
                     .id("content")
+                    .debug_selector(|| "content".into())
+                    .track_scroll(&self.content_scroll)
                     .flex_1()
+                    .min_w_0()
                     .h_full()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .children(location)
-                    .children(warning)
-                    .children(update_banner)
-                    .children(activity)
-                    .child(content),
+                    .px(px(24.))
+                    .pt(px(if cfg!(target_os = "linux") { 20. } else { 40. }))
+                    .pb(px(20.))
+                    .child(
+                        div()
+                            .max_w(px(780.))
+                            .w_full()
+                            .min_w_0()
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .children(exit_strip)
+                            .children(location)
+                            .children(warning)
+                            .children(activity)
+                            .child(content),
+                    ),
             )
+            .children((!cfg!(target_os = "linux")).then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(32.))
+                    .child(
+                        gpui_component::TitleBar::new()
+                            .h(px(32.))
+                            .border_b_0()
+                            .bg(gpui::transparent_black())
+                            .text_color(palette.muted),
+                    )
+            }))
             .children(overlay)
             .children(confirmation)
+            .children(revoke)
             .children(toast(&self.app, palette, cx))
     }
 }
@@ -409,6 +707,91 @@ mod tests {
     use super::*;
     use gpui::{AppContext, TestAppContext};
     use gpui_component::Root;
+
+    #[gpui::test]
+    fn long_live_logs_scroll_without_widening_settings(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::desktop::Paths {
+            config: directory.path().join("node.toml"),
+            explicit_socket: None,
+        };
+        cx.update(gpui_component::init);
+        let app = cx.new(|_| {
+            let mut app = AppState::for_tests(paths);
+            app.page = Page::Settings;
+            app
+        });
+        let (root, mut visual) = cx.add_window_view({
+            let app = app.clone();
+            move |window, cx| {
+                let main = cx.new(|cx| MainWindow::new(app, window, cx));
+                Root::new(main, window, cx)
+            }
+        });
+        let window_width = px(760.);
+        visual.simulate_resize(gpui::size(window_width, px(560.)));
+        visual.run_until_parked();
+        let selectors = [
+            "content",
+            "settings-preferences",
+            "settings-updates",
+            "settings-security",
+            "settings-maintenance",
+            "external-endpoint",
+            "auto-update",
+            "export-diagnostics",
+        ];
+        let horizontal_bounds = |visual: &mut gpui::VisualTestContext| {
+            selectors.map(|selector| {
+                let bounds = visual
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("Missing settings element {selector}"));
+                assert!(
+                    bounds.right() <= window_width,
+                    "{selector} exceeds window width"
+                );
+                (bounds.left(), bounds.right())
+            })
+        };
+        let before = horizontal_bounds(&mut visual);
+        let main = visual.update(|_, cx| {
+            root.read(cx)
+                .view()
+                .clone()
+                .downcast::<MainWindow>()
+                .unwrap()
+        });
+        let scroll = visual.update(|_, cx| {
+            main.update(cx, |main, cx| {
+                main.logs = Some(format!(
+                    "INFO {}\n{}",
+                    "x".repeat(8192),
+                    "WARN sample\n".repeat(32)
+                ));
+                cx.notify();
+                main.log_scroll.clone()
+            })
+        });
+        for expanded in [true, false] {
+            visual.update(|_, cx| {
+                // Use an in-memory log snapshot so the drawer never reads host logs.
+                app.update(cx, |app, cx| {
+                    app.settings_logs = expanded;
+                    cx.notify();
+                })
+            });
+            visual.run_until_parked();
+            assert_eq!(horizontal_bounds(&mut visual), before);
+            let drawer = visual.debug_bounds("log-drawer");
+            assert_eq!(drawer.is_some(), expanded);
+            if let Some(drawer) = drawer {
+                assert_eq!(drawer.size.height, px(220.));
+                assert!(drawer.right() < before[4].1);
+                assert!(scroll.max_offset().x > px(1000.));
+                assert!(scroll.max_offset().y > px(0.));
+            }
+        }
+    }
 
     #[gpui::test]
     fn native_window_routes_keyboard_actions_to_the_selected_page(cx: &mut TestAppContext) {
@@ -436,6 +819,140 @@ mod tests {
             "ctrl-4"
         };
         view.simulate_keystrokes(shortcut);
-        assert_eq!(cx.read(|cx| app.read(cx).page), Page::Settings);
+        assert_eq!(view.update(|_, cx| app.read(cx).page), Page::Settings);
+        view.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.state.has_ca_key = true;
+                cx.notify();
+            })
+        });
+        view.simulate_keystrokes(shortcut);
+        assert_eq!(view.update(|_, cx| app.read(cx).page), Page::Security);
+        view.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-5"
+        } else {
+            "ctrl-5"
+        });
+        assert_eq!(view.update(|_, cx| app.read(cx).page), Page::Settings);
+    }
+
+    #[gpui::test]
+    fn visual_acceptance_for_role_routes_copy_logs_and_empty_states(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::desktop::Paths {
+            config: directory.path().join("node.toml"),
+            explicit_socket: None,
+        };
+        cx.update(gpui_component::init);
+        let response: hypha_protocol::ControlResponse = serde_json::from_value(serde_json::json!({"Status": {
+            "network_name": "qa-mesh", "self_id": 1, "self_name": "desktop", "self_ip": "100.64.0.1",
+            "listen_addr": "127.0.0.1:51820", "external_addr": null, "is_relay": false, "dns_domain": "hypha",
+            "peers": [{"node_id": 2, "name": "offline", "virtual_ip": "100.64.0.2", "is_relay": false,
+                "direct_addr": null, "next_hop": null, "path": [], "rtt_ms": null, "session_established": false, "last_seen_secs_ago": 600}],
+            "advertised_routes": ["10.0.0.0/24"], "exit_node_status": { "state": "off", "remaining_split_routes": [], "error": null }
+        }})).unwrap();
+        let status = crate::desktop::Status::try_from(response).unwrap();
+        let app = cx.new(|_| {
+            let mut app = AppState::for_tests(paths);
+            app.state.initial = false;
+            app.state.status = Some(status.clone());
+            app
+        });
+        let (main, mut visual) = cx.add_window_view({
+            let app = app.clone();
+            move |window, cx| {
+                let main = cx.new(|cx| MainWindow::new(app, window, cx));
+                Root::new(main, window, cx)
+            }
+        });
+        visual.simulate_resize(gpui::size(px(760.), px(560.)));
+        visual.run_until_parked();
+        let click = |visual: &mut gpui::VisualTestContext, id| {
+            let bounds = visual
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing control: {id}"));
+            visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+            visual.run_until_parked();
+        };
+        assert!(visual.debug_bounds("nav-3").is_none());
+        let download = visual.debug_bounds("sidebar-rate-↓ 下载").unwrap();
+        let upload = visual.debug_bounds("sidebar-rate-↑ 上传").unwrap();
+        assert_eq!(download.size, upload.size);
+        assert!(download.bottom() <= upload.top());
+        click(&mut visual, "device-ip-2");
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "100.64.0.2"
+        );
+        assert!(visual.debug_bounds("node-id-2").is_none());
+        click(&mut visual, "device-domain-2");
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "offline.hypha"
+        );
+        assert!(visual.debug_bounds("node-id-2").is_none());
+        click(&mut visual, "device-row-2");
+        assert!(visual.debug_bounds("node-id-2").is_some());
+        click(&mut visual, "nav-1");
+        assert_eq!(
+            visual.debug_bounds("advertise-exit").unwrap().size,
+            gpui::size(px(38.), px(22.))
+        );
+        assert_eq!(
+            visual.debug_bounds("accept-routes").unwrap().size,
+            gpui::size(px(38.), px(22.))
+        );
+        assert!(visual.debug_bounds("reset-routes").is_none());
+        assert!(visual.debug_bounds("global-exit").is_none());
+        click(&mut visual, "sidebar-ip");
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "100.64.0.1"
+        );
+        visual.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.state.has_ca_key = true;
+                let status = app.state.status.as_mut().unwrap();
+                status.requested_exit_node = Some("gateway".into());
+                status.exit_node_status.state = hypha_protocol::ExitNodeState::Waiting;
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("nav-3").is_some());
+        assert!(visual.debug_bounds("global-exit").is_some());
+        click(&mut visual, "nav-4");
+        assert!(visual.debug_bounds("global-exit").is_some());
+        assert!(visual.debug_bounds("log-drawer").is_none());
+        visual.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                // The drawer renders through its usual state while log I/O stays out of this test.
+                app.settings_logs = true;
+                app.state.status = Some(status.clone());
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("log-drawer").is_some());
+        visual.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.page = Page::Devices;
+                app.state.status.as_mut().unwrap().peers.clear();
+                app.state.can_invite = true;
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("first-device-empty").is_some());
+        visual.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.state.status = None;
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("offline-setup").is_some());
+        assert!(visual.debug_bounds("offline-switch").is_some());
+        drop(main);
     }
 }

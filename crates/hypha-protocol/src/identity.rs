@@ -1,7 +1,10 @@
 use std::io::Cursor;
 use std::net::{Ipv4Addr, SocketAddr};
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::ProtocolError, gossip::PeerAdvertisement, packet::NodeId};
@@ -44,6 +47,12 @@ pub struct RevocationList {
 }
 
 impl RevocationList {
+    pub fn encode_b64(&self) -> Result<String, ProtocolError> {
+        let raw =
+            bincode::serialize(self).map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+        Ok(STANDARD.encode(raw))
+    }
+
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut unsigned = self.clone();
         unsigned.ca_signature.clear();

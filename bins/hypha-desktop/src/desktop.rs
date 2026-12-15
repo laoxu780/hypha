@@ -35,7 +35,7 @@ impl Paths {
     }
 
     pub fn preferences(&self) -> PathBuf {
-        self.dir().join("desktop.json")
+        self.dir().join("preferences.toml")
     }
 
     fn candidates(&self) -> Vec<PathBuf> {
@@ -63,7 +63,7 @@ impl Paths {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyPreference {
     #[default]
@@ -171,7 +171,9 @@ pub fn check_for_updates_blocking() -> Result<(
         mirrors: Vec::new(),
         manifest_urls: None,
     })?;
-    let cached = hypha_updater::stage::cached(&checked, &cache);
+    let cached = (checked.eligibility == hypha_updater::manifest::Eligibility::Available)
+        .then(|| hypha_updater::stage::cached(&checked, &cache))
+        .flatten();
     Ok((checked, cached))
 }
 
@@ -188,19 +190,27 @@ pub fn localize_update_error(error: &anyhow::Error, context: &str) -> String {
     } else {
         context
     };
-    format!("{heading} · {text}")
+    heading.into()
 }
 
 impl Preferences {
     pub fn load(paths: &Paths) -> Self {
-        std::fs::read(paths.preferences())
+        std::fs::read_to_string(paths.preferences())
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|text| toml::from_str(&text).ok())
+            .or_else(|| {
+                std::fs::read(paths.dir().join("desktop.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            })
             .unwrap_or_default()
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        write_private(&paths.preferences(), &serde_json::to_vec_pretty(self)?)
+        write_private(
+            &paths.preferences(),
+            toml::to_string_pretty(self)?.as_bytes(),
+        )
     }
 }
 
@@ -227,6 +237,10 @@ pub struct Status {
     pub peers: Vec<PeerStatusInfo>,
 }
 
+pub fn matches_exit_target(target: &str, name: &str, ip: std::net::Ipv4Addr) -> bool {
+    target.eq_ignore_ascii_case(name) || target.parse::<std::net::Ipv4Addr>() == Ok(ip)
+}
+
 impl Status {
     pub fn domain(&self, name: &str) -> String {
         format!("{name}.{}", self.dns_domain)
@@ -240,6 +254,21 @@ impl Status {
         } else {
             self.requested_exit_node.as_deref()
         }
+    }
+
+    pub fn exit_target_matches(&self, target: &str, name: &str) -> bool {
+        target.eq_ignore_ascii_case(name)
+            || self.peers.iter().any(|peer| {
+                peer.name.eq_ignore_ascii_case(name)
+                    && matches_exit_target(target, &peer.name, peer.virtual_ip)
+            })
+    }
+
+    pub fn exit_target_name<'a>(&'a self, target: &'a str) -> &'a str {
+        self.peers
+            .iter()
+            .find(|peer| matches_exit_target(target, &peer.name, peer.virtual_ip))
+            .map_or(target, |peer| peer.name.as_str())
     }
 
     pub fn exit_off(&self) -> bool {
@@ -404,6 +433,9 @@ pub struct State {
     pub mesh_error: Option<String>,
     pub has_config: bool,
     pub can_invite: bool,
+    pub has_ca_key: bool,
+    pub cidr: Option<String>,
+    pub cert_expires_at: Option<u64>,
     pub has_pending: bool,
     pub pending_error: Option<String>,
     pub recovery_needed: bool,
@@ -429,6 +461,17 @@ pub async fn request(socket: &Path, request: ControlRequest) -> Result<ControlRe
     }
 }
 
+pub fn verified_ca_secret(config: &NodeConfig) -> Result<Option<[u8; 32]>> {
+    let Some(key) = config.ca_secret()? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        hypha_crypto::ed25519_public_key(&key) == config.ca_pub()?,
+        "本地 CA 私钥与当前网络公钥不匹配"
+    );
+    Ok(Some(key))
+}
+
 pub async fn query(paths: &Paths) -> State {
     query_with_mesh(paths, true).await
 }
@@ -440,9 +483,15 @@ pub async fn query_with_mesh(paths: &Paths, include_mesh: bool) -> State {
     };
     state.read_activation(paths);
     let config = NodeConfig::load(&paths.config).ok();
-    state.can_invite = config
+    state.has_ca_key = config
         .as_ref()
-        .is_some_and(|config| config.ca_secret_hex.is_some());
+        .is_some_and(|config| verified_ca_secret(config).is_ok_and(|key| key.is_some()));
+    state.can_invite = state.has_ca_key;
+    state.cidr = config.as_ref().map(|config| config.cidr.clone());
+    state.cert_expires_at = config
+        .as_ref()
+        .and_then(|config| config.cert().ok())
+        .map(|cert| cert.expires_at);
     let configured_id = config
         .as_ref()
         .and_then(|config| config.cert().ok())
@@ -482,7 +531,7 @@ pub async fn query_with_mesh(paths: &Paths, include_mesh: bool) -> State {
                     if mesh.local_ip == status.self_ip
                         && mesh.network_name == status.network_name =>
                 {
-                    state.can_invite = mesh.can_invite;
+                    state.can_invite = state.has_ca_key && mesh.can_invite;
                     state.mesh = Some(mesh)
                 }
                 Ok(Err(error)) => {
@@ -513,6 +562,15 @@ pub fn display_time(time: u64) -> String {
         .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
         .map(|timestamp| timestamp.to_string().replace('T', " ").replace('Z', " UTC"))
         .unwrap_or_else(|| time.to_string())
+}
+
+pub fn last_check_time(time: u64) -> String {
+    match hypha_config::now_unix_secs().saturating_sub(time) {
+        0..=59 => "刚刚".into(),
+        seconds @ 60..=3599 => format!("{} 分钟前", seconds / 60),
+        seconds @ 3600..=86399 => format!("{} 小时前", seconds / 3600),
+        seconds => format!("{} 天前", seconds / 86400),
+    }
 }
 
 pub fn preview(input: &str) -> Result<Value> {
@@ -761,11 +819,19 @@ pub async fn verify_system_dns(status: &Status) -> Result<()> {
         tokio::net::lookup_host((domain.as_str(), 0)),
     )
     .await;
-    if let Ok(Ok(mut addresses)) = lookup {
-        if addresses.any(|address| address.ip() == std::net::IpAddr::V4(status.self_ip)) {
+    if let Ok(Ok(addresses)) = lookup {
+        let addresses = addresses.map(|address| address.ip()).collect::<Vec<_>>();
+        if addresses.contains(&std::net::IpAddr::V4(status.self_ip)) {
             return Ok(());
         }
+        if let Some(fake) = addresses.into_iter().find(|ip| match ip {
+            std::net::IpAddr::V4(ip) => matches!(ip.octets(), [198, 18 | 19, _, _]),
+            std::net::IpAddr::V6(_) => false,
+        }) {
+            bail!("{domain} 被解析为 {fake}，检测到代理 Fake-IP 冲突");
+        }
     }
+
     Err(anyhow!("系统未能将 {domain} 解析到 {}", status.self_ip))
 }
 
@@ -996,6 +1062,22 @@ mod tests {
             std::fs::read(activation.backup()).unwrap(),
             b"original backup"
         );
+    }
+
+    #[test]
+    fn exit_selection_resolves_names_case_insensitively_and_legacy_ip_targets() {
+        let response: ControlResponse = serde_json::from_value(json!({"Status": {
+            "network_name": "test", "self_id": 1, "self_name": "admin", "self_ip": "100.64.0.1",
+            "listen_addr": "127.0.0.1:51820", "external_addr": null, "is_relay": false, "dns_domain": "hypha",
+            "peers": [{"node_id": 2, "name": "gateway", "virtual_ip": "100.64.0.2", "is_relay": false,
+                "direct_addr": null, "next_hop": null, "path": [], "rtt_ms": null, "session_established": false, "last_seen_secs_ago": 0}]
+        }})).unwrap();
+        let status = Status::try_from(response).unwrap();
+        assert!(status.exit_target_matches("GATEWAY", "gateway"));
+        assert!(status.exit_target_matches("100.64.0.2", "Gateway"));
+        assert!(!status.exit_target_matches("100.64.0.7", "gateway"));
+        assert_eq!(status.exit_target_name("100.64.0.2"), "gateway");
+        assert_eq!(status.exit_target_name("GATEWAY"), "gateway");
     }
 
     #[test]

@@ -572,7 +572,22 @@ impl AclEngine {
 
     pub fn status_snapshot(&self) -> AclStatusSnapshot {
         let policy_guard = self.policy.read().unwrap();
-        let (seq, mode, default_action, rule_count) = match policy_guard.as_ref() {
+        self.snapshot_for(policy_guard.as_ref())
+    }
+
+    pub fn detail(&self) -> hypha_protocol::ControlResponse {
+        let policy_guard = self.policy.read().unwrap();
+        let compiled = policy_guard.as_ref();
+        hypha_protocol::ControlResponse::AclDetail {
+            seq: compiled.map(|p| p.signed.seq),
+            mode: compiled.map(|p| p.signed.mode),
+            policy: compiled.map(|p| p.signed.policy.clone()),
+            stats: self.snapshot_for(compiled),
+        }
+    }
+
+    fn snapshot_for(&self, compiled: Option<&CompiledPolicy>) -> AclStatusSnapshot {
+        let (seq, mode, default_action, rule_count) = match compiled {
             Some(c) => (
                 Some(c.signed.seq),
                 Some(c.signed.mode.as_str().to_string()),

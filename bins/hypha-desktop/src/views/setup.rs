@@ -1,7 +1,7 @@
 use gpui::{
-    div, prelude::*, Context, Div, Entity, ExternalPaths, FocusHandle, Subscription, Window,
+    div, prelude::*, px, Context, Div, Entity, ExternalPaths, FocusHandle, Subscription, Window,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use hypha_config::{NodeConfig, DEFAULT_CIDR};
 
 use super::{open, widgets::*, WindowKind};
@@ -31,7 +31,7 @@ pub struct SetupWindow {
     mode: SetupMode,
     switching: bool,
     advanced: bool,
-    token: Entity<InputState>,
+    token: Entity<TextareaState>,
     join_name: Entity<InputState>,
     network: Entity<InputState>,
     name: Entity<InputState>,
@@ -53,7 +53,9 @@ impl SetupWindow {
         watch(&app, cx);
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
         let mode = initial_mode(&app.read(cx).state, switching);
-        let token = entry(window, cx, "邀请码或 hyphactl join 命令", "");
+        let token =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("邀请码或 hyphactl join 命令"));
+        watch(&token, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let join_name = entry(window, cx, "设备名（选填）", "");
@@ -61,7 +63,7 @@ impl SetupWindow {
         let name = entry(window, cx, "本机设备名称", default_name());
         let cidr = entry(window, cx, "IPv4 网段", DEFAULT_CIDR);
         let domain = entry(window, cx, "MagicDNS 后缀", "hypha");
-        for field in [&token, &join_name, &network, &name, &cidr, &domain] {
+        for field in [&join_name, &network, &name, &cidr, &domain] {
             watch(field, cx);
         }
         Self {
@@ -302,7 +304,14 @@ impl SetupWindow {
         };
         card(palette)
             .child(title("加入已有网络"))
-            .child(Input::new(&self.token).disabled(busy || self.imported.is_some()))
+            .child(muted("粘贴邀请码或 hyphactl join 命令", palette))
+            .child(
+                Textarea::new(&self.token)
+                    .h(px(58.))
+                    .disabled(busy || self.imported.is_some()),
+            )
+            .children(details)
+            .child(muted("本机设备名", palette))
             .child(Input::new(&self.join_name).disabled(busy || self.imported.is_some()))
             .children(name_error.map(|error| {
                 div()
@@ -310,17 +319,22 @@ impl SetupWindow {
                     .text_color(palette.danger)
                     .child(error.to_string())
             }))
-            .children(details)
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(button(
+                    .justify_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(palette.border_strong)
+                    .bg(palette.subtle)
+                    .child(action(
                         "setup-import",
-                        "选择离线 node.toml",
+                        "点击选择或拖入离线 node.toml",
                         palette,
-                        false,
+                        ButtonStyle::Ghost,
                         !busy,
                         cx.listener(|_view, _, _, cx| {
                             cx.spawn(async move |view, cx| {
@@ -370,13 +384,19 @@ impl SetupWindow {
         let valid = self.create(cx).validate();
         card(palette)
             .child(title("创建新网络"))
+            .child(muted("新网络名称", palette))
             .child(Input::new(&self.network).disabled(busy))
+            .child(muted("本机设备名（将作为首个 CA 管理节点）", palette))
             .child(Input::new(&self.name).disabled(busy))
-            .child(button(
+            .child(action(
                 "setup-advanced",
-                "高级配置",
+                if self.advanced {
+                    "高级配置 ⌃"
+                } else {
+                    "高级配置 ⌄"
+                },
                 palette,
-                self.advanced,
+                selection(self.advanced),
                 !busy,
                 cx.listener(|view, _, _, cx| {
                     view.advanced = !view.advanced;
@@ -386,12 +406,19 @@ impl SetupWindow {
             .children(self.advanced.then(|| {
                 div()
                     .flex()
-                    .flex_col()
                     .gap_2()
-                    .child(muted("虚拟网段 CIDR", palette))
-                    .child(Input::new(&self.cidr).disabled(busy))
-                    .child(muted("MagicDNS 后缀", palette))
-                    .child(Input::new(&self.domain).disabled(busy))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(muted("虚拟网段 CIDR", palette))
+                            .child(Input::new(&self.cidr).disabled(busy)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(muted("MagicDNS 后缀", palette))
+                            .child(Input::new(&self.domain).disabled(busy)),
+                    )
             }))
             .children(valid.as_ref().err().map(|error| {
                 div()
@@ -480,31 +507,35 @@ impl gpui::Render for SetupWindow {
                 .flex_col()
                 .gap_3()
                 .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(button(
-                            "join-tab",
-                            "加入已有网络",
-                            palette,
-                            self.mode == SetupMode::Join,
-                            !busy,
-                            cx.listener(|view, _, _, cx| {
-                                view.mode = SetupMode::Join;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(button(
-                            "create-tab",
-                            "创建新网络",
-                            palette,
-                            self.mode == SetupMode::Create,
-                            !busy,
-                            cx.listener(|view, _, _, cx| {
-                                view.mode = SetupMode::Create;
-                                cx.notify();
-                            }),
-                        )),
+                    segment(palette)
+                        .child(
+                            segment_item(
+                                "join-tab",
+                                "加入已有网络",
+                                palette,
+                                self.mode == SetupMode::Join,
+                                !busy,
+                                cx.listener(|view, _, _, cx| {
+                                    view.mode = SetupMode::Join;
+                                    cx.notify();
+                                }),
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            segment_item(
+                                "create-tab",
+                                "创建新网络",
+                                palette,
+                                self.mode == SetupMode::Create,
+                                !busy,
+                                cx.listener(|view, _, _, cx| {
+                                    view.mode = SetupMode::Create;
+                                    cx.notify();
+                                }),
+                            )
+                            .flex_1(),
+                        ),
                 )
                 .child(if self.mode == SetupMode::Join {
                     self.join(palette, cx)
@@ -520,6 +551,7 @@ impl gpui::Render for SetupWindow {
             .bg(palette.surface)
             .text_color(palette.text)
             .font_family(ui_font())
+            .text_size(px(13.))
             .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
                 if !view.app.read(cx).busy && view.mode == SetupMode::Join {
                     if let Some(path) = paths.paths().first() {
@@ -532,15 +564,24 @@ impl gpui::Render for SetupWindow {
                     .id("setup-scroll")
                     .size_full()
                     .overflow_y_scroll()
-                    .p_5()
+                    .px(px(22.))
+                    .pt(px(if cfg!(target_os = "macos") { 42. } else { 16. }))
+                    .pb(px(16.))
                     .flex()
                     .flex_col()
                     .gap_4()
                     .child(
                         div()
-                            .text_2xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("设置 Hypha 网络"),
+                            .flex()
+                            .gap(px(10.))
+                            .items_center()
+                            .child(brand(palette))
+                            .child(
+                                div().child(heading("欢迎使用 Hypha")).child(muted(
+                                    "加入已有网络，或创建自己的 Mesh 网络。",
+                                    palette,
+                                )),
+                            ),
                     )
                     .children(progress.map(|stage| {
                         card(palette)
@@ -584,14 +625,14 @@ impl gpui::Render for SetupWindow {
                             ))
                     }))
                     .child(body)
-                    .child(button(
+                    .child(div().flex().justify_end().child(action(
                         "setup-later",
                         "最小化到托盘",
                         palette,
-                        false,
+                        ButtonStyle::Ghost,
                         !busy,
                         cx.listener(|view, _, window, cx| view.dismiss(window, cx)),
-                    )),
+                    ))),
             )
             .children(toast(&self.app, palette, cx))
     }

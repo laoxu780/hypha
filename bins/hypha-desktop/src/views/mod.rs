@@ -2,14 +2,19 @@ mod devices;
 mod invite_modal;
 mod main_window;
 mod routes;
+mod security;
 mod settings;
 mod setup;
 mod topology;
+#[cfg(not(target_os = "linux"))]
+mod tray_popover;
+#[cfg(not(target_os = "linux"))]
+pub use tray_popover::toggle_popover;
 mod widgets;
 
 use gpui::{
-    actions, prelude::*, px, size, App, Bounds, Context, KeyBinding, TitlebarOptions, WindowBounds,
-    WindowOptions,
+    actions, point, prelude::*, px, size, App, Bounds, Context, KeyBinding, TitlebarOptions,
+    WindowBounds, WindowOptions,
 };
 use gpui_component::Root;
 
@@ -21,15 +26,17 @@ pub enum Page {
     Devices,
     Routes,
     Topology,
+    Security,
     Settings,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str); 4] = [
+    const ALL: [(Self, &'static str); 5] = [
         (Self::Devices, "设备"),
         (Self::Routes, "路由与出口"),
         (Self::Topology, "拓扑与诊断"),
-        (Self::Settings, "设置与安全"),
+        (Self::Security, "安全策略"),
+        (Self::Settings, "系统设置"),
     ];
 }
 
@@ -45,6 +52,7 @@ actions!(
         ShowDevices,
         ShowRoutes,
         ShowTopology,
+        ShowSecurity,
         ShowSettings,
         FocusSearch,
         ClosePanel
@@ -52,15 +60,21 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    let [devices, routes, topology, settings, preferences, search] = if cfg!(target_os = "macos") {
-        ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-,", "cmd-k"]
-    } else {
-        ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-,", "ctrl-k"]
-    };
+    let [devices, routes, topology, security, settings, preferences, search] =
+        if cfg!(target_os = "macos") {
+            [
+                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-,", "cmd-k",
+            ]
+        } else {
+            [
+                "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-,", "ctrl-k",
+            ]
+        };
     cx.bind_keys([
         KeyBinding::new(devices, ShowDevices, None),
         KeyBinding::new(routes, ShowRoutes, None),
         KeyBinding::new(topology, ShowTopology, None),
+        KeyBinding::new(security, ShowSecurity, None),
         KeyBinding::new(settings, ShowSettings, None),
         KeyBinding::new(preferences, ShowSettings, None),
         KeyBinding::new(search, FocusSearch, None),
@@ -98,8 +112,8 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
             let state = cx.entity();
             let view_state = state.clone();
             let (title, width, height) = match kind {
-                WindowKind::Main => ("Hypha", 1050., 740.),
-                WindowKind::Setup { .. } => ("设置 Hypha 网络", 660., 670.),
+                WindowKind::Main => ("Hypha", 980., 680.),
+                WindowKind::Setup { .. } => ("设置 Hypha 网络", 500., 640.),
             };
             let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
             let task = cx.open_window(
@@ -107,9 +121,17 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some(title.into()),
+                        appears_transparent: cfg!(target_os = "macos")
+                            || matches!(kind, WindowKind::Main),
+                        traffic_light_position: cfg!(target_os = "macos")
+                            .then(|| point(px(14.), px(14.))),
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(500.), px(460.))),
+                    app_owns_titlebar_drag: matches!(kind, WindowKind::Main),
+                    window_min_size: Some(match kind {
+                        WindowKind::Main => size(px(760.), px(560.)),
+                        WindowKind::Setup { .. } => size(px(500.), px(460.)),
+                    }),
                     ..Default::default()
                 },
                 move |window, cx| {

@@ -313,6 +313,27 @@ impl Manifest {
         channel: Channel,
         force: bool,
     ) -> Result<Eligibility> {
+        self.evaluate_eligibility(current, last, channel, force, !force)
+    }
+
+    pub(crate) fn install_eligibility(
+        &self,
+        current: &str,
+        last: u64,
+        channel: Channel,
+        force: bool,
+    ) -> Result<Eligibility> {
+        self.evaluate_eligibility(current, last, channel, force, false)
+    }
+
+    fn evaluate_eligibility(
+        &self,
+        current: &str,
+        last: u64,
+        channel: Channel,
+        force: bool,
+        allow_older: bool,
+    ) -> Result<Eligibility> {
         ensure!(
             self.channel == channel,
             "release channel does not match requested channel"
@@ -320,6 +341,9 @@ impl Manifest {
         let current = Version::parse(current)?;
         let target = Version::parse(&self.version)?;
         let order = target.cmp_precedence(&current);
+        if order.is_lt() && allow_older {
+            return Ok(Eligibility::Current);
+        }
         ensure!(!order.is_lt(), "release would downgrade installed version");
         ensure!(
             self.release_seq >= last,
