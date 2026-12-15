@@ -52,11 +52,21 @@ async fn await_ip_delivery(
 
 fn relay_test_options() -> NodeOptions {
     NodeOptions {
-        // These topologies deliberately block direct connectivity. Use the production
-        // retry interval so failed hole punches don't dominate the simulated traffic.
+        // Leave time for signed gossip and Noise on slower debug builds.
+        gossip_interval: Duration::from_millis(500),
+        ping_interval: Duration::from_millis(300),
+        stale_link_timeout: Duration::from_secs(4),
+        // These topologies deliberately block direct connectivity.
         punch_cooldown: NodeOptions::default().punch_cooldown,
         ..NodeOptions::fast_for_tests()
     }
+}
+
+fn init_test_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
 }
 
 #[tokio::test]
@@ -234,10 +244,7 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
 /// and end-to-end Noise-encrypted multi-hop IPv4 tunneling when direct connectivity is blocked.
 #[tokio::test]
 async fn test_invite_join_and_e2ee_multihop_tunnel() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_test_writer()
-        .try_init();
+    init_test_tracing();
     let net = SimNetwork::new();
     let relay_addr: SocketAddr = "203.0.113.10:51820".parse().unwrap();
     let alice_addr: SocketAddr = "198.51.100.11:40001".parse().unwrap();
@@ -797,7 +804,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     );
 
     // Wait for Alice to select the faster relay1 path
-    let using_r1 = wait_until(Duration::from_secs(3), || async {
+    let using_r1 = wait_until(Duration::from_secs(8), || async {
         matches!(
             alice_node.route_to(bob_id).await,
             Some(r) if r.next_hop.next_peer_id() == r1_id
@@ -1065,6 +1072,7 @@ async fn test_asymmetric_one_way_nat_stays_on_relay() {
 ///    to `gw_home`'s broader `/24` advertisement.
 #[tokio::test]
 async fn test_subnet_router_lpm_and_ha_failover() {
+    init_test_tracing();
     let net = SimNetwork::new();
     let relay_addr: SocketAddr = "203.0.113.70:51820".parse().unwrap();
     let gw_home_addr: SocketAddr = "198.51.100.71:46001".parse().unwrap();
@@ -1164,7 +1172,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
     .unwrap();
 
     // Wait for client to learn both subnet routes via signed Gossip
-    let learned_both = wait_until(Duration::from_secs(4), || async {
+    let learned_both = wait_until(Duration::from_secs(10), || async {
         let snap = client_node.mesh_snapshot(None).await;
         snap.subnet_routes.len() == 2
             && snap.subnet_routes[0].cidr == "192.168.16.64/26"

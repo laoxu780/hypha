@@ -16,6 +16,7 @@ jobs:
         env:
           # Concurrent mesh simulations can starve each other's liveness timers on CI runners.
           RUST_TEST_THREADS: 1
+          RUST_LOG: hypha_node=debug,hypha_router=info
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers xvfb
       - run: cargo +stable test --manifest-path bins/hypha-desktop/Cargo.toml --locked

@@ -71,13 +71,32 @@ begin
   Result := Lowercase(RemoveBackslashUnlessRoot(Value));
 end;
 
+function PathEntries(Value: string): TArrayOfString;
+var
+  Start, Index, Count: Integer;
+begin
+  SetArrayLength(Result, 0);
+  Start := 1;
+  for Index := 1 to Length(Value) do begin
+    if Value[Index] = ';' then begin
+      Count := GetArrayLength(Result);
+      SetArrayLength(Result, Count + 1);
+      Result[Count] := Copy(Value, Start, Index - Start);
+      Start := Index + 1;
+    end;
+  end;
+  Count := GetArrayLength(Result);
+  SetArrayLength(Result, Count + 1);
+  Result[Count] := Copy(Value, Start, Length(Value) - Start + 1);
+end;
+
 function PathContains(PathValue, AppPath: string): Boolean;
 var
   Entries: TArrayOfString;
   Index: Integer;
 begin
   Result := False;
-  Entries := SplitString(PathValue, ';');
+  Entries := PathEntries(PathValue);
   for Index := 0 to GetArrayLength(Entries) - 1 do
     if NormalizedPath(Entries[Index]) = NormalizedPath(AppPath) then begin
       Result := True;
@@ -103,20 +122,22 @@ var
   Current, OwnedPath, Updated: string;
   Entries: TArrayOfString;
   Index: Integer;
-  Removed: Boolean;
+  Removed, HasEntry: Boolean;
 begin
   if not RegQueryStringValue(HKLM, InstallKey, 'PathEntry', OwnedPath) then Exit;
   if NormalizedPath(OwnedPath) <> NormalizedPath(ExpandConstant('{app}')) then Exit;
   if not RegQueryStringValue(HKLM, EnvironmentKey, 'Path', Current) then Exit;
-  Entries := SplitString(Current, ';');
+  Entries := PathEntries(Current);
   Updated := '';
   Removed := False;
+  HasEntry := False;
   for Index := 0 to GetArrayLength(Entries) - 1 do begin
     if (not Removed) and (NormalizedPath(Entries[Index]) = NormalizedPath(OwnedPath)) then
       Removed := True
     else begin
-      if Updated <> '' then Updated := Updated + ';';
+      if HasEntry then Updated := Updated + ';';
       Updated := Updated + Entries[Index];
+      HasEntry := True;
     end;
   end;
   if Removed then RegWriteExpandStringValue(HKLM, EnvironmentKey, 'Path', Updated);
