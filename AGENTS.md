@@ -10,11 +10,11 @@ GitHub 仓库：`https://github.com/laoxu780/hypha`（公开仓库）。
 
 ## 仓库目录结构
 
-> **重要提示**：`bins/hypha-desktop` 刻意被**排除**在根 Cargo workspace 之外，以确保无头 Linux / 静态 musl 构建无需依赖 GTK3 或 WebKitGTK。它独立维护自己的 `bins/hypha-desktop/Cargo.toml` 和 `bins/hypha-desktop/Cargo.lock`。
+> **重要提示**：`bins/hypha-desktop` 刻意被**排除**在根 Cargo workspace 之外，以确保无头 Linux / 静态 musl 构建无需依赖 GPUI 或托盘图形库。它独立维护自己的 `bins/hypha-desktop/Cargo.toml` 和 `bins/hypha-desktop/Cargo.lock`。
 
 ```text
 hypha/
-├── Cargo.toml / Cargo.lock        # 无头核心 workspace（crates/* + hypha、hyphad、hypha-ca）
+├── Cargo.toml / Cargo.lock        # 无头核心 workspace（crates/* + hyphactl、hyphad、hypha-ca）
 ├── crates/
 │   ├── hypha-protocol             # 16B 线协议头、NodeCert、InviteToken、CRL、Gossip、ACL、本地 IPC 控制协议
 │   ├── hypha-crypto               # Ed25519 PKI/CRL/ACL 签名、ChaCha20-Poly1305 AEAD、Noise IK 传输加密
@@ -29,7 +29,7 @@ hypha/
 │   ├── hyphactl                      # CLI 客户端、事务化系统服务安装器、`hyphactl update check/apply`
 │   ├── hyphad                     # 无头特权 VPN 后台守护进程
 │   ├── hypha-ca                   # 离线根 CA 工具 + `hypha-ca release` 更新清单签名工具
-│   └── hypha-desktop                 # 独立原生桌面/托盘客户端（tao + wry + tray-icon + ui/*）
+│   └── hypha-desktop                 # 独立原生桌面/托盘客户端（GPUI + tray-icon，视图位于 src/views/）
 ├── packaging/
 │   ├── macos/                     # Info.plist + build_app.sh（按 arm64 / x86_64 分架构构建 Hypha.app）
 │   ├── windows/                   # build_zip.ps1（x86_64-pc-windows-msvc + Wintun 0.14.1）
@@ -76,19 +76,16 @@ hypha/
 提交代码或发起 PR 前，请运行以下检查：
 
 ```bash
-# 1. 无头 workspace 全量锁定测试（所有 crates + hypha、hyphad、hypha-ca）
+# 1. 无头 workspace 全量锁定测试（所有 crates + hyphactl、hyphad、hypha-ca）
 cargo test --workspace --locked
 
 # 2. 独立桌面托盘客户端锁定测试
 cargo test --manifest-path bins/hypha-desktop/Cargo.toml --locked
 
-# 3. Unraid 启动脚本单元测试
+# 3. Unraid 启动脚本与配置保存测试（需要 PHP CLI）
 python3 packaging/unraid/test_rc.py
 
-# 4. 桌面 WebView DOM 测试（需在 HYPHA_DOM_DEPENDENCIES 指定 happy-dom 依赖目录）
-HYPHA_DOM_DEPENDENCIES=/path/to/happy-dom-dir node bins/hypha-desktop/tests/desktop-dom.mjs
-
-# 5. 空白字符与格式卫生检查
+# 4. 空白字符与格式卫生检查
 git diff --check
 ```
 
@@ -127,4 +124,4 @@ git diff --check
 - **禁止提交密钥与构建产物**：严禁提交 `dist/`、`target/`、`.DS_Store`、`node.toml`、`ca.toml` 及发布签名私钥。
 - **语言风格约定**：
   - 核心 Rust 代码注释、CLI `--help` 文本与内部错误信息：使用简洁英文。
-  - 桌面端界面（`bins/hypha-desktop/ui/*`、托盘菜单项、面向用户的桌面通知）与 `docs/USER_MANUAL.md`：使用清晰自然的简体中文（`zh-CN`）。
+  - 桌面端界面（`bins/hypha-desktop/src/views/*`、托盘菜单项、面向用户的桌面通知）与 `docs/USER_MANUAL.md`：使用清晰自然的简体中文（`zh-CN`）。

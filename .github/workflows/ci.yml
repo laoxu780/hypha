@@ -16,8 +16,14 @@ jobs:
           # Concurrent mesh simulations can starve each other's liveness timers on CI runners.
           RUST_TEST_THREADS: 1
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers xvfb
       - run: cargo +stable test --manifest-path bins/hypha-desktop/Cargo.toml --locked
+      - if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: xvfb-run -a cargo +stable run --manifest-path bins/hypha-desktop/Cargo.toml --locked --example tray_smoke
+      - if: runner.os != 'Linux'
+        timeout-minutes: 5
+        run: cargo +stable run --manifest-path bins/hypha-desktop/Cargo.toml --locked --example tray_smoke
       - if: runner.os == 'Linux'
         run: python3 packaging/unraid/test_rc.py
       - if: runner.os == 'Windows'

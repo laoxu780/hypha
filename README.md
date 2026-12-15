@@ -27,7 +27,7 @@ hypha/
 1. **Data Plane vs Control Plane Lock Separation**:
    - Packet forwarding uses a dedicated `DataPlaneState` snapshot. The system route worker applies OS changes independently of the control-plane lock.
 2. **Native Desktop and Local IPC**
-   - The system tray, four-page desktop window, and first-run enrollment window use the platform WebView for rendering. Desktop commands use `hypha.sock` on Unix or a local Windows named pipe derived from that path.
+   - The native tray uses `tray-icon`. GPUI renders the desktop and onboarding windows, which release their graphics surfaces when closed. Desktop commands use `hypha.sock` on Unix or a local Windows named pipe.
    - The desktop provides device and route management, signed invites and ACL import, topology perspectives, an on-demand connectivity matrix, and cross-node ping. The desktop opens without a browser or an HTTP listener.
    - `hyphad` and `hyphactl service install` keep the legacy JSON management API disabled by default. Existing integrations can explicitly pass `--api-listen <address>` to retain `/api/mesh`, `/api/crl`, `/health`, and the other legacy endpoints.
 3. **Zero-Privilege Relays + Offline Root CA (`hypha-ca`)**:

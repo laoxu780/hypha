@@ -116,7 +116,7 @@ hyphactl --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
 
 ### 3.2 Windows（`Hypha.exe` 系统托盘客户端）
 
-将 `dist/hypha-windows-x64.zip` 解压到固定目录，保持 `Hypha.exe`、`hyphad.exe`、`hyphactl.exe` 与 64 位 `wintun.dll` 同目录。桌面窗口需要 Microsoft Edge WebView2 Runtime。
+将 `dist/hypha-windows-x64.zip` 解压到固定目录，保持 `Hypha.exe`、`hyphad.exe`、`hyphactl.exe` 与 64 位 `wintun.dll` 同目录。桌面窗口由 GPUI 渲染。
 
 1. 双击 `Hypha.exe`，在独立入网窗中粘贴邀请码或导入签发配置。
 2. 确认一次 UAC 后，安装器注册 `HyphaDaemon` 后台任务，配置虚拟 IP 的 MagicDNS 监听与 Windows NRPT 分流规则。桌面和新后台之间使用本机命名管道。升级后旧桌面/CLI 用户需要更新客户端才能连接命名管道。
@@ -128,7 +128,7 @@ hyphactl --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
 
 ### 3.3 Linux 服务器 / 第二个公网中继节点
 
-Linux 桌面需要 GTK 3、WebKitGTK 4.1、AppIndicator 或 Ayatana AppIndicator 和 `pkexec` 授权代理。安装到固定位置后运行 `hypha --open`。系统托盘依赖桌面环境提供状态图标支持。MagicDNS 的系统解析可由 systemd-resolved 或本机 DNS 配置分流，入网窗会检查当前系统的实际解析结果。
+Linux 桌面需要 GTK 3、Vulkan、AppIndicator 或 Ayatana AppIndicator 和 `pkexec` 授权代理。安装到固定位置后运行 `hypha --open`。系统托盘依赖桌面环境提供状态图标支持。MagicDNS 的系统解析可由 systemd-resolved 或本机 DNS 配置分流，入网窗会检查当前系统的实际解析结果。
 
 将编译好的 `hyphad` 与 `hyphactl`（或 `dist/hypha-unraid` 里的静态 `musl` 版）放到 `/usr/local/bin/` 并赋予执行权限：
 

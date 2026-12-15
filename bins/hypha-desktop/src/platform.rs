@@ -1,6 +1,5 @@
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{anyhow, Context, Result};
 
@@ -28,49 +27,6 @@ pub fn find_sibling_binary(file_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Copies UTF-8 text into the OS clipboard without extra native C dependencies.
-pub fn copy_to_clipboard(text: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let commands: [(&str, &[&str]); 1] = [("pbcopy", &[])];
-    #[cfg(target_os = "windows")]
-    let commands: [(&str, &[&str]); 1] = [("clip.exe", &[])];
-    #[cfg(target_os = "linux")]
-    let commands = [
-        ("wl-copy", &[][..]),
-        ("xclip", &["-selection", "clipboard"][..]),
-        ("xsel", &["--clipboard", "--input"][..]),
-    ];
-    #[cfg(windows)]
-    let utf16: Vec<u8> = std::iter::once(0xfeff_u16)
-        .chain(text.encode_utf16())
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    #[cfg(windows)]
-    let bytes = utf16.as_slice();
-    #[cfg(not(windows))]
-    let bytes = text.as_bytes();
-    for (bin, args) in commands {
-        let mut command = Command::new(bin);
-        command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
-        if let Ok(mut child) = command.spawn() {
-            let wrote = child
-                .stdin
-                .take()
-                .is_some_and(|mut stdin| stdin.write_all(bytes).is_ok());
-            if child.wait().is_ok_and(|status| status.success()) && wrote {
-                return Ok(());
-            }
-        }
-    }
-    Err(anyhow!("无法写入系统剪贴板"))
-}
-
 /// Opens a directory in macOS Finder / Windows Explorer / Linux file manager.
 pub fn open_folder(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
@@ -88,30 +44,6 @@ pub fn open_folder(path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         Command::new("xdg-open").arg(path).spawn()?;
-    }
-    Ok(())
-}
-
-/// Opens an HTTPS URL in the OS default browser.
-pub fn open_url(url: &str) -> Result<()> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("https://") {
-        return Err(anyhow!("仅支持打开 HTTPS 链接"));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open").arg(trimmed).spawn()?;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Command::new("xdg-open").arg(trimmed).spawn()?;
     }
     Ok(())
 }
@@ -139,7 +71,7 @@ pub fn apply_update_elevated(
             .output()
             .context("failed to invoke macOS authorization dialog")?;
         if !out.status.success() {
-            return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(authorization_error(&out, "管理员授权操作失败", None));
         }
         Ok(())
     }
@@ -155,7 +87,7 @@ pub fn apply_update_elevated(
             result_file.path().display(),
         );
         let ps = format!(
-            "$p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode",
+            "$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode",
             q(&hypha_bin.display().to_string()),
             q(&args)
         );
@@ -166,14 +98,7 @@ pub fn apply_update_elevated(
             .context("failed to trigger Windows UAC elevation")?;
         if !out.status.success() {
             let detail = std::fs::read_to_string(result_file.path()).unwrap_or_default();
-            return Err(anyhow!(
-                "UAC 授权取消或自动更新失败: {}",
-                if detail.is_empty() {
-                    String::from_utf8_lossy(&out.stderr).trim().to_owned()
-                } else {
-                    detail
-                }
-            ));
+            return Err(authorization_error(&out, "自动更新失败", Some(detail)));
         }
         Ok(())
     }
@@ -303,7 +228,7 @@ pub fn install_service_elevated(
             .output()
             .context("failed to invoke macOS authorization dialog")?;
         if !out.status.success() {
-            return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(authorization_error(&out, "管理员授权操作失败", None));
         }
         Ok(())
     }
@@ -320,7 +245,7 @@ pub fn install_service_elevated(
             result_file.path().display(),
         );
         let ps = format!(
-            "$p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode",
+            "$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode",
             q(&hypha_bin.display().to_string()), q(&args)
         );
         let out = Command::new("powershell")
@@ -330,14 +255,7 @@ pub fn install_service_elevated(
             .context("failed to trigger Windows UAC elevation")?;
         if !out.status.success() {
             let detail = std::fs::read_to_string(result_file.path()).unwrap_or_default();
-            return Err(anyhow!(
-                "UAC 授权取消或服务安装失败: {}",
-                if detail.is_empty() {
-                    String::from_utf8_lossy(&out.stderr).trim().to_owned()
-                } else {
-                    detail
-                }
-            ));
+            return Err(authorization_error(&out, "后台服务安装失败", Some(detail)));
         }
         Ok(())
     }
@@ -506,4 +424,133 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
         }
         Ok(())
     }
+}
+
+pub fn portable_macos_location() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::current_exe().is_ok_and(|path| {
+            path.to_string_lossy().contains("/AppTranslocation/")
+                || dirs::download_dir().is_some_and(|directory| path.starts_with(directory))
+        })
+}
+
+pub fn uninstall_service_elevated(paths: &crate::desktop::Paths) -> Result<()> {
+    let cli =
+        find_sibling_binary(hypha_updater::cli_bin_name()).context("找不到 hyphactl 管理工具")?;
+    let socket = paths.socket();
+    let args = [
+        "--config",
+        paths.config.to_str().context("无效的配置路径")?,
+        "--socket",
+        socket.to_str().context("无效的控制路径")?,
+        "service",
+        "uninstall",
+    ];
+    run_elevated(&cli, &args)
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_cli_on_path() -> Result<()> {
+    let cli =
+        find_sibling_binary(hypha_updater::cli_bin_name()).context("找不到 hyphactl 管理工具")?;
+    let dir = Path::new("/usr/local/bin");
+    let target = dir.join(hypha_updater::cli_bin_name());
+    if target.symlink_metadata().is_ok() {
+        if target.canonicalize()? == cli.canonicalize()? {
+            return Ok(());
+        }
+        return Err(anyhow!("{} 已被占用", target.display()));
+    }
+    run_elevated(Path::new("/bin/mkdir"), &["-p", "/usr/local/bin"])?;
+    run_elevated(
+        Path::new("/bin/ln"),
+        &[
+            "-s",
+            cli.to_str().context("无效的管理工具路径")?,
+            target.to_str().unwrap(),
+        ],
+    )
+}
+
+fn run_elevated(program: &Path, args: &[&str]) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let output = {
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let line = std::iter::once(program.to_str().context("无效的程序路径")?)
+            .chain(args.iter().copied())
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = line.replace('\\', "\\\\").replace('"', "\\\"");
+        Command::new("osascript")
+            .args([
+                "-e",
+                &format!("do shell script \"{line}\" with administrator privileges"),
+            ])
+            .output()?
+    };
+    #[cfg(target_os = "windows")]
+    let output = {
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+        let arguments = args
+            .iter()
+            .map(|arg| format!("\"{arg}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!("$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode", quote(&program.to_string_lossy()), quote(&arguments));
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?
+    };
+    #[cfg(target_os = "linux")]
+    let output = Command::new("pkexec").arg(program).args(args).output()?;
+    if !output.status.success() {
+        return Err(authorization_error(&output, "后台服务操作失败", None));
+    }
+    Ok(())
+}
+
+fn authorization_error(
+    output: &std::process::Output,
+    context: &str,
+    details: Option<String>,
+) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("user canceled")
+        || lower.contains("user cancelled")
+        || lower.contains("(-128)")
+        || lower.contains("1223")
+        || output.status.code() == Some(1223)
+        || (cfg!(target_os = "linux") && output.status.code() == Some(126))
+    {
+        return anyhow!("已取消管理员授权，可稍后重试");
+    }
+    let details = details
+        .filter(|detail| !detail.trim().is_empty())
+        .unwrap_or_else(|| stderr.trim().to_owned());
+    if details.is_empty() {
+        anyhow!("{context}（{}）", output.status)
+    } else {
+        anyhow!("{context} · {details}")
+    }
+}
+
+pub fn show_window(window: &mut gpui::Window, cx: &mut gpui::App) {
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
+                // GPUI lends the live NSView for this window. The callback runs on the UI thread.
+                let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+                if let Some(native) = view.window().filter(|native| native.isMiniaturized()) {
+                    native.deminiaturize(None);
+                }
+            }
+        }
+    }
+    window.activate_window();
+    cx.activate(true);
 }

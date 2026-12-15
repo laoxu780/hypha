@@ -5,7 +5,7 @@ use hypha_protocol::ControlRequest;
 use tray_icon::menu::{IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
-use crate::desktop::{CopyPreference, State, Status, UpdateState};
+use crate::desktop::{CopyPreference, Preferences, State, Status, UpdateState};
 use crate::icon::{build_tray_icon, TrayVisualState};
 
 #[derive(Clone)]
@@ -14,6 +14,8 @@ pub enum TrayAction {
     Repair,
     Setup,
     Copy(String),
+    Invite,
+    Diagnostics,
     Change(ControlRequest),
     CheckUpdate,
     OpenUpdate,
@@ -22,6 +24,12 @@ pub enum TrayAction {
 
 pub struct Tray {
     icon: TrayIcon,
+    menu: Menu,
+    self_copy: MenuItem,
+    invite: MenuItem,
+    fix_visible: bool,
+    invite_visible: bool,
+    update_badge: bool,
     status: MenuItem,
     fix: MenuItem,
     pause: MenuItem,
@@ -65,21 +73,24 @@ impl Tray {
     pub fn new() -> Result<Self> {
         let menu = Menu::new();
         let status = MenuItem::new("正在连接后台服务…", false, None);
+        let self_copy = MenuItem::new("本机 · 尚未连接", false, None);
         let fix = MenuItem::new("查看异常与修复…", true, None);
         let pause = MenuItem::new("暂停连接", false, None);
         let ip = MenuItem::new("复制虚拟 IP", false, None);
         let domain = MenuItem::new("复制 MagicDNS 域名", false, None);
         let reflection = MenuItem::new("外网反射 · 无", false, None);
-        let local = Submenu::with_items("本机", false, &[&ip, &domain, &reflection])?;
+        let local = Submenu::with_items("本机详情", false, &[&ip, &domain, &reflection])?;
         let devices = Submenu::new("我的设备", false);
         let exits = Submenu::new("出口节点", false);
         let subnets = Submenu::new("局域网子网路由", false);
         let open = MenuItem::new("打开 Hypha 主界面…", true, None);
+        let invite = MenuItem::new("邀请设备…", true, None);
+        let diagnostics = MenuItem::new("复制诊断包", true, None);
         let update_item = MenuItem::new("检查更新…", true, None);
         let quit = MenuItem::new("退出托盘（后台连接继续）", true, None);
         menu.append_items(&[
+            &self_copy,
             &status,
-            &fix,
             &pause,
             &local,
             &PredefinedMenuItem::separator(),
@@ -88,22 +99,32 @@ impl Tray {
             &subnets,
             &PredefinedMenuItem::separator(),
             &open,
+            &diagnostics,
             &update_item,
             &quit,
         ])?;
         let visual = TrayVisualState::Connecting;
         let icon = TrayIconBuilder::new()
             .with_tooltip("Hypha · 正在连接后台服务")
-            .with_icon(build_tray_icon(visual))
-            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_icon(build_tray_icon(visual, false))
+            .with_menu(Box::new(menu.clone()))
             .build()?;
         let actions = HashMap::from([
             (open.id().clone(), TrayAction::Open),
             (update_item.id().clone(), TrayAction::CheckUpdate),
             (quit.id().clone(), TrayAction::Quit),
+            (invite.id().clone(), TrayAction::Invite),
+            (diagnostics.id().clone(), TrayAction::Diagnostics),
         ]);
         Ok(Self {
             icon,
+            menu,
+            self_copy,
+            invite,
+            fix_visible: false,
+            invite_visible: false,
+            update_badge: false,
             status,
             fix,
             pause,
@@ -130,11 +151,12 @@ impl Tray {
     pub fn update(
         &mut self,
         state: &State,
-        copy: CopyPreference,
+        preferences: &Preferences,
         working: bool,
         update: &UpdateState,
-        ignored_version: Option<&str>,
     ) {
+        let ignored_version = preferences.ignored_update_version.as_deref();
+        let copy = preferences.copy;
         if update.updating {
             self.update_item.set_text("正在更新 Hypha…");
             self.update_item.set_enabled(false);
@@ -159,10 +181,39 @@ impl Tray {
         } else if state.has_pending {
             description.push_str(" · 新身份待启用");
         }
-        if self.visual != visual {
-            let _ = self.icon.set_icon(Some(build_tray_icon(visual)));
+        let update_badge = update.actionable_version(ignored_version).is_some();
+        if self.visual != visual || self.update_badge != update_badge {
+            let _ = self
+                .icon
+                .set_icon(Some(build_tray_icon(visual, update_badge)));
             self.visual = visual;
+            self.update_badge = update_badge;
         }
+        let show_invite = state.can_invite;
+        if self.invite_visible != show_invite {
+            self.invite_visible = if show_invite {
+                self.menu.insert(&self.invite, 2).is_ok()
+            } else {
+                self.menu.remove(&self.invite).is_err()
+            };
+        }
+        let show_fix = !state.initial
+            && (state.warning.is_some()
+                || state.status.is_none()
+                || state.has_pending
+                || state.recovery_needed
+                || state.status.as_ref().is_some_and(|s| {
+                    s.exit_node_status.state == hypha_protocol::ExitNodeState::Failed
+                }));
+        if self.fix_visible != show_fix {
+            self.fix_visible = if show_fix {
+                self.menu.insert(&self.fix, 2).is_ok()
+            } else {
+                self.menu.remove(&self.fix).is_err()
+            };
+        }
+        self.fix.set_enabled(!working);
+        self.invite.set_enabled(!working);
         let _ = self.icon.set_tooltip(Some(&description));
         #[cfg(target_os = "linux")]
         self.icon.set_title(
@@ -175,14 +226,6 @@ impl Tray {
         );
         self.status.set_text(&description);
         let repair = state.status.is_some() || state.has_config;
-        self.fix.set_enabled(
-            !state.initial
-                && !working
-                && (state.warning.is_some()
-                    || state.status.is_none()
-                    || state.has_pending
-                    || state.recovery_needed),
-        );
         self.fix.set_text(if state.recovery_needed {
             "恢复上次切换…"
         } else if state.has_pending {
@@ -213,6 +256,9 @@ impl Tray {
         self.exits.set_enabled(state.status.is_some());
         self.subnets.set_enabled(state.status.is_some());
         let Some(status) = &state.status else {
+            self.self_copy.set_text("本机 · 尚未连接");
+            self.self_copy.set_enabled(false);
+            self.actions.remove(self.self_copy.id());
             for item in [&self.pause, &self.ip, &self.domain, &self.reflection] {
                 self.actions.remove(item.id());
             }
@@ -230,7 +276,19 @@ impl Tray {
             }),
         );
         let domain = status.domain(&status.self_name);
-        let external = status.external_addr.map(|addr| addr.to_string());
+        let external = status
+            .external_addr
+            .filter(|_| preferences.show_external)
+            .map(|addr| addr.to_string());
+        self.self_copy.set_text(format!(
+            "本机：{} · {}（点击复制）",
+            status.self_name, status.self_ip
+        ));
+        self.self_copy.set_enabled(true);
+        self.actions.insert(
+            self.self_copy.id().clone(),
+            TrayAction::Copy(status.self_ip.to_string()),
+        );
         set_copy(
             &mut self.actions,
             &self.ip,
@@ -243,7 +301,7 @@ impl Tray {
         let mut peers: Vec<_> = status.peers.iter().collect();
         peers.sort_by_key(|peer| (link_rank(peer), peer.name.to_lowercase(), peer.virtual_ip));
         let mut rows = Vec::new();
-        for peer in &peers {
+        for peer in peers.iter().take(15) {
             let detail = link_text(peer);
             let value = match copy {
                 CopyPreference::Ip => peer.virtual_ip.to_string(),
@@ -257,6 +315,14 @@ impl Tray {
                 true,
             ));
         }
+        if peers.len() > 15 {
+            rows.push((
+                "all".into(),
+                format!("在主界面查看全部 {} 台设备…", peers.len()),
+                Some(TrayAction::Open),
+                true,
+            ));
+        }
         self.devices.set_text(format!(
             "我的设备 · {} 在线",
             peers.iter().filter(|peer| link_rank(peer) < 2).count()
@@ -264,11 +330,8 @@ impl Tray {
         sync_rows(&self.devices, &mut self.peers, rows, &mut self.actions);
 
         let requested = status.requested_exit();
-        self.exits.set_text(
-            status
-                .exit_description()
-                .unwrap_or_else(|| "出口节点".into()),
-        );
+        self.exits
+            .set_text(format!("出口节点：{}", requested.unwrap_or("未启用")));
         let mut rows = vec![(
             "off".into(),
             if status.exit_off() {
@@ -281,6 +344,9 @@ impl Tray {
             })),
             !working && status.can_close_exit(),
         )];
+        if let Some(detail) = status.exit_description() {
+            rows.insert(0, ("status".into(), detail, None, false));
+        }
         for peer in peers.into_iter().filter(|peer| {
             peer.is_exit_node
                 || status
@@ -429,13 +495,16 @@ fn appearance(state: &State, working: bool) -> (TrayVisualState, String) {
     };
     let detail = if status.paused {
         (Disconnected, "已暂停")
-    } else if state.warning.is_some() {
-        (DegradedWarning, "连接异常")
-    } else if (status.exit_node_status.state == hypha_protocol::ExitNodeState::Active
-        && status.readiness.as_ref().is_some_and(|r| r.tunnel_ready))
-        || relayed(status)
+    } else if state.warning.is_some()
+        || status.exit_node_status.state == hypha_protocol::ExitNodeState::Failed
     {
-        (ConnectedRelayOrExit, "已连接")
+        (DegradedWarning, "连接异常")
+    } else if status.exit_node_status.state == hypha_protocol::ExitNodeState::Active
+        && status.readiness.as_ref().is_some_and(|r| r.tunnel_ready)
+    {
+        (ConnectedExitNode, "已连接")
+    } else if relayed(status) {
+        (ConnectedRelay, "已连接")
     } else {
         (ConnectedDirect, "已连接")
     };
@@ -459,11 +528,13 @@ mod tests {
 
     #[test]
     fn tray_presentation_from_ipc_status() {
-        let Some(path) = std::env::var_os("HYPHA_TRAY_STATUS_FIXTURE") else {
-            return;
-        };
-        let response: ControlResponse =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let response: ControlResponse = serde_json::from_value(serde_json::json!({"Status": {
+            "network_name": "test", "self_id": 1, "self_name": "desktop", "self_ip": "100.64.0.1",
+            "listen_addr": "127.0.0.1:51820", "external_addr": null, "is_relay": false,
+            "dns_domain": "hypha", "peers": [], "accept_routes": true, "accept_routes_mode": "tunnel_only",
+            "requested_exit_node": "gateway", "exit_node_status": { "state": "failed", "remaining_split_routes": [], "error": "no TUN device" },
+            "readiness": { "tunnel_ready": false, "dns_addr": null, "dns_error": null }
+        }})).unwrap();
         let status = Status::try_from(response).unwrap();
         let explanation = status.exit_description().unwrap();
         assert!(explanation.contains("接管失败"));
@@ -471,15 +542,9 @@ mod tests {
         assert!(!status.readiness.as_ref().unwrap().tunnel_ready);
         assert!(status.can_close_exit());
         assert!(!status.exit_off());
-        println!("main bridge exit_description: {explanation}");
-        println!("main bridge can_close_exit: {}", status.can_close_exit());
-        println!(
-            "main bridge accept_routes_description: {}",
-            status.accept_routes_description()
-        );
-        println!(
-            "main bridge editable LAN routes: {}",
-            status.advertised_routes.join(", ")
+        assert_eq!(
+            status.accept_routes_description(),
+            "仅已进入隧道的流量可使用远端子网 · 不会安装系统路由"
         );
         let mut state = State {
             status: Some(status),

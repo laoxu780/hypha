@@ -12,7 +12,7 @@ use hypha_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::platform;
+use crate::{platform, theme::ThemeMode};
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -79,6 +79,8 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct Preferences {
     pub copy: CopyPreference,
+    pub theme: ThemeMode,
+    pub show_external: bool,
     pub offered_setup: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -89,6 +91,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             copy: CopyPreference::default(),
+            theme: ThemeMode::default(),
+            show_external: true,
             offered_setup: false,
             auto_check_updates: true,
             ignored_update_version: None,
@@ -170,6 +174,7 @@ pub struct Status {
     pub accept_routes: bool,
     pub accept_routes_mode: Option<AcceptRoutesMode>,
     pub advertised_routes: Vec<String>,
+    pub advertise_exit_node: bool,
     pub subnet_routes: Vec<SubnetRouteStatusInfo>,
     pub active_exit_node: Option<String>,
     pub requested_exit_node: Option<String>,
@@ -304,6 +309,7 @@ impl TryFrom<ControlResponse> for Status {
                 accept_routes,
                 accept_routes_mode,
                 advertised_routes,
+                advertise_exit_node,
                 subnet_routes,
                 active_exit_node,
                 requested_exit_node,
@@ -324,12 +330,15 @@ impl TryFrom<ControlResponse> for Status {
                 accept_routes,
                 accept_routes_mode,
                 advertised_routes: advertised_routes
-                    .into_iter()
+                    .iter()
                     .filter(|route| {
                         hypha_router::parse_ipv4_cidr(route)
                             .is_some_and(|(_, prefix, _)| prefix > 0)
                     })
+                    .cloned()
                     .collect(),
+                advertise_exit_node: advertise_exit_node
+                    || advertised_routes.iter().any(|r| r == "0.0.0.0/0"),
                 subnet_routes,
                 active_exit_node,
                 requested_exit_node,
@@ -343,7 +352,7 @@ impl TryFrom<ControlResponse> for Status {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct State {
     #[serde(skip)]
     pub socket: Option<PathBuf>,
@@ -351,6 +360,7 @@ pub struct State {
     pub mesh: Option<Box<MeshSnapshot>>,
     pub mesh_error: Option<String>,
     pub has_config: bool,
+    pub can_invite: bool,
     pub has_pending: bool,
     pub pending_error: Option<String>,
     pub recovery_needed: bool,
@@ -377,13 +387,21 @@ pub async fn request(socket: &Path, request: ControlRequest) -> Result<ControlRe
 }
 
 pub async fn query(paths: &Paths) -> State {
+    query_with_mesh(paths, true).await
+}
+
+pub async fn query_with_mesh(paths: &Paths, include_mesh: bool) -> State {
     let mut state = State {
         has_config: paths.config.is_file(),
         ..State::default()
     };
     state.read_activation(paths);
-    let configured_id = NodeConfig::load(&paths.config)
-        .ok()
+    let config = NodeConfig::load(&paths.config).ok();
+    state.can_invite = config
+        .as_ref()
+        .is_some_and(|config| config.ca_secret_hex.is_some());
+    let configured_id = config
+        .as_ref()
         .and_then(|config| config.cert().ok())
         .map(|cert| cert.node_id);
     for socket in paths.candidates() {
@@ -410,21 +428,26 @@ pub async fn query(paths: &Paths) -> State {
                 continue;
             }
         }
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            request(&socket, ControlRequest::MeshSnapshot { from: None }),
-        )
-        .await
-        {
-            Ok(Ok(ControlResponse::MeshSnapshot(mesh)))
-                if mesh.local_ip == status.self_ip && mesh.network_name == status.network_name =>
+        if include_mesh {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                request(&socket, ControlRequest::MeshSnapshot { from: None }),
+            )
+            .await
             {
-                state.mesh = Some(mesh)
+                Ok(Ok(ControlResponse::MeshSnapshot(mesh)))
+                    if mesh.local_ip == status.self_ip
+                        && mesh.network_name == status.network_name =>
+                {
+                    state.can_invite = mesh.can_invite;
+                    state.mesh = Some(mesh)
+                }
+                Ok(Err(error)) => {
+                    state.mesh_error =
+                        Some(format!("拓扑摘要不可用，请在设置中升级后台服务。{error}"))
+                }
+                _ => state.mesh_error = Some("暂时无法读取拓扑摘要".into()),
             }
-            Ok(Err(error)) => {
-                state.mesh_error = Some(format!("拓扑摘要不可用，请在设置中升级后台服务。{error}"))
-            }
-            _ => state.mesh_error = Some("暂时无法读取拓扑摘要".into()),
         }
         state.socket = Some(socket);
         state.status = Some(status);
@@ -436,132 +459,6 @@ pub async fn query(paths: &Paths) -> State {
 
 fn same_file(left: &Path, right: &Path) -> bool {
     matches!((left.canonicalize(), right.canonicalize()), (Ok(left), Ok(right)) if left == right)
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Action {
-    Ready,
-    OpenMain,
-    OpenSetup {
-        switching: bool,
-    },
-    Hide,
-    Copy {
-        text: String,
-    },
-    Pause {
-        paused: bool,
-    },
-    AcceptRoutes {
-        enabled: bool,
-    },
-    AdvertiseRoutes {
-        routes: Vec<String>,
-    },
-    ExitNode {
-        target: Option<String>,
-    },
-    Invite {
-        name: String,
-        ip: Option<std::net::Ipv4Addr>,
-        relay: bool,
-        hours: u64,
-        replace: bool,
-    },
-    View {
-        from: Option<String>,
-    },
-    Matrix,
-    Ping {
-        target: String,
-    },
-    RemotePing {
-        from: String,
-        to: String,
-    },
-    Acl {
-        policy_b64: String,
-    },
-    Autostart {
-        enabled: bool,
-    },
-    CopyPreference {
-        preference: CopyPreference,
-    },
-    AutoCheckUpdates {
-        enabled: bool,
-    },
-    CheckUpdate,
-    ApplyUpdate,
-    IgnoreUpdate {
-        version: String,
-    },
-    OpenUrl {
-        url: String,
-    },
-    Folder,
-    Logs {
-        copy: bool,
-    },
-    Preview {
-        input: String,
-    },
-    Setup {
-        input: Option<String>,
-        name: Option<String>,
-        config_toml: Option<String>,
-        use_saved: bool,
-    },
-    Recover,
-    DiscardPending,
-    Upgrade,
-}
-
-impl Action {
-    pub fn control_request(self) -> Result<ControlRequest> {
-        Ok(match self {
-            Self::Pause { paused } => ControlRequest::SetPaused { paused },
-            Self::AcceptRoutes { enabled } => ControlRequest::SetAcceptRoutes { enabled },
-            Self::AdvertiseRoutes { routes } => {
-                for route in &routes {
-                    ensure!(
-                        hypha_router::parse_ipv4_cidr(route)
-                            .is_some_and(|(_, prefix, _)| prefix > 0),
-                        "无效的 IPv4 子网 CIDR：{route}"
-                    );
-                }
-                ControlRequest::SetAdvertiseRoutes { routes }
-            }
-            Self::ExitNode { target } => ControlRequest::SetExitNode { target },
-            Self::Invite {
-                name,
-                ip,
-                relay,
-                hours,
-                replace,
-            } => {
-                let name = name.trim().to_owned();
-                validate_name(&name)?;
-                ensure!((1..=720).contains(&hours), "有效期须在 1 至 720 小时之间");
-                ControlRequest::CreateInvite {
-                    name,
-                    ip,
-                    is_relay: relay,
-                    ttl_secs: hours * 3600,
-                    replace,
-                }
-            }
-            Self::View { from } => ControlRequest::MeshSnapshot { from },
-            Self::Matrix => ControlRequest::MeshMatrix,
-            Self::Ping { target } => ControlRequest::Ping { target, count: 3 },
-            Self::RemotePing { from, to } => ControlRequest::RemotePing { from, to, count: 3 },
-            Self::Acl { policy_b64 } => ControlRequest::ApplyAcl {
-                policy_b64: policy_b64.trim().to_owned(),
-            },
-            _ => bail!("未支持的本机操作"),
-        })
-    }
 }
 
 pub fn preview(input: &str) -> Result<Value> {
@@ -576,20 +473,14 @@ pub fn preview(input: &str) -> Result<Value> {
 }
 
 fn invite_from_input(input: &str) -> Result<InviteToken> {
-    let mut words = input.split_whitespace();
-    let first = words.next().context("请粘贴邀请码")?;
-    let token = if matches!(first, "hyphactl" | "hyphactl.exe" | "hypha" | "hypha.exe") {
-        ensure!(words.next() == Some("join"), "请粘贴 hyphactl join 命令");
-        words.next().context("join 命令中缺少邀请码")?
-    } else {
-        first
-    };
-    Ok(InviteToken::from_token_string(
-        token.trim_matches(['\'', '"']),
-    )?)
+    let token = input
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .find(|word| word.starts_with("hypha1_") || word.starts_with("hypha2_"))
+        .context("请粘贴有效的邀请码")?;
+    Ok(InviteToken::from_token_string(token)?)
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub fn validate_name(name: &str) -> Result<()> {
     ensure!(
         !name.contains('.') && hypha_config::normalize_dns_domain(name).is_ok(),
         "设备名须为 1–63 个英文字母、数字或连字符，且首尾不能为连字符"
@@ -601,9 +492,31 @@ pub struct SetupInput {
     pub input: Option<String>,
     pub name: Option<String>,
     pub config_toml: Option<String>,
+    pub create: Option<CreateNetwork>,
     pub use_saved: bool,
     pub switching: bool,
     pub recover: bool,
+}
+
+pub struct CreateNetwork {
+    pub network: String,
+    pub name: String,
+    pub cidr: String,
+    pub domain: String,
+}
+
+impl CreateNetwork {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.network.trim().is_empty(), "请输入网络名称");
+        validate_name(&self.name)?;
+        ensure!(
+            hypha_router::parse_ipv4_cidr(&self.cidr)
+                .is_some_and(|(_, p, _)| (1..=30).contains(&p)),
+            "请输入 IPv4 网段 CIDR，前缀长度须为 1–30"
+        );
+        hypha_config::normalize_dns_domain(&self.domain)?;
+        Ok(())
+    }
 }
 
 impl State {
@@ -617,10 +530,6 @@ impl State {
             .flatten()
             .map(|error| format!("待启用身份无法使用，请替换或放弃。{error:#}"));
         self.recovery_needed = activation.journal().is_file();
-    }
-
-    pub fn activation_info(&self) -> Value {
-        json!({"has_pending": self.has_pending, "pending_error": self.pending_error, "recovery_needed": self.recovery_needed})
     }
 }
 
@@ -697,10 +606,10 @@ pub async fn setup_service(
         platform::InstallMode::Upgrade
     };
     drop(operation_lock);
-    let hypha =
-        platform::find_sibling_binary(hypha_updater::cli_bin_name()).context("找不到同目录下的 hyphactl 管理工具")?;
-    let hyphad =
-        platform::find_sibling_binary(hypha_updater::daemon_bin_name()).context("找不到同目录下的 hyphad 后台程序")?;
+    let hypha = platform::find_sibling_binary(hypha_updater::cli_bin_name())
+        .context("找不到同目录下的 hyphactl 管理工具")?;
+    let hyphad = platform::find_sibling_binary(hypha_updater::daemon_bin_name())
+        .context("找不到同目录下的 hyphad 后台程序")?;
     progress(1);
     let install_config = config_path.clone();
     let install_socket = socket.clone();
@@ -752,7 +661,20 @@ async fn stage_identity(
         "已有配置，请从「切换网络」导入新配置，或使用已保存配置"
     );
     let importing = setup.config_toml.is_some();
-    let mut config = if let Some(toml) = setup.config_toml {
+    let mut config = if let Some(new) = setup.create {
+        new.validate()?;
+        let mut config = NodeConfig::init_network(
+            new.network.trim().to_owned(),
+            new.name,
+            new.cidr,
+            "0.0.0.0:51820".parse()?,
+            Vec::new(),
+            true,
+            Some(socket.to_owned()),
+        )?;
+        config.dns_domain = hypha_config::normalize_dns_domain(&new.domain)?;
+        config
+    } else if let Some(toml) = setup.config_toml {
         toml::from_str::<NodeConfig>(&toml).context("无法读取离线 node.toml")?
     } else {
         let token = invite_from_input(setup.input.as_deref().unwrap_or_default())?;
@@ -843,6 +765,76 @@ pub fn logs(paths: &Paths) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+pub fn forget_network(paths: &Paths) -> Result<PathBuf> {
+    let activation = ActivationPaths(&paths.config);
+    let _setup = setup_lock(&activation.lock())?;
+    let _operation = setup_lock(&activation.operation_lock())?;
+    ensure_can_stage(&activation)?;
+    let config = std::fs::read(&paths.config)?;
+    let backup = paths
+        .dir()
+        .join(format!("node.toml.left-{}", now_unix_secs()));
+    std::fs::create_dir_all(paths.dir())?;
+    let mut file = tempfile::NamedTempFile::new_in(paths.dir())?;
+    file.write_all(&config)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(&backup)?;
+    // Uninstall takes the same service lock as activation. Release our staging lock first.
+    drop(_operation);
+    platform::uninstall_service_elevated(paths)?;
+    let _operation = setup_lock(&activation.operation_lock())?;
+    ensure_can_stage(&activation)?;
+    ensure!(
+        std::fs::read(&paths.config)? == config,
+        "配置已变更，已保留当前身份与备份"
+    );
+    let pending = activation.pending();
+    if pending.is_file() {
+        let saved_pending = paths
+            .dir()
+            .join(format!("node.toml.pending.left-{}", now_unix_secs()));
+        std::fs::rename(&pending, saved_pending)?;
+    }
+    std::fs::remove_file(&paths.config)?;
+    Ok(backup)
+}
+
+pub fn diagnostic(paths: &Paths, state: &State, redact: bool) -> String {
+    let logs = logs(paths).unwrap_or_else(|error| format!("{error:#}"));
+    let status = serde_json::to_string_pretty(&state.status).unwrap_or_default();
+    let report = format!(
+        "Hypha v{} · {}\n\n连接状态\n{status}\n\n后台日志\n{logs}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    );
+    if !redact {
+        return report;
+    }
+    let mut output = String::with_capacity(report.len());
+    let mut start = 0;
+    for (end, ch) in report
+        .char_indices()
+        .chain(std::iter::once((report.len(), '\0')))
+    {
+        if ch.is_ascii_digit() || ch == '.' {
+            continue;
+        }
+        let span = &report[start..end];
+        let value = span.trim_matches('.');
+        if let Ok(ip) = value.parse::<std::net::Ipv4Addr>() {
+            let [a, b, _, _] = ip.octets();
+            output.push_str(&format!("{a}.{b}.x.x"));
+        } else {
+            output.push_str(span);
+        }
+        if ch != '\0' {
+            output.push(ch);
+        }
+        start = end + ch.len_utf8();
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,6 +880,7 @@ mod tests {
         let input = |toml| SetupInput {
             input: None,
             name: None,
+            create: None,
             config_toml: Some(toml),
             use_saved: false,
             switching: false,

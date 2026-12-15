@@ -5,7 +5,8 @@ pub enum TrayVisualState {
     /// Connected with at least one direct link (or solo node active)
     ConnectedDirect,
     /// Connected, all active peers currently relayed
-    ConnectedRelayOrExit,
+    ConnectedRelay,
+    ConnectedExitNode,
     DegradedWarning,
     Connecting,
     /// Paused or daemon not running
@@ -14,13 +15,14 @@ pub enum TrayVisualState {
 
 /// Procedurally renders a crisp 32x32 anti-aliased RGBA Hypha mycelium-ring status icon
 /// with zero external image assets so the desktop client ships as a single standalone binary.
-pub fn build_tray_icon(state: TrayVisualState) -> Icon {
+pub fn build_tray_icon(state: TrayVisualState, update_available: bool) -> Icon {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
 
     let (ring_rgb, core_rgb): ([u8; 3], [u8; 3]) = match state {
-        TrayVisualState::ConnectedDirect => ([56, 189, 248], [16, 185, 129]), // cyan ring + emerald core
-        TrayVisualState::ConnectedRelayOrExit => ([56, 189, 248], [99, 102, 241]),
+        TrayVisualState::ConnectedDirect => ([24, 151, 101], [16, 185, 129]), // cyan ring + emerald core
+        TrayVisualState::ConnectedRelay => ([22, 158, 165], [65, 214, 222]),
+        TrayVisualState::ConnectedExitNode => ([124, 94, 232], [111, 152, 255]),
         TrayVisualState::DegradedWarning => ([56, 189, 248], [245, 158, 11]),
         TrayVisualState::Connecting => ([56, 189, 248], [140, 194, 241]),
         TrayVisualState::Disconnected => ([148, 163, 184], [100, 116, 139]), // slate gray
@@ -91,6 +93,18 @@ pub fn build_tray_icon(state: TrayVisualState) -> Icon {
                         };
                     a = (6.5 - badge).clamp(0.0, 1.0);
                 }
+            }
+
+            if state == TrayVisualState::ConnectedExitNode
+                && (12.0..=21.0).contains(&px)
+                && ((py - 16.0).abs() < 0.9 || (px >= 17.0 && (py - 16.0).abs() == 21.0 - px))
+            {
+                [r, g, b] = [255., 255., 255.];
+                a = 1.;
+            }
+            if update_available && (px - 25.).hypot(py - 6.) < 4.5 {
+                [r, g, b] = [250., 190., 46.];
+                a = 1.;
             }
 
             let idx = ((y * SIZE + x) * 4) as usize;

@@ -1058,31 +1058,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyphactl"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "hypha-client",
- "hypha-config",
- "hypha-crypto",
- "hypha-node",
- "hypha-protocol",
- "hypha-updater",
- "libc",
- "rand",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "toml",
- "tracing-subscriber",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "hypha-ca"
 version = "0.1.1"
 dependencies = [
@@ -1242,6 +1217,31 @@ dependencies = [
  "tempfile",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "hyphactl"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "hypha-client",
+ "hypha-config",
+ "hypha-crypto",
+ "hypha-node",
+ "hypha-protocol",
+ "hypha-updater",
+ "libc",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

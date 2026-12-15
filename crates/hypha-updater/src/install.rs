@@ -462,21 +462,12 @@ fn apply_binary_dir(
         }
     }
 
-    // Windows auxiliary DLLs: only replace when hash differs (daemon must already be stopped).
+    // The Windows daemon holds Wintun open. Replace it only when its contents change.
     if cfg!(windows) {
-        for dll in ["wintun.dll", "WebView2Loader.dll"] {
-            if let Some(src) = find_extracted_file(extracted_dir, dll) {
-                let target = dir.join(dll);
-                let should_update = if target.is_file() {
-                    let (src_hash, _) = hash_file_sha256(&src)?;
-                    let (dst_hash, _) = hash_file_sha256(&target)?;
-                    src_hash != dst_hash
-                } else {
-                    dll == "wintun.dll"
-                };
-                if should_update {
-                    to_install.push((src, target, false));
-                }
+        if let Some(src) = find_extracted_file(extracted_dir, "wintun.dll") {
+            let target = dir.join("wintun.dll");
+            if !target.is_file() || hash_file_sha256(&src)? != hash_file_sha256(&target)? {
+                to_install.push((src, target, false));
             }
         }
     }
