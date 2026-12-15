@@ -50,6 +50,15 @@ async fn await_ip_delivery(
     })
 }
 
+fn relay_test_options() -> NodeOptions {
+    NodeOptions {
+        // These topologies deliberately block direct connectivity. Use the production
+        // retry interval so failed hole punches don't dominate the simulated traffic.
+        punch_cooldown: NodeOptions::default().punch_cooldown,
+        ..NodeOptions::fast_for_tests()
+    }
+}
+
 #[tokio::test]
 async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas() {
     use hypha_protocol::{AclAction, AclMode, AclPolicy, SignedAclPolicy};
@@ -630,13 +639,10 @@ async fn test_nat_hole_punching_upgrade_from_relay_to_direct() {
     net.set_node_offline(relay_addr, true);
 
     let direct_pkt = build_test_ipv4_packet(alice_ip, bob_ip, b"direct p2p after relay crash!");
-    alice_tun_handle.inject_outbound_ip(direct_pkt.clone());
-
-    let recv = tokio::time::timeout(Duration::from_secs(2), bob_tun_handle.recv_delivered_ip())
-        .await
-        .expect("timed out waiting for direct P2P packet")
-        .expect("bob tun closed");
-    assert_eq!(recv, direct_pkt);
+    assert_eq!(
+        await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &direct_pkt).await,
+        direct_pkt
+    );
 
     alice_node.shutdown();
     bob_node.shutdown();
@@ -654,8 +660,9 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     let alice_addr: SocketAddr = "198.51.100.33:42001".parse().unwrap();
     let bob_addr: SocketAddr = "198.51.100.34:42002".parse().unwrap();
 
-    // Direct alice <-> bob is blocked; relay1 is faster than relay2
+    // Keep the topology a diamond so each relay reaches the endpoints directly.
     net.set_link_blocked(alice_addr, bob_addr, true);
+    net.set_link_blocked(r1_addr, r2_addr, true);
     net.set_link_latency(alice_addr, r1_addr, Duration::from_millis(3));
     net.set_link_latency(bob_addr, r1_addr, Duration::from_millis(3));
     net.set_link_latency(alice_addr, r2_addr, Duration::from_millis(25));
@@ -733,7 +740,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         r1_cfg,
         net.add_node(r1_addr, NatBehavior::Public),
         None,
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -743,7 +750,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         r2_cfg,
         net.add_node(r2_addr, NatBehavior::Public),
         None,
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -755,7 +762,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         alice_cfg,
         net.add_node(alice_addr, NatBehavior::AddressRestrictedNat),
         Some(alice_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -767,7 +774,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         bob_cfg,
         net.add_node(bob_addr, NatBehavior::AddressRestrictedNat),
         Some(bob_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -1083,7 +1090,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
         relay_cfg,
         net.add_node(relay_addr, NatBehavior::Public),
         None,
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -1105,7 +1112,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
         gw_home_cfg,
         gw_home_tr,
         Some(gw_home_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -1127,7 +1134,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
         gw_lab_cfg,
         gw_lab_tr,
         Some(gw_lab_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -1149,7 +1156,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
         client_cfg,
         client_tr,
         Some(client_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
