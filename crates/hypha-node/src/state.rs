@@ -13,6 +13,7 @@ use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
 use crate::acl::{AclEngine, PeerAclIdentity};
 use crate::config::{now_unix_secs, NodeConfig};
+use crate::nat_status::NatStatus;
 use crate::onboarding::PendingInvite;
 use crate::os_route::{DesiredOsRoutes, SplitDefaults, SystemExitRoutes};
 
@@ -321,7 +322,7 @@ pub(crate) struct ControlPlaneState {
     pub(crate) remote_ping_seq: u64,
     pub(crate) pending_remote_pings:
         HashMap<u64, oneshot::Sender<std::result::Result<Vec<PingResult>, String>>>,
-    pub(crate) stun_tx_ids: Vec<[u8; 12]>,
+    pub(crate) nat: NatStatus,
     pub(crate) paused: bool,
     pub(crate) accept_routes: bool,
     pub(crate) exit_node: Option<String>,

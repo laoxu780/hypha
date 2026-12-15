@@ -1,6 +1,6 @@
 [package]
 name = "hypha-tray"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight cross-platform native system tray / menu bar client for Hypha Mesh VPN"
 

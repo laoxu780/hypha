@@ -7,22 +7,17 @@ use std::sync::Arc;
 
 use hypha_protocol::{
     MatrixCell, MatrixNode, MatrixSnapshot, MeshEdgeView, MeshNodeView, MeshRouteView,
-    MeshSnapshot, MeshSubnetRouteView, NodeId,
+    MeshSnapshot, MeshSubnetRouteView, NatType, NodeId,
 };
-use hypha_router::{MeshRouter, MeshTopology};
+use hypha_router::MeshTopology;
 
 use crate::engine::HyphaNodeHandle;
-
-#[derive(PartialEq, Eq)]
-struct MatrixInputNode {
-    node: MatrixNode,
-    capabilities: Vec<String>,
-}
+use crate::state::ControlPlaneState;
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct MatrixInput {
     topology: MeshTopology,
-    nodes: Vec<MatrixInputNode>,
+    nodes: Vec<MatrixNode>,
 }
 
 pub(crate) struct MatrixCache {
@@ -32,28 +27,22 @@ pub(crate) struct MatrixCache {
 }
 
 impl MatrixCache {
-    pub(crate) fn capture(router: &MeshRouter) -> MatrixInput {
+    pub(crate) fn capture(ctrl: &ControlPlaneState) -> MatrixInput {
+        let router = &ctrl.router;
         let local = router.local_cert();
-        let mut nodes = vec![MatrixInputNode {
-            node: MatrixNode {
-                id: local.node_id,
-                name: local.name.clone(),
-                virtual_ip: local.virtual_ip,
-            },
-            capabilities: infer_capabilities(local.is_relay, router.local_endpoints()),
+        let mut nodes = vec![MatrixNode {
+            id: local.node_id,
+            name: local.name.clone(),
+            virtual_ip: local.virtual_ip,
+            nat_type: ctrl.nat.local_type(),
         }];
-        nodes.extend(router.peers().values().map(|peer| MatrixInputNode {
-            node: MatrixNode {
-                id: peer.cert.node_id,
-                name: peer.cert.name.clone(),
-                virtual_ip: peer.cert.virtual_ip,
-            },
-            capabilities: infer_capabilities(
-                peer.cert.is_relay,
-                &router.peer_endpoints(peer.cert.node_id),
-            ),
+        nodes.extend(router.peers().values().map(|peer| MatrixNode {
+            id: peer.cert.node_id,
+            name: peer.cert.name.clone(),
+            virtual_ip: peer.cert.virtual_ip,
+            nat_type: ctrl.nat.peer_type(peer.cert.node_id),
         }));
-        nodes.sort_unstable_by_key(|entry| (entry.node.virtual_ip, entry.node.id));
+        nodes.sort_unstable_by_key(|node| (node.virtual_ip, node.id));
         MatrixInput {
             topology: router.topology(),
             nodes,
@@ -64,19 +53,13 @@ impl MatrixCache {
         let names: HashMap<_, _> = input
             .nodes
             .iter()
-            .map(|entry| (entry.node.id, entry.node.name.as_str()))
+            .map(|node| (node.id, node.name.as_str()))
             .collect();
         let len = input.nodes.len();
         let mut matrix = Vec::with_capacity(len.saturating_mul(len.saturating_sub(1)));
-        for source in &input.nodes {
-            let from = &source.node;
+        for from in &input.nodes {
             let routes = input.topology.routes_from(from.id);
-            for target in input
-                .nodes
-                .iter()
-                .filter(|target| target.node.id != from.id)
-            {
-                let to = &target.node;
+            for to in input.nodes.iter().filter(|node| node.id != from.id) {
                 let route = routes.get(&to.id);
                 let online = route.is_some();
                 let direct = route.is_some_and(|route| route.direct);
@@ -93,8 +76,8 @@ impl MatrixCache {
                     online,
                     direct,
                     &path,
-                    &source.capabilities,
-                    &target.capabilities,
+                    from.nat_type,
+                    to.nat_type,
                 );
                 matrix.push(MatrixCell {
                     from_id: from.id,
@@ -110,7 +93,7 @@ impl MatrixCache {
             }
         }
         let snapshot = Arc::new(MatrixSnapshot {
-            nodes: input.nodes.iter().map(|entry| entry.node.clone()).collect(),
+            nodes: input.nodes.clone(),
             matrix,
         });
         let json = serde_json::to_vec(&*snapshot)?.into();
@@ -168,7 +151,7 @@ impl HyphaNodeHandle {
             Some(input) => input,
             None => {
                 let control = self.shared.control.read().await;
-                MatrixCache::capture(&control.router)
+                MatrixCache::capture(&control)
             }
         };
         if let Some(cached) = &*cache {
@@ -293,6 +276,11 @@ impl HyphaNodeHandle {
                 direct_addr,
                 endpoints,
                 capabilities,
+                nat_type: if is_self {
+                    ctrl.nat.local_type()
+                } else {
+                    ctrl.nat.peer_type(node_id)
+                },
                 advertised_routes,
                 rtt_ms,
                 path,
@@ -446,7 +434,7 @@ impl HyphaNodeHandle {
             matrix: Vec::new(),
             acl: acl_snap,
         };
-        let matrix = include_matrix.then(|| MatrixCache::capture(&ctrl.router));
+        let matrix = include_matrix.then(|| MatrixCache::capture(&ctrl));
         Ok((summary, matrix))
     }
 }
@@ -497,8 +485,8 @@ fn diagnose_pair_reason(
     online: bool,
     direct: bool,
     path: &[String],
-    from_caps: &[String],
-    to_caps: &[String],
+    from_nat: NatType,
+    to_nat: NatType,
 ) -> String {
     if !online {
         return "节点当前离线或路由不可达".into();
@@ -511,15 +499,10 @@ fn diagnose_pair_reason(
     } else {
         "中继节点".into()
     };
-    let multi_nat =
-        from_caps.iter().any(|c| c == "Multi-NAT") || to_caps.iter().any(|c| c == "Multi-NAT");
-    let both_v6 = from_caps.iter().any(|c| c == "IPv6") && to_caps.iter().any(|c| c == "IPv6");
-    if multi_nat {
-        format!("检测到多出口/对称 NAT，已自动经由 {via} 端到端加密中继")
-    } else if !both_v6 {
-        format!("双端 NAT 受限且无双端公网 IPv6，已自动经由 {via} 端到端加密中继")
+    if [from_nat, to_nat].contains(&NatType::EndpointDependent) {
+        format!("观测到 IPv4 NAT 端点相关映射，当前经由 {via} 端到端加密中继")
     } else {
-        format!("正在后台打洞尝试直连，当前经由 {via} 端到端加密中继")
+        format!("当前经由 {via} 端到端加密中继")
     }
 }
 

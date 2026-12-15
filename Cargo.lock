@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "hypha"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-ca"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bincode",
  "chacha20poly1305 0.10.1",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-nat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getifaddrs",
  "hypha-protocol",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-router"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bincode",
  "hypha-crypto",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "socket2",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-updater"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "hyphad"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",

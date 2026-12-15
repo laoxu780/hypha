@@ -128,6 +128,50 @@ impl GossipFetchPayload {
     }
 }
 
+/// IPv4 UDP mapping observed by the node. These values describe mapping, not inbound filtering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NatType {
+    #[default]
+    Unknown,
+    Untranslated,
+    Translated,
+    EndpointIndependent,
+    EndpointDependent,
+}
+
+impl std::fmt::Display for NatType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "unknown",
+            Self::Untranslated => "no translation observed",
+            Self::Translated => "NAT (type unconfirmed)",
+            Self::EndpointIndependent => "endpoint-independent mapping",
+            Self::EndpointDependent => "endpoint-dependent mapping",
+        })
+    }
+}
+
+/// Periodically flooded alongside Gossip in a separate packet for wire compatibility.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NatReport {
+    pub node_id: NodeId,
+    pub timestamp: u64,
+    pub nat_type: NatType,
+    pub signature: Vec<u8>,
+}
+
+impl NatReport {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = b"hypha:nat-report:v1".to_vec();
+        bytes.extend(
+            bincode::serialize(&(self.node_id, self.timestamp, self.nat_type))
+                .expect("NAT report serialization should never fail"),
+        );
+        bytes
+    }
+}
+
 /// Signed notification (`MsgType::SessionReset`) sent when a node receives Noise `Data`
 /// for an unknown/stale `session_id` (e.g., after peer reboot), triggering 1-RTT recovery
 /// without allowing spoofed session teardown.

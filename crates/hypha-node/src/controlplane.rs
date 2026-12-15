@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hypha_nat::{
     build_binding_request, discover_and_map_port, discover_local_endpoints, is_fake_ip_v4,
@@ -14,6 +15,7 @@ use hypha_transport::Transport;
 use tokio::net::lookup_host;
 
 use crate::config::{now_unix_ms, now_unix_secs};
+use crate::nat_status::{publish_nat_report, PROBE_TIMEOUT};
 use crate::state::SharedNode;
 
 /// Number of consecutive missed UDP ping probes to a relay before automatically failing over to TCP.
@@ -26,12 +28,26 @@ pub(crate) async fn handle_stun_response(shared: &SharedNode, data: &[u8], from:
             return;
         }
     }
-    if let Ok(ext_addr) = parse_binding_response(data, None) {
-        let mut ctrl = shared.control.write().await;
-        if ctrl.puncher.update_external_addr(ext_addr) {
-            tracing::info!(%ext_addr, "discovered external NAT endpoint via STUN");
-            ctrl.router.add_local_endpoint(ext_addr);
-        }
+    let Some(tx_id) = data.get(8..20).and_then(|id| id.try_into().ok()) else {
+        return;
+    };
+    let Ok(ext_addr) = parse_binding_response(data, Some(&tx_id)) else {
+        return;
+    };
+    let mut ctrl = shared.control.write().await;
+    if !ctrl
+        .nat
+        .stun_requests
+        .get(&tx_id)
+        .is_some_and(|&(target, sent)| target == from && sent.elapsed() <= PROBE_TIMEOUT)
+    {
+        return;
+    }
+    ctrl.nat.stun_requests.remove(&tx_id);
+    ctrl.nat.observe_mapping(from, ext_addr);
+    if ctrl.puncher.update_external_addr(ext_addr) {
+        tracing::info!(%ext_addr, "discovered external NAT endpoint via STUN");
+        ctrl.router.add_local_endpoint(ext_addr);
     }
 }
 
@@ -312,6 +328,7 @@ pub(crate) async fn handle_pong(shared: &SharedNode, packet: Packet, from: Socke
         let mut changed = false;
 
         if !via_relay {
+            ctrl.nat.observe_pong(pong.seq, src_id, from, pong.observed_addr);
             let was_direct = ctrl
                 .router
                 .lookup_route(src_id)
@@ -474,6 +491,7 @@ pub(crate) async fn maintenance_ping_and_prune(
         let now = now_unix_secs();
         ctrl.pending_invites
             .retain(|_, invite| invite.expires_at >= now);
+        ctrl.nat.expire();
         let removed = ctrl.router.prune_stale_links(stale_timeout);
 
         let local_id = ctrl.router.local_id();
@@ -498,11 +516,13 @@ pub(crate) async fn maintenance_ping_and_prune(
             };
             for ep in endpoints {
                 // Track consecutive UDP misses for unreachable relay endpoints -> auto TCP fallback!
+                let mut activates_tcp = false;
                 if is_relay && !is_direct {
                     let misses = ctrl.udp_missed_probes.entry(ep).or_insert(0);
                     *misses = misses.saturating_add(1);
                     if *misses == AUTO_TCP_FALLBACK_MISSES && !transport.is_tcp_fallback(ep) {
                         activate_tcp.push(ep);
+                        activates_tcp = true;
                     }
                 }
                 ctrl.ping_seq += 1;
@@ -511,6 +531,9 @@ pub(crate) async fn maintenance_ping_and_prune(
                     sent_at_ms: now_unix_ms(),
                     is_punch_probe: false,
                 };
+                if !activates_tcp && !transport.is_tcp_fallback(ep) {
+                    ctrl.nat.track_ping(ping.seq, peer_id, ep);
+                }
                 if let Ok(payload) = bincode::serialize(&ping) {
                     let pkt = Packet::new(
                         PacketHeader::new(MsgType::Ping, local_id, peer_id, 0),
@@ -573,8 +596,8 @@ pub(crate) async fn maintenance_noise_sessions(
             ) else {
                 continue;
             };
-            if let Ok((new_sid, init_payload)) =
-                shared.sessions.initiate_handshake(peer_id, &peer_pub)
+            if let Ok(Some((new_sid, init_payload))) =
+                shared.sessions.try_initiate_handshake(peer_id, &peer_pub)
             {
                 let pkt = Packet::new(
                     PacketHeader::new(MsgType::HandshakeInit, local_id, peer_id, new_sid),
@@ -607,7 +630,7 @@ pub(crate) async fn maintenance_gossip_and_punch(
 ) {
     let acl_seq = shared.acl.current_seq();
 
-    let (gossip_sends, relay_peers_to_punch) = {
+    let (gossip_sends, relay_peers_to_punch, announce_nat) = {
         let mut ctrl = shared.control.write().await;
         let local_id = ctrl.router.local_id();
         ctrl.gossip_tick_counter = ctrl.gossip_tick_counter.wrapping_add(1);
@@ -656,11 +679,14 @@ pub(crate) async fn maintenance_gossip_and_punch(
             }
         }
 
-        (sends, punch_candidates)
+        (sends, punch_candidates, send_legacy_full)
     };
 
     for (wire, addr) in gossip_sends {
         let _ = transport.send_to(&wire, addr).await;
+    }
+    if announce_nat {
+        publish_nat_report(shared, transport).await;
     }
     for peer_id in relay_peers_to_punch {
         initiate_hole_punch(shared, transport, peer_id).await;
@@ -674,6 +700,7 @@ pub(crate) async fn refresh_local_interfaces(shared: &SharedNode, transport: &Ar
         let v6_port = transport.local_v6_addr().map(|a| a.port());
         let virt_ip = ctrl.router.local_cert().virtual_ip;
         let discovered = discover_local_endpoints(v4_port, v6_port, Some(virt_ip));
+        ctrl.nat.set_local_endpoints(transport.local_addr(), &discovered);
         let mut first_lan_v4 = None;
         for ep in discovered {
             if first_lan_v4.is_none() {
@@ -723,27 +750,26 @@ pub(crate) async fn refresh_local_interfaces(shared: &SharedNode, transport: &Ar
 
 pub(crate) async fn send_stun_probes(shared: &SharedNode, transport: &Arc<dyn Transport>) {
     let servers = shared.control.read().await.config.stun_servers.clone();
-    if servers.is_empty() {
-        return;
-    }
+    let mut probed = HashSet::new();
     for server in servers {
         if let Ok(addrs) = lookup_host(&server).await {
-            let valid_v4 = addrs.filter_map(|a| match a {
-                SocketAddr::V4(v4) if !is_fake_ip_v4(*v4.ip()) => Some(SocketAddr::V4(v4)),
-                _ => None,
+            let eligible = addrs.into_iter().find(|addr| {
+                matches!(addr, SocketAddr::V4(v4) if !is_fake_ip_v4(*v4.ip()))
+                    && !probed.contains(&addr.ip())
+                    && !transport.is_tcp_fallback(*addr)
             });
-            if let Some(addr) = valid_v4.into_iter().next() {
+            if let Some(addr) = eligible {
+                probed.insert(addr.ip());
                 let tx_id = new_transaction_id();
                 let req = build_binding_request(tx_id);
                 {
                     let mut ctrl = shared.control.write().await;
-                    ctrl.stun_tx_ids.push(tx_id);
-                    if ctrl.stun_tx_ids.len() > 16 {
-                        ctrl.stun_tx_ids.remove(0);
-                    }
+                    ctrl.nat.stun_requests.insert(tx_id, (addr, Instant::now()));
                 }
                 let _ = transport.send_to(&req, addr).await;
-                break;
+                if probed.len() == 4 {
+                    break;
+                }
             }
         }
     }

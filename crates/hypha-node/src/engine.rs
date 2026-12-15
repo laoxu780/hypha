@@ -34,6 +34,7 @@ use crate::dataplane::{
 use crate::dns::MiniDnsServer;
 use crate::ipc::{ControlListener, ControlStream};
 use crate::matrix::MatrixCache;
+use crate::nat_status::{handle_nat_report, NatStatus};
 use crate::onboarding::build_invite_token;
 #[cfg(target_os = "linux")]
 use crate::os_route::OsRouteInstaller;
@@ -130,6 +131,8 @@ impl HyphaNode {
 
         let mut initial_endpoints = config.public_endpoints.clone();
         let bound_addr = transport.local_addr();
+        let mut nat = NatStatus::default();
+        nat.set_local_endpoints(bound_addr, &[]);
         if !bound_addr.ip().is_unspecified() && !initial_endpoints.contains(&bound_addr) {
             initial_endpoints.push(bound_addr);
         }
@@ -140,6 +143,7 @@ impl HyphaNode {
             if !discovered.is_empty() {
                 tracing::info!(?discovered, "discovered local LAN / global IPv6 endpoints");
             }
+            nat.set_local_endpoints(bound_addr, &discovered);
             for ep in discovered {
                 if !initial_endpoints.contains(&ep) {
                     initial_endpoints.push(ep);
@@ -222,7 +226,7 @@ impl HyphaNode {
             pending_pings: HashMap::new(),
             remote_ping_seq: 0,
             pending_remote_pings: HashMap::new(),
-            stun_tx_ids: Vec::new(),
+            nat,
             paused: false,
             accept_routes,
             exit_node,
@@ -547,6 +551,7 @@ async fn dispatch_incoming_datagram(
         MsgType::GossipFetch => handle_gossip_fetch(shared, transport, packet, from).await,
         MsgType::AclSync => handle_acl_sync(shared, transport, packet).await,
         MsgType::SessionReset => handle_session_reset(shared, transport, packet, from).await,
+        MsgType::NatReport => handle_nat_report(shared, transport, packet, from).await,
         MsgType::JoinRequest | MsgType::JoinResponse => {}
     }
 }
@@ -782,6 +787,7 @@ impl HyphaNodeHandle {
                 session_established: established_peers.contains(&peer_id),
                 last_seen_secs_ago,
                 is_exit_node: ctrl.router.is_exit_node(peer_id),
+                nat_type: ctrl.nat.peer_type(peer_id),
             });
         }
         peers.sort_by(|a, b| a.virtual_ip.cmp(&b.virtual_ip));
@@ -822,6 +828,7 @@ impl HyphaNodeHandle {
             listen_addr: self.transport.local_addr(),
             external_addr: ctrl.puncher.external_addr(),
             is_relay: local_cert.is_relay,
+            nat_type: ctrl.nat.local_type(),
             dns_domain: ctrl.config.dns_domain.clone(),
             peers,
             paused: ctrl.paused,

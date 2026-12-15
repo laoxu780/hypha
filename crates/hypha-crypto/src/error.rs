@@ -20,6 +20,9 @@ pub enum CryptoError {
     #[error("noise protocol error: {0}")]
     Noise(String),
 
+    #[error("a simultaneous local handshake takes precedence")]
+    SimultaneousHandshake,
+
     #[error("no active session for peer {0}")]
     NoSession(u32),
 

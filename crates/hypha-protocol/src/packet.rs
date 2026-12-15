@@ -26,6 +26,7 @@ pub enum MsgType {
     GossipFetch = 13,
     AclSync = 14,
     SessionReset = 15,
+    NatReport = 16,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -48,6 +49,7 @@ impl TryFrom<u8> for MsgType {
             13 => Ok(Self::GossipFetch),
             14 => Ok(Self::AclSync),
             15 => Ok(Self::SessionReset),
+            16 => Ok(Self::NatReport),
             other => Err(ProtocolError::UnknownMsgType(other)),
         }
     }

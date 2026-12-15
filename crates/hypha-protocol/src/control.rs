@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::packet::NodeId;
+use crate::{gossip::NatType, packet::NodeId};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlRequest {
@@ -70,6 +70,8 @@ pub struct PeerStatusInfo {
     pub last_seen_secs_ago: u64,
     #[serde(default)]
     pub is_exit_node: bool,
+    #[serde(default)]
+    pub nat_type: NatType,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +143,8 @@ pub enum ControlResponse {
         listen_addr: SocketAddr,
         external_addr: Option<SocketAddr>,
         is_relay: bool,
+        #[serde(default)]
+        nat_type: NatType,
         dns_domain: String,
         peers: Vec<PeerStatusInfo>,
         #[serde(default)]
@@ -216,11 +220,16 @@ pub struct MeshNodeView {
     pub direct_addr: Option<SocketAddr>,
     pub endpoints: Vec<SocketAddr>,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub nat_type: NatType,
     pub advertised_routes: Vec<String>,
     pub rtt_ms: Option<u32>,
     pub path: Vec<String>,
     pub last_seen_secs_ago: u64,
+    /// Payload bytes received by the daemon serving this snapshot, from this peer.
+    /// For the serving node's own row, this is the sum across all peers.
     pub rx_bytes: u64,
+    /// Payload bytes sent by the serving daemon, to this peer (or in total for itself).
     pub tx_bytes: u64,
     pub rx_bps: u64,
     pub tx_bps: u64,
@@ -329,6 +338,8 @@ pub struct MatrixNode {
     pub id: NodeId,
     pub name: String,
     pub virtual_ip: Ipv4Addr,
+    #[serde(default)]
+    pub nat_type: NatType,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -386,6 +386,7 @@ async fn main() -> Result<()> {
                     listen_addr,
                     external_addr,
                     is_relay,
+                    nat_type,
                     dns_domain,
                     peers,
                     paused,
@@ -406,7 +407,7 @@ async fn main() -> Result<()> {
                         if paused { ", PAUSED" } else { "" }
                     );
                     println!(
-                        "Listen: {listen_addr}  |  External NAT: {}  |  Accept Routes: {}",
+                        "Listen: {listen_addr}  |  IPv4 NAT: {nat_type}  |  External endpoint: {}  |  Accept Routes: {}",
                         external_addr
                             .map(|a| a.to_string())
                             .unwrap_or_else(|| "discovering...".into()),
@@ -471,8 +472,8 @@ async fn main() -> Result<()> {
                         println!("No peers discovered yet.");
                     } else {
                         println!(
-                            "{:<14} {:<16} {:<8} {:<10} {:<10} {}",
-                            "NAME", "VIRTUAL IP", "LINK", "RTT", "NOISE", "PATH"
+                            "{:<14} {:<16} {:<8} {:<10} {:<10} {:<28} {}",
+                            "NAME", "VIRTUAL IP", "LINK", "RTT", "NOISE", "IPv4 NAT", "PATH"
                         );
                         for p in peers {
                             let link_type = if p.direct_addr.is_some() {
@@ -497,8 +498,8 @@ async fn main() -> Result<()> {
                                 p.path.join(" -> ")
                             };
                             println!(
-                                "{:<14} {:<16} {:<8} {:<10} {:<10} {}",
-                                p.name, p.virtual_ip, link_type, rtt, noise, path_str
+                                "{:<14} {:<16} {:<8} {:<10} {:<10} {:<28} {}",
+                                p.name, p.virtual_ip, link_type, rtt, noise, p.nat_type.to_string(), path_str
                             );
                         }
                     }

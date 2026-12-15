@@ -60,6 +60,13 @@ const domain = name => `${name}.${state.status.dns_domain}`;
 const rank = node => node.online ? node.direct ? 0 : 1 : 2;
 const compareNodes = (a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name) || a.virtual_ip.localeCompare(b.virtual_ip);
 const link = node => node.online ? `${node.direct ? '直连' : '中继'}${node.rtt_ms == null ? '' : ` · ${node.rtt_ms} ms`}` : '离线';
+const natLabels = new Map([
+  ['untranslated', '未观测到 NAT'],
+  ['translated', '已检测到 NAT，类型待确认'],
+  ['endpoint_independent', '端点无关映射'],
+  ['endpoint_dependent', '端点相关映射'],
+]);
+const natLabel = type => `IPv4 NAT · ${natLabels.get(type) ?? '未知'}`;
 const setDisabled = (id, disabled) => { $(id).disabled = disabled; };
 
 function nodes() {
@@ -68,7 +75,7 @@ function nodes() {
   return status?.peers.map(peer => ({
     name: peer.name, virtual_ip: peer.virtual_ip, is_exit_node: peer.is_exit_node, is_relay: peer.is_relay,
     advertised_routes: [], online: !!peer.direct_addr || !!peer.path.length, direct: !!peer.direct_addr,
-    rtt_ms: peer.rtt_ms, rx_bytes: 0, tx_bytes: 0,
+    rtt_ms: peer.rtt_ms, nat_type: peer.nat_type,
   })) || [];
 }
 
@@ -99,6 +106,7 @@ function render() {
   if (status) {
     $('copy-domain').textContent = domain(status.self_name);
     $('copy-ip').textContent = status.self_ip;
+    $('local-nat').textContent = natLabel(state.mesh?.nodes.find(node => node.virtual_ip === status.self_ip)?.nat_type ?? status.nat_type);
     $('ca').textContent = state.mesh ? state.mesh.can_invite ? 'CA 就绪' : '零特权' : 'CA 状态未知';
     $('ca').classList.toggle('neutral', !state.mesh?.can_invite);
     $('ca').title = $('invite-open').title;
@@ -159,7 +167,8 @@ onNative('state', update => {
 function renderDevices() {
   const search = $('search').value.trim().toLowerCase();
   const list = nodes().filter(node => `${node.name} ${node.virtual_ip} ${domain(node.name)}`.toLowerCase().includes(search)).sort(compareNodes);
-  renderChanged('devices', list.map(node => [node.name, node.virtual_ip, node.is_relay, node.is_exit_node, node.advertised_routes, node.online, node.direct, node.rtt_ms, node.rx_bytes, node.tx_bytes]), () => {
+  $('traffic-scope').hidden = !state.mesh || !list.length;
+  renderChanged('devices', list.map(node => [node.name, node.virtual_ip, node.is_relay, node.is_exit_node, node.advertised_routes, node.online, node.direct, node.rtt_ms, node.nat_type, node.rx_bytes, node.tx_bytes]), () => {
     const rows = list.map(node => {
       const row = element('div', null, 'device');
       const identity = element('div');
@@ -168,7 +177,10 @@ function renderDevices() {
       tags.append(...labels.map(label => element('span', label, 'tag')));
       identity.append(element('strong', node.name), element('div', node.virtual_ip, 'mono small muted'), tags);
       const connection = element('div');
-      connection.append(element('strong', link(node)), element('div', `↓ ${bytes(node.rx_bytes)} · ↑ ${bytes(node.tx_bytes)}`, 'small muted'));
+      connection.append(element('strong', link(node)), element('div', natLabel(node.nat_type), 'small muted'));
+      if (node.rx_bytes != null && node.tx_bytes != null) {
+        connection.append(element('div', `本机接收 ${bytes(node.rx_bytes)} · 本机发送 ${bytes(node.tx_bytes)}`, 'small muted'));
+      }
       const actions = element('div', null, 'actions');
       const ping = button('Ping', () => showPing($('device-ping'), 'ping', { target: node.virtual_ip }, node.name));
       ping.disabled = !node.online;
@@ -224,7 +236,7 @@ function renderTopology(disabled) {
   });
   $('matrix-load').disabled = matrixLoading || disabled || !local;
   const snapshot = viewpoint || local;
-  renderChanged('graph', snapshot && [snapshot.view_id, snapshot.nodes.map(n => [n.id,n.name,n.virtual_ip,n.is_relay]), snapshot.edges], () => renderGraph(snapshot));
+  renderChanged('graph', snapshot && [snapshot.view_id, snapshot.nodes.map(n => [n.id,n.name,n.virtual_ip,n.is_relay,n.nat_type]), snapshot.edges], () => renderGraph(snapshot));
   renderChanged('dijkstra', snapshot?.routes || [], () => renderRoutesTable(snapshot?.routes || []));
 }
 
@@ -278,7 +290,7 @@ function renderGraph(snapshot) {
   if (lanes.every(lane => lane.length)) canvas.append(svg('text', { x: 10, y: 39 + Math.ceil(lanes[0].length / columns) * 53, class: 'graph-label' }, '设备'));
   for (const [id, { x, y, node }] of positions) {
     const group = svg('g', { class: `graph-node${id === snapshot.view_id ? ' selected' : ''}`, tabindex: 0, role: 'button', 'aria-label': node.name });
-    group.append(svg('title', {}, `${node.name} · ${node.virtual_ip}`), svg('rect', { x: x - 40, y: y - 13, width: 80, height: 26, rx: 7 }), svg('text', { x, y: y + 4, 'text-anchor': 'middle' }, node.name.length > 11 ? `${node.name.slice(0, 10)}…` : node.name));
+    group.append(svg('title', {}, `${node.name} · ${node.virtual_ip}\n${natLabel(node.nat_type)}`), svg('rect', { x: x - 40, y: y - 13, width: 80, height: 26, rx: 7 }), svg('text', { x, y: y + 4, 'text-anchor': 'middle' }, node.name.length > 11 ? `${node.name.slice(0, 10)}…` : node.name));
     group.addEventListener('click', () => chooseView(node.virtual_ip));
     group.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseView(node.virtual_ip); } });
     canvas.append(group);

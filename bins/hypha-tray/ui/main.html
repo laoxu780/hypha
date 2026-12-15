@@ -34,8 +34,9 @@
       <div class="page-heading"><div><h1>设备</h1><p id="device-count">正在读取本机状态</p></div><button id="invite-open" class="primary" type="button" disabled>＋ 邀请设备</button></div>
       <div id="offline" class="card empty" hidden><strong id="offline-label"></strong><button id="device-setup" class="primary" type="button">加入网络</button></div>
       <div id="device-content" hidden>
-        <div class="card identity"><div><span class="label">本机 MagicDNS</span><button class="copy-token" id="copy-domain" type="button"></button></div><div><span class="label">虚拟 IP</span><button class="copy-token mono" id="copy-ip" type="button"></button></div><span id="ca" class="tag"></span></div>
+        <div class="card identity"><div><span class="label">本机 MagicDNS</span><button class="copy-token" id="copy-domain" type="button"></button><div id="local-nat" class="small muted"></div></div><div><span class="label">虚拟 IP</span><button class="copy-token mono" id="copy-ip" type="button"></button></div><span id="ca" class="tag"></span></div>
         <div class="section-heading"><h2>我的设备</h2><input id="search" type="search" aria-label="搜索设备" placeholder="搜索名称或 IP"></div>
+        <p id="traffic-scope" class="small muted">流量以本机为视角，从 Hypha 后台服务启动起累计。</p>
         <div id="device-list" class="card list"></div>
         <section id="device-ping" class="card diagnostics" aria-live="polite" hidden></section>
       </div>

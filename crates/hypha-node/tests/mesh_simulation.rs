@@ -7,7 +7,7 @@ use hypha_node::{
     build_test_ipv4_packet, encode_cert_b64, perform_join, BootstrapPeerConfig, HyphaNode,
     MockTunDevice, NodeConfig, NodeOptions, TunDevice, DEFAULT_CIDR,
 };
-use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState, InviteToken};
+use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState, InviteToken, NatType};
 use hypha_transport::{NatBehavior, SimNetwork, Transport};
 use tokio::net::UdpSocket;
 
@@ -222,6 +222,21 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
     let alice_addr: SocketAddr = "198.51.100.11:40001".parse().unwrap();
     let bob_addr: SocketAddr = "198.51.100.12:40002".parse().unwrap();
 
+    // Two simulated public STUN servers reflect the same translated address for Alice.
+    let stun_servers = ["1.1.1.1:3478", "8.8.8.8:3478"];
+    let stun_tasks = stun_servers.map(|addr| {
+        let stun = net.add_node(addr.parse().unwrap(), NatBehavior::Public);
+        tokio::spawn(async move {
+            let mut request = [0; 20];
+            let (_, from) = stun.recv_from(&mut request).await.unwrap();
+            assert_eq!(from, alice_addr);
+            let mut response = request.to_vec();
+            response[0..4].copy_from_slice(&[1, 1, 0, 12]);
+            response.extend_from_slice(&[0, 1, 0, 8, 0, 1, 0x9c, 0x41, 9, 9, 9, 9]);
+            stun.send_to(&response, from).await.unwrap();
+        })
+    });
+
     // Direct link between Alice and Bob is completely blocked -> MUST relay via `relay`
     net.set_link_blocked(alice_addr, bob_addr, true);
 
@@ -254,17 +269,21 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
     let parsed_alice_tok = InviteToken::from_token_string(&alice_tok_str).unwrap();
 
     let alice_tr: Arc<dyn Transport> = net.add_node(alice_addr, NatBehavior::AddressRestrictedNat);
-    let alice_cfg = perform_join(&parsed_alice_tok, alice_addr, alice_tr.clone(), None)
+    let mut alice_cfg = perform_join(&parsed_alice_tok, alice_addr, alice_tr.clone(), None)
         .await
         .unwrap();
     assert_eq!(alice_cfg.cert().unwrap().virtual_ip, alice_ip);
+    alice_cfg.stun_servers = stun_servers.map(str::to_owned).into();
 
     let (alice_tun, alice_tun_handle) = MockTunDevice::pair(1380);
     let alice_node = HyphaNode::new(
         alice_cfg,
         alice_tr,
         Some(alice_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        NodeOptions {
+            enable_stun: true,
+            ..NodeOptions::fast_for_tests()
+        },
     )
     .unwrap()
     .spawn()
@@ -285,7 +304,7 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
 
     let (bob_tun, bob_tun_handle) = MockTunDevice::pair(1380);
     let bob_node = HyphaNode::new(
-        bob_cfg,
+        bob_cfg.clone(),
         bob_tr,
         Some(bob_tun as Arc<dyn TunDevice>),
         NodeOptions::fast_for_tests(),
@@ -298,6 +317,20 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
     let alice_id = alice_node.local_id().await;
     let bob_id = bob_node.local_id().await;
     let relay_id = relay_node.local_id().await;
+
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            let snap = bob_node.mesh_summary(None).await;
+            snap.nodes.iter().any(|node| {
+                node.id == alice_id && node.nat_type == NatType::EndpointIndependent
+            })
+        })
+        .await,
+        "Bob should learn Alice's measured NAT type via the relay"
+    );
+    for task in stun_tasks {
+        task.await.unwrap();
+    }
 
     // Wait for Gossip + Dijkstra to compute Alice -> Relay -> Bob route
     let converged = wait_until(Duration::from_secs(3), || async {
@@ -335,6 +368,15 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
             .expect("timed out waiting for reply at alice")
             .expect("alice tun closed");
     assert_eq!(received_at_alice, msg_ba);
+
+    let alice_snapshot = alice_node.mesh_summary(None).await;
+    let bob_from_alice = alice_snapshot
+        .nodes
+        .iter()
+        .find(|node| node.id == bob_id)
+        .unwrap();
+    assert_eq!(bob_from_alice.rx_bytes, msg_ba.len() as u64);
+    assert_eq!(bob_from_alice.tx_bytes, msg_ab.len() as u64);
 
     // Ask the relay over local IPC to execute a real ping from Alice to Bob.
     let ControlResponse::RemotePing {
@@ -376,6 +418,7 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
     assert!(snap.can_invite);
     assert!(snap.matrix.is_empty());
     assert_eq!(snap.nodes.len(), 3);
+    assert_eq!((snap.total_rx_bytes, snap.total_tx_bytes), (0, 0));
     assert!(snap
         .nodes
         .iter()
@@ -410,6 +453,9 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
         panic!("expected MeshMatrix")
     };
     assert_eq!(matrix.nodes.len(), 3);
+    assert!(matrix.nodes.iter().any(|node| {
+        node.id == alice_id && node.nat_type == NatType::EndpointIndependent
+    }));
     assert_eq!(matrix.matrix.len(), 9);
     assert_eq!(
         matrix
@@ -427,7 +473,41 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
     assert!(cell_ab.online && !cell_ab.direct);
     assert_eq!(cell_ab.path, vec!["alice", "relay", "bob"]);
 
-    // 7. Verify CA-signed CRL eviction propagates across Gossip and kicks Bob out of Alice's mesh!
+    // Bob restarts while Alice still sends using the old session.
+    bob_node.shutdown();
+    bob_node.wait_stopped().await.unwrap();
+    let (bob_tun, bob_tun_handle) = MockTunDevice::pair(1380);
+    let bob_node = HyphaNode::new(
+        bob_cfg,
+        net.add_node(bob_addr, NatBehavior::AddressRestrictedNat),
+        Some(bob_tun),
+        NodeOptions::fast_for_tests(),
+    )
+    .unwrap()
+    .spawn()
+    .await
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || async {
+        bob_node.route_to(alice_id).await.is_some()
+    }).await);
+    assert!(wait_until(Duration::from_secs(3), || async {
+        alice_tun_handle.inject_outbound_ip(msg_ab.clone());
+        tokio::time::timeout(Duration::from_millis(100), bob_tun_handle.recv_delivered_ip())
+            .await
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(&msg_ab)
+    }).await, "the restarted peer should recover the existing data route");
+    bob_tun_handle.inject_outbound_ip(msg_ba.clone());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), alice_tun_handle.recv_delivered_ip())
+            .await
+            .unwrap(),
+        Some(msg_ba)
+    );
+
+    // Verify CA-signed CRL eviction propagates across Gossip and kicks Bob out of Alice's mesh.
     let mut crl = hypha_protocol::RevocationList {
         seq: 1,
         revoked_ids: vec![bob_id],
@@ -1469,6 +1549,15 @@ async fn test_decentralized_acl_propagation_and_enforcement() {
         "guest -> relay:22 must be dropped by ACL"
     );
     assert!(guest_node.acl_status().denied_packets >= 1);
+
+    // A packet that passes admin egress but spoofs the guest is dropped before TUN delivery.
+    let spoofed = build_tcp_pkt(guest_ip, 45002, relay_ip, 8096, b"spoofed-guest");
+    admin_tun_handle.inject_outbound_ip(spoofed);
+    assert!(wait_until(Duration::from_secs(2), || async {
+        relay_node.acl_status().spoof_dropped >= 1
+    }).await);
+    let stats = relay_node.mesh_summary(None).await;
+    assert_eq!(stats.total_rx_bytes, allowed_guest.len() as u64);
 
     // 3. admin-mac -> guest-pc:22 MUST be ALLOWED, and reverse return traffic
     //    guest-pc:22 -> admin-mac:50000 MUST pass via Stateful Conntrack!

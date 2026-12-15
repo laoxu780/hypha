@@ -76,6 +76,7 @@ nav { display: grid; gap: 5px; margin-top: 27px; }
 .banner.error, .error { color: #a43133; }
 .banner.error { background: #fff0ed; border-color: #f5cbc4; }
 .list > * + * { border-top: 1px solid var(--line); }
+#traffic-scope { margin-bottom: 7px; }
 .device { display: grid; align-items: center; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) auto; gap: 8px; padding: 9px 10px; }
 .device .actions { justify-content: flex-end; gap: 4px; }
 .device .actions button { min-height: 27px; padding: 3px 6px; font-size: 11px; }

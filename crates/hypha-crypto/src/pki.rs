@@ -1,6 +1,6 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hypha_protocol::{
-    InviteToken, NodeCert, NodeId, PeerAdvertisement, RevocationList, SessionResetPayload,
+    InviteToken, NatReport, NodeCert, NodeId, PeerAdvertisement, RevocationList, SessionResetPayload,
     SignedAclPolicy, SubnetAdvertisement,
 };
 use rand::rngs::OsRng;
@@ -188,6 +188,21 @@ pub fn sign_session_reset(node_ed25519_secret: &[u8; 32], reset: &mut SessionRes
     let signing = SigningKey::from_bytes(node_ed25519_secret);
     let sig: Signature = signing.sign(&reset.signing_bytes());
     reset.signature = sig.to_bytes().to_vec();
+}
+
+pub fn sign_nat_report(node_secret: &[u8; 32], report: &mut NatReport) {
+    let signing = SigningKey::from_bytes(node_secret);
+    report.signature = signing.sign(&report.signing_bytes()).to_bytes().to_vec();
+}
+
+pub fn verify_nat_report(node_public: &[u8; 32], report: &NatReport) -> Result<(), CryptoError> {
+    let verifying =
+        VerifyingKey::from_bytes(node_public).map_err(|_| CryptoError::InvalidKeyLength)?;
+    let signature = Signature::try_from(report.signature.as_slice())
+        .map_err(|_| CryptoError::InvalidSignature)?;
+    verifying
+        .verify_strict(&report.signing_bytes(), &signature)
+        .map_err(|_| CryptoError::InvalidSignature)
 }
 
 pub fn verify_session_reset(

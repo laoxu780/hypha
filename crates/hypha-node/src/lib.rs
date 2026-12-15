@@ -7,6 +7,7 @@ pub mod dns;
 pub mod engine;
 pub mod ipc;
 mod matrix;
+mod nat_status;
 pub mod onboarding;
 pub mod os_route;
 pub mod rpc;

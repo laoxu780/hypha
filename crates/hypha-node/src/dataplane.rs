@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hypha_crypto::{sign_session_reset, verify_session_reset, CryptoError, EncryptOutcome};
+use hypha_crypto::{verify_session_reset, CryptoError, EncryptOutcome};
 use hypha_protocol::{MsgType, NodeId, Packet, PacketHeader, SessionResetPayload};
 use hypha_transport::Transport;
 
@@ -60,7 +60,7 @@ pub(crate) async fn handle_outbound_tun_packet(
     };
 
     let dst_id = route.dst_id;
-    let wire_opt = match shared
+    let (wire_opt, payload_len) = match shared
         .sessions
         .encrypt_or_queue(dst_id, &peer_pub, payload_ref)
     {
@@ -68,12 +68,11 @@ pub(crate) async fn handle_outbound_tun_packet(
             session_id,
             ciphertext,
         }) => {
-            shared.traffic.record_tx(dst_id, payload_ref.len() as u64);
             let pkt = Packet::new(
                 PacketHeader::new(MsgType::Data, local_id, dst_id, session_id),
                 ciphertext,
             );
-            Some(pkt.encode())
+            (Some(pkt.encode()), payload_ref.len())
         }
         Ok(EncryptOutcome::NeedHandshake {
             session_id,
@@ -83,19 +82,19 @@ pub(crate) async fn handle_outbound_tun_packet(
                 PacketHeader::new(MsgType::HandshakeInit, local_id, dst_id, session_id),
                 init_payload,
             );
-            Some(pkt.encode())
+            (Some(pkt.encode()), 0)
         }
-        Ok(EncryptOutcome::Queued) => None,
+        Ok(EncryptOutcome::Queued) => (None, 0),
         Err(e) => {
             tracing::warn!(dst_id, error = %e, "failed to encrypt outbound TUN packet");
-            None
+            (None, 0)
         }
     };
     // Handshake completion revalidates queued packets under the same routing lock.
     drop(dp);
 
     if let Some(wire) = wire_opt {
-        let _ = transport.send_to(&wire, route.next_addr).await;
+        send_and_record_payload(shared, transport, route.next_addr, &wire, dst_id, payload_len).await;
     }
 
     // Relay-first, Upgrade-to-Direct: trigger background UDP hole punching off the data-plane lock!
@@ -104,6 +103,19 @@ pub(crate) async fn handle_outbound_tun_packet(
         if should_punch {
             initiate_hole_punch(shared, transport, dst_id).await;
         }
+    }
+}
+
+async fn send_and_record_payload(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    addr: SocketAddr,
+    wire: &[u8],
+    peer: NodeId,
+    payload_len: usize,
+) {
+    if transport.send_to(wire, addr).await.is_ok_and(|sent| sent == wire.len()) && payload_len != 0 {
+        shared.traffic.record_tx(peer, payload_len as u64);
     }
 }
 
@@ -141,7 +153,7 @@ pub(crate) async fn forward_multihop_packet(
 /// - Decrypts via per-peer sharded `SessionManager` (with `previous` grace slot for zero-drop Rekey)
 /// - Handles empty Noise Keepalive frames silently without touching TUN
 /// - Enforces Zero-Trust Ingress ACL + Anti-Spoofing + Stateful Conntrack before TUN delivery
-/// - Sends cryptographically signed `SessionReset` + 1-RTT `HandshakeInit` on stale session detection
+/// - Starts an authenticated Noise IK handshake on stale session detection
 pub(crate) async fn handle_data_packet(
     shared: &SharedNode,
     transport: &Arc<dyn Transport>,
@@ -158,10 +170,6 @@ pub(crate) async fn handle_data_packet(
 
     match res {
         Ok(mut ip_pkt) => {
-            if !ip_pkt.is_empty() {
-                shared.traffic.record_rx(src_id, ip_pkt.len() as u64);
-            }
-
             // Check if direct peer roamed to a new IP/port (read-lock fast check first!)
             let (max_mss, need_roam) = {
                 let dp = shared.data.read().await;
@@ -212,7 +220,13 @@ pub(crate) async fn handle_data_packet(
 
             clamp_ipv4_tcp_mss(&mut ip_pkt, max_mss);
             if let Some(tun_dev) = tun {
-                let _ = tun_dev.send(&ip_pkt).await;
+                if tun_dev
+                    .send(&ip_pkt)
+                    .await
+                    .is_ok_and(|sent| sent == ip_pkt.len())
+                {
+                    shared.traffic.record_rx(src_id, ip_pkt.len() as u64);
+                }
             }
         }
         Err(CryptoError::NoSession(_)) | Err(CryptoError::SessionMismatch { .. }) => {
@@ -228,7 +242,7 @@ pub(crate) async fn handle_data_packet(
                 ok
             };
             if allow {
-                let (local_id, local_ed_sec, peer_pub_opt, reply_addr) = {
+                let (local_id, peer_pub_opt, reply_addr) = {
                     let dp = shared.data.read().await;
                     let reply = if !is_relayed {
                         from
@@ -237,34 +251,14 @@ pub(crate) async fn handle_data_packet(
                     } else {
                         from
                     };
-                    (
-                        dp.local_id,
-                        dp.local_ed25519_secret,
-                        dp.peer_x25519_pubs.get(&src_id).copied(),
-                        reply,
-                    )
+                    (dp.local_id, dp.peer_x25519_pubs.get(&src_id).copied(), reply)
                 };
 
-                // 1. Send cryptographically signed SessionReset so the peer drops its stale session immediately
-                let mut reset = SessionResetPayload {
-                    sender_id: local_id,
-                    unknown_session_id: packet.header.session_id,
-                    timestamp: now_unix_secs(),
-                    signature: Vec::new(),
-                };
-                sign_session_reset(&local_ed_sec, &mut reset);
-                if let Ok(payload) = bincode::serialize(&reset) {
-                    let reset_pkt = Packet::new(
-                        PacketHeader::new(MsgType::SessionReset, local_id, src_id, 0),
-                        payload,
-                    );
-                    let _ = transport.send_to(&reset_pkt.encode(), reply_addr).await;
-                }
-
-                // 2. Proactively initiate a fresh 1-RTT Noise IK HandshakeInit
+                // A verified HandshakeInit replaces the stale session at the peer. Sending a
+                // SessionReset as well makes older peers start a competing handshake.
                 if let Some(peer_pub) = peer_pub_opt {
-                    if let Ok((new_sid, init_payload)) =
-                        shared.sessions.initiate_handshake(src_id, &peer_pub)
+                    if let Ok(Some((new_sid, init_payload))) =
+                        shared.sessions.try_initiate_handshake(src_id, &peer_pub)
                     {
                         let init_pkt = Packet::new(
                             PacketHeader::new(MsgType::HandshakeInit, local_id, src_id, new_sid),
@@ -273,7 +267,7 @@ pub(crate) async fn handle_data_packet(
                         tracing::info!(
                             src_id,
                             stale_sid = packet.header.session_id,
-                            "stale Noise session detected; sent signed SessionReset + re-handshake"
+                            "stale Noise session detected; initiated re-handshake"
                         );
                         let _ = transport.send_to(&init_pkt.encode(), reply_addr).await;
                     }
@@ -339,7 +333,9 @@ pub(crate) async fn handle_session_reset(
         .sessions
         .handle_session_reset(src_id, reset.unknown_session_id)
     {
-        if let Ok((new_sid, init_payload)) = shared.sessions.initiate_handshake(src_id, &x_pub) {
+        if let Ok(Some((new_sid, init_payload))) =
+            shared.sessions.try_initiate_handshake(src_id, &x_pub)
+        {
             let init_pkt = Packet::new(
                 PacketHeader::new(MsgType::HandshakeInit, local_id, src_id, new_sid),
                 init_payload,
@@ -405,24 +401,24 @@ pub(crate) async fn handle_handshake_init(
                 ),
                 resp_payload,
             );
-            outbound.push((resp_pkt.encode(), reply_addr));
+            outbound.push((resp_pkt.encode(), reply_addr, 0));
 
             for (sid, ct) in flushed {
-                let nbytes = ct.len().saturating_sub(24) as u64;
-                shared.traffic.record_tx(src_id, nbytes);
+                let nbytes = ct.len().saturating_sub(24);
                 let data_pkt =
                     Packet::new(PacketHeader::new(MsgType::Data, local_id, src_id, sid), ct);
-                outbound.push((data_pkt.encode(), data_addr));
+                outbound.push((data_pkt.encode(), data_addr, nbytes));
             }
         }
+        Err(CryptoError::SimultaneousHandshake) => {}
         Err(e) => {
             tracing::warn!(src_id, error = %e, "HandshakeInit rejected");
         }
     }
     drop(dp);
 
-    for (wire, addr) in outbound {
-        let _ = transport.send_to(&wire, addr).await;
+    for (wire, addr, nbytes) in outbound {
+        send_and_record_payload(shared, transport, addr, &wire, src_id, nbytes).await;
     }
 }
 
@@ -448,11 +444,10 @@ pub(crate) async fn handle_handshake_resp(
     {
         Ok(flushed) => {
             for (sid, ct) in flushed {
-                let nbytes = ct.len().saturating_sub(24) as u64;
-                shared.traffic.record_tx(src_id, nbytes);
+                let nbytes = ct.len().saturating_sub(24);
                 let data_pkt =
                     Packet::new(PacketHeader::new(MsgType::Data, local_id, src_id, sid), ct);
-                outbound.push((data_pkt.encode(), data_addr));
+                outbound.push((data_pkt.encode(), data_addr, nbytes));
             }
         }
         Err(e) => {
@@ -461,8 +456,8 @@ pub(crate) async fn handle_handshake_resp(
     }
     drop(dp);
 
-    for (wire, addr) in outbound {
-        let _ = transport.send_to(&wire, addr).await;
+    for (wire, addr, nbytes) in outbound {
+        send_and_record_payload(shared, transport, addr, &wire, src_id, nbytes).await;
     }
 }
 

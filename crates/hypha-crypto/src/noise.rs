@@ -262,6 +262,34 @@ impl SessionManager {
         peer_id: NodeId,
         peer_x25519_pub: &[u8; 32],
     ) -> Result<(u32, Vec<u8>), CryptoError> {
+        let peer = self.get_or_create_peer(peer_id);
+        let mut peer = peer.lock().unwrap();
+        self.start_handshake(&mut peer, peer_x25519_pub)
+    }
+
+    /// Starts a recovery handshake only when there is no fresh handshake in flight.
+    pub fn try_initiate_handshake(
+        &self,
+        peer_id: NodeId,
+        peer_x25519_pub: &[u8; 32],
+    ) -> Result<Option<(u32, Vec<u8>)>, CryptoError> {
+        let peer = self.get_or_create_peer(peer_id);
+        let mut peer = peer.lock().unwrap();
+        if peer
+            .handshaking
+            .as_ref()
+            .is_some_and(|hs| hs.started_at.elapsed() < HANDSHAKE_TIMEOUT)
+        {
+            return Ok(None);
+        }
+        self.start_handshake(&mut peer, peer_x25519_pub).map(Some)
+    }
+
+    fn start_handshake(
+        &self,
+        peer: &mut PeerSession,
+        peer_x25519_pub: &[u8; 32],
+    ) -> Result<(u32, Vec<u8>), CryptoError> {
         let params = NOISE_PATTERN
             .parse()
             .map_err(|e| CryptoError::Noise(format!("{e:?}")))?;
@@ -280,8 +308,6 @@ impl SessionManager {
         buf.truncate(len);
 
         let session_id: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
-        let peer_arc = self.get_or_create_peer(peer_id);
-        let mut peer = peer_arc.lock().unwrap();
         peer.handshaking = Some(HandshakingSlot {
             session_id,
             state: hs,
@@ -332,13 +358,15 @@ impl SessionManager {
 
         let peer_arc = self.get_or_create_peer(peer_id);
         let mut peer = peer_arc.lock().unwrap();
-        if let Some(ref existing_hs) = peer.handshaking {
-            if self.local_id > peer_id && existing_hs.started_at.elapsed() < HANDSHAKE_TIMEOUT {
-                tracing::debug!(
-                    peer_id,
-                    "handshake glare detected; accepting peer init cleanly"
-                );
-            }
+        // Both peers select the lower node ID as initiator when their handshakes cross.
+        if self.local_id < peer_id
+            && peer
+                .handshaking
+                .as_ref()
+                .is_some_and(|hs| hs.started_at.elapsed() < HANDSHAKE_TIMEOUT)
+        {
+            tracing::debug!(peer_id, "local Noise handshake takes precedence");
+            return Err(CryptoError::SimultaneousHandshake);
         }
 
         let now = Instant::now();
@@ -726,6 +754,28 @@ mod tests {
             mgr_b.decrypt(1, sid, &ct2),
             Err(CryptoError::ReplayDetected(_))
         ));
+    }
+
+    #[test]
+    fn simultaneous_noise_handshakes_choose_the_same_session() {
+        let (sec_a, pub_a) = generate_x25519_keypair();
+        let (sec_b, pub_b) = generate_x25519_keypair();
+        let a = SessionManager::new(1, sec_a);
+        let b = SessionManager::new(2, sec_b);
+        let (sid_a, init_a) = a.initiate_handshake(2, &pub_b).unwrap();
+        let (sid_b, init_b) = b.initiate_handshake(1, &pub_a).unwrap();
+
+        assert!(a.try_initiate_handshake(2, &pub_b).unwrap().is_none());
+        assert!(matches!(
+            a.handle_handshake_init(2, &pub_b, sid_b, &init_b),
+            Err(CryptoError::SimultaneousHandshake)
+        ));
+        let (resp, _) = b.handle_handshake_init(1, &pub_a, sid_a, &init_a).unwrap();
+        a.handle_handshake_resp(2, sid_a, &resp).unwrap();
+
+        let (sid, ciphertext) = b.encrypt_keepalive(1).unwrap().unwrap();
+        assert_eq!(sid, sid_a);
+        assert!(a.decrypt(2, sid, &ciphertext).unwrap().is_empty());
     }
 
     #[test]

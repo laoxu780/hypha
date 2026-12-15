@@ -155,3 +155,26 @@ assert.equal(get('notice').hidden, true);
 assert.equal(get('accept-mode').textContent, tunnelOnly);
 await win.happyDOM.close();
 console.log('Main DOM passed: legacy Accept Routes receipt and persistent platform scope on newer daemon');
+
+const peer = { name: 'mac', virtual_ip: '100.64.0.3', direct_addr: null, path: [], rtt_ms: null };
+state.status.peers = [peer];
+[win, get] = load('main', (action, fields, win) => {
+  assert.equal(action, 'ready');
+  publish(win);
+});
+await pause();
+assert.match(get('device-list').textContent, /IPv4 NAT · 未知/);
+assert.doesNotMatch(get('device-list').textContent, /本机接收/);
+
+const remoteNode = { ...peer, online: true, direct: false, advertised_routes: [], nat_type: 'translated', rx_bytes: 210 * 1024 ** 2, tx_bytes: 1024 };
+state.mesh = { nodes: [{ virtual_ip: state.status.self_ip, nat_type: 'untranslated' }, remoteNode] };
+publish(win);
+assert.match(get('local-nat').textContent, /未观测到 NAT/);
+assert.match(get('device-list').textContent, /类型待确认/);
+assert.match(get('device-list').textContent, /本机接收 210\.0 MiB · 本机发送 1\.0 KiB/);
+assert.match(get('traffic-scope').textContent, /启动起累计/);
+remoteNode.nat_type = 'endpoint_dependent';
+publish(win);
+assert.match(get('device-list').textContent, /端点相关映射/);
+await win.happyDOM.close();
+console.log('Main DOM passed: NAT labels and updates, local traffic direction, legacy fallback');
