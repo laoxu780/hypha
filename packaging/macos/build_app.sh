@@ -61,20 +61,19 @@ app="$work/Hypha.app"
 mkdir -p "$app/Contents/MacOS"
 cp "$repo/packaging/macos/Info.plist" "$app/Contents/Info.plist"
 
-cargo build --release --locked --target "$target" -p hypha -p hyphad
-cargo build --release --locked --target "$target" --manifest-path bins/hypha-tray/Cargo.toml
+cargo build --release --locked --target "$target" -p hyphactl -p hyphad
+cargo build --release --locked --target "$target" --manifest-path bins/hypha-desktop/Cargo.toml
 
 sign_options=()
 if [[ "$identity" != - ]]; then
   sign_options=(--options runtime --timestamp)
 fi
-for binary in hypha hyphad hypha-tray; do
-  target_root=${CARGO_TARGET_DIR:-target}
-  if [[ "$binary" == hypha-tray && -z ${CARGO_TARGET_DIR:-} ]]; then
-    target_root=bins/hypha-tray/target
-  fi
+core_target=${CARGO_TARGET_DIR:-target}
+desktop_target=${CARGO_TARGET_DIR:-bins/hypha-desktop/target}
+cp "$core_target/$target/release/hyphactl" "$core_target/$target/release/hyphad" "$app/Contents/MacOS/"
+cp "$desktop_target/$target/release/hypha" "$app/Contents/MacOS/Hypha"
+for binary in hyphactl hyphad Hypha; do
   executable="$app/Contents/MacOS/$binary"
-  cp "$target_root/$target/release/$binary" "$executable"
   chmod 755 "$executable"
   actual_archs=$(lipo -archs "$executable")
   if [[ "$actual_archs" != "$arch" ]]; then
@@ -96,9 +95,9 @@ if [[ -n "$profile" ]]; then
 fi
 
 if [[ "$(uname -m)" == "$arch" ]]; then
-  "$app/Contents/MacOS/hypha" --version
+  "$app/Contents/MacOS/hyphactl" --version
   "$app/Contents/MacOS/hyphad" --version
-  "$app/Contents/MacOS/hypha-tray" --version
+  "$app/Contents/MacOS/Hypha" --version
 fi
 
 mkdir -p "$(dirname "$output")"

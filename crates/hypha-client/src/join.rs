@@ -47,7 +47,7 @@ pub async fn join_network(
     result
 }
 
-/// Executes the zero-config `hypha join <token>` onboarding handshake against the inviter.
+/// Executes the zero-config `hyphactl join <token>` onboarding handshake against the inviter.
 pub async fn perform_join(
     token: &InviteToken,
     listen_addr: SocketAddr,
@@ -177,7 +177,7 @@ async fn perform_join_to(
             sends.shutdown().await;
             break;
         }
-        tracing::debug!(attempt, "retrying hypha join handshake...");
+        tracing::debug!(attempt, "retrying hyphactl join handshake...");
     }
 
     let (resp, settings, from) = joined_resp

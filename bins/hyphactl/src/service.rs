@@ -206,17 +206,13 @@ pub struct ServiceInstallParams {
     pub dns_domain: String,
 }
 
-/// Resolves the `hyphad` executable path (sibling of current `hypha` binary by default).
+/// Resolves the `hyphad` executable path (sibling of current `hyphactl` binary by default).
 pub fn resolve_hyphad_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p);
     }
     let exe = std::env::current_exe().context("cannot determine current executable path")?;
-    let bin_name = if cfg!(windows) {
-        "hyphad.exe"
-    } else {
-        "hyphad"
-    };
+    let bin_name = hypha_updater::daemon_bin_name();
     if let Some(dir) = exe.parent() {
         let sibling = dir.join(bin_name);
         if sibling.exists() {

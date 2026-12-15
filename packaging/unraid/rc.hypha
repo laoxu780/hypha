@@ -6,7 +6,7 @@ PLUGIN_DIR="/boot/config/plugins/hypha"
 CFG_FILE="${PLUGIN_DIR}/hypha.cfg"
 NODE_TOML="${PLUGIN_DIR}/node.toml"
 HYPHAD_BIN="/usr/local/bin/hyphad"
-HYPHA_BIN="/usr/local/bin/hypha"
+HYPHACTL_BIN="/usr/local/bin/hyphactl"
 SOCK_FILE="/var/run/hypha.sock"
 PID_FILE="/var/run/hypha.pid"
 LOG_FILE="/var/log/hypha.log"
@@ -135,7 +135,7 @@ start_hypha() {
             rm -f "${PID_FILE}"
             break
         fi
-        if [ -S "${SOCK_FILE}" ] && "${HYPHA_BIN}" --config "${NODE_TOML}" --socket "${SOCK_FILE}" status >/dev/null 2>&1; then
+        if [ -S "${SOCK_FILE}" ] && "${HYPHACTL_BIN}" --config "${NODE_TOML}" --socket "${SOCK_FILE}" status >/dev/null 2>&1; then
             echo "Hypha started (PID ${pid})."
             return 0
         fi
@@ -181,7 +181,7 @@ case "$1" in
     status)
         if is_running; then
             echo "Hypha is running (PID $(cat "${PID_FILE}"))."
-            "${HYPHA_BIN}" --config "${NODE_TOML}" --socket "${SOCK_FILE}" status 2>/dev/null || true
+            "${HYPHACTL_BIN}" --config "${NODE_TOML}" --socket "${SOCK_FILE}" status 2>/dev/null || true
             exit 0
         else
             echo "Hypha is stopped."

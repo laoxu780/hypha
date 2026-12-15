@@ -8,7 +8,7 @@ $pluginDir = '/boot/config/plugins/hypha';
 $cfgFile   = $pluginDir . '/hypha.cfg';
 $nodeToml  = $pluginDir . '/node.toml';
 $rcScript  = '/etc/rc.d/rc.hypha';
-$hyphaBin  = '/usr/local/bin/hypha';
+$hyphactlBin  = '/usr/local/bin/hyphactl';
 $sockFile  = '/var/run/hypha.sock';
 $pidFile   = '/var/run/hypha.pid';
 $logFile   = '/var/log/hypha.log';
@@ -63,7 +63,7 @@ if ($action === 'status') {
     $statusData = null;
 
     if ($running && file_exists($sockFile)) {
-        $cmd = escapeshellcmd($hyphaBin)
+        $cmd = escapeshellcmd($hyphactlBin)
             . ' --config ' . escapeshellarg($nodeToml)
             . ' --socket ' . escapeshellarg($sockFile)
             . ' status --json 2>/dev/null';
@@ -135,13 +135,13 @@ switch ($action) {
             echo json_encode(['ok' => false, 'error' => '请先粘贴 hypha1_… 或 hypha2_… 邀请码']);
             exit;
         }
-        // Extract the token if the user pasted a full `hypha join` command.
+        // Extract the token if the user pasted a full `hyphactl join` command.
         $token = $rawToken;
         if (preg_match('/(hypha[12]_[A-Za-z0-9_\-]+)/', $rawToken, $m)) {
             $token = $m[1];
         }
 
-        $cmd = escapeshellcmd($hyphaBin)
+        $cmd = escapeshellcmd($hyphactlBin)
             . ' --config ' . escapeshellarg($nodeToml)
             . ' --socket ' . escapeshellarg($sockFile)
             . ' join ' . escapeshellarg($token);
@@ -159,7 +159,7 @@ switch ($action) {
         exec($cmd, $output, $code);
         $joinedOut = implode("\n", $output);
         if ($code !== 0) {
-            echo json_encode(['ok' => false, 'error' => $joinedOut ?: 'hypha join failed']);
+            echo json_encode(['ok' => false, 'error' => $joinedOut ?: 'hyphactl join failed']);
             exit;
         }
 

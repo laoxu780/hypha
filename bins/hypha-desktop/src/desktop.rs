@@ -138,8 +138,8 @@ pub fn check_for_updates_blocking() -> Result<hypha_updater::UpdateCheckResult> 
 }
 
 pub fn apply_update_blocking(paths: &Paths) -> Result<String> {
-    let hypha_bin = platform::find_sibling_binary("hypha")
-        .context("未找到同目录的 hypha 命令行程序，无法执行自动更新")?;
+    let hypha_bin = platform::find_sibling_binary(hypha_updater::cli_bin_name())
+        .context("未找到同目录的 hyphactl 命令行程序，无法执行自动更新")?;
     platform::apply_update_elevated(&hypha_bin, &paths.config, &paths.socket())?;
     Ok("Hypha 已完成更新，正在重新启动托盘程序…".to_owned())
 }
@@ -578,8 +578,8 @@ pub fn preview(input: &str) -> Result<Value> {
 fn invite_from_input(input: &str) -> Result<InviteToken> {
     let mut words = input.split_whitespace();
     let first = words.next().context("请粘贴邀请码")?;
-    let token = if first == "hypha" || first == "hypha.exe" {
-        ensure!(words.next() == Some("join"), "请粘贴 hypha join 命令");
+    let token = if matches!(first, "hyphactl" | "hyphactl.exe" | "hypha" | "hypha.exe") {
+        ensure!(words.next() == Some("join"), "请粘贴 hyphactl join 命令");
         words.next().context("join 命令中缺少邀请码")?
     } else {
         first
@@ -698,9 +698,9 @@ pub async fn setup_service(
     };
     drop(operation_lock);
     let hypha =
-        platform::find_sibling_binary("hypha").context("找不到同目录下的 hypha 管理工具")?;
+        platform::find_sibling_binary(hypha_updater::cli_bin_name()).context("找不到同目录下的 hyphactl 管理工具")?;
     let hyphad =
-        platform::find_sibling_binary("hyphad").context("找不到同目录下的 hyphad 后台程序")?;
+        platform::find_sibling_binary(hypha_updater::daemon_bin_name()).context("找不到同目录下的 hyphad 后台程序")?;
     progress(1);
     let install_config = config_path.clone();
     let install_socket = socket.clone();
@@ -1035,14 +1035,13 @@ mod tests {
         invite.tcp_bootstrap_addrs.push(addr);
         invite.expires_at = now_unix_secs() - 1;
         hypha_crypto::sign_invite_token(&ca, &mut invite);
-        let command = format!(
-            "hypha join '{}' --name laptop",
-            invite.to_token_string().unwrap()
-        );
-        let metadata = preview(&command).unwrap();
-        assert_eq!(metadata["expired"], true);
-        assert_eq!(metadata["tcp"], true);
-        assert!(metadata.get("shared_secret").is_none());
+        let token = invite.to_token_string().unwrap();
+        for cli in ["hyphactl", "hyphactl.exe", "hypha", "hypha.exe"] {
+            let metadata = preview(&format!("{cli} join '{token}' --name laptop")).unwrap();
+            assert_eq!(metadata["expired"], true);
+            assert_eq!(metadata["tcp"], true);
+            assert!(metadata.get("shared_secret").is_none());
+        }
 
         invite.node_name = "tampered".into();
         assert!(preview(&invite.to_token_string().unwrap()).is_err());

@@ -10,12 +10,12 @@ members = [
     "crates/hypha-client",
     "crates/hypha-updater",
     "crates/hypha-node",
-    "bins/hypha",
+    "bins/hyphactl",
     "bins/hyphad",
     "bins/hypha-ca",
 ]
 exclude = [
-    "bins/hypha-tray",
+    "bins/hypha-desktop",
 ]
 
 [workspace.package]

@@ -530,7 +530,7 @@ $('invite-form').addEventListener('submit', async event => {
 });
 async function copyInvite(command) {
   if (!invite) return;
-  try { await rpc('copy', { text: command ? `hypha join ${invite.token}` : invite.token }); showText($('invite-status'), '已复制到剪贴板'); }
+  try { await rpc('copy', { text: command ? `hyphactl join ${invite.token}` : invite.token }); showText($('invite-status'), '已复制到剪贴板'); }
   catch (error) { showText($('invite-status'), error.message); }
 }
 $('invite-copy').addEventListener('click', () => copyInvite(false));

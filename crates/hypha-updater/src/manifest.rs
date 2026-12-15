@@ -50,6 +50,7 @@ pub struct ReleaseManifest {
 }
 
 /// Known release asset specifications mapped from manifest key to `(filename, format)`.
+// Archive names are stable across the executable rename.
 pub const KNOWN_RELEASE_ASSETS: &[(&str, &str, ArchiveFormat)] = &[
     ("macos-arm64", "hypha-macos-arm64.zip", ArchiveFormat::Zip),
     ("macos-x64", "hypha-macos-x64.zip", ArchiveFormat::Zip),

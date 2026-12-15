@@ -84,7 +84,7 @@ fn build_config(
 }
 
 fn current_layout() -> Result<InstallLayout> {
-    let exe = std::env::current_exe().context("cannot determine current hypha executable path")?;
+    let exe = std::env::current_exe().context("cannot determine current hyphactl executable path")?;
     InstallLayout::detect_from_exe(&exe)
 }
 
@@ -101,26 +101,15 @@ fn cleanup_layout_backups(layout: &InstallLayout) {
     }
 }
 
-fn installed_hypha_path(layout: &InstallLayout) -> PathBuf {
-    match layout {
-        InstallLayout::MacOsAppBundle { app_dir, .. } => app_dir.join("Contents/MacOS/hypha"),
-        InstallLayout::BinaryDir { dir, .. } => dir.join(if cfg!(windows) {
-            "hypha.exe"
-        } else {
-            "hypha"
-        }),
-    }
-}
-
 fn restart_registered_service(
-    hypha_bin: &Path,
+    cli_bin: &Path,
     hyphad_bin: &Path,
     info: &ActiveServiceInfo,
     fallback_config: &Path,
     fallback_socket: Option<&Path>,
 ) -> Result<()> {
     let config = info.config_path.as_deref().unwrap_or(fallback_config);
-    let mut cmd = Command::new(hypha_bin);
+    let mut cmd = Command::new(cli_bin);
     cmd.arg("--config").arg(config);
     if let Some(sock) = info.socket_path.as_deref().or(fallback_socket) {
         cmd.arg("--socket").arg(sock);
@@ -134,7 +123,7 @@ fn restart_registered_service(
     }
     let output = cmd
         .output()
-        .with_context(|| format!("failed invoking {} service install", hypha_bin.display()))?;
+        .with_context(|| format!("failed invoking {} service install", cli_bin.display()))?;
     ensure!(
         output.status.success(),
         "failed restarting Hypha service ({}): {} {}",
@@ -176,7 +165,7 @@ pub(crate) fn run(
                         println!("Details         : {url}");
                     }
                     if result.asset.is_some() {
-                        println!("\nRun `hypha update apply` to download, verify, and install.");
+                        println!("\nRun `hyphactl update apply` to download, verify, and install.");
                     } else {
                         println!(
                             "\nNo prebuilt archive for '{}' is listed in this manifest.",
@@ -292,18 +281,18 @@ fn run_apply(
     println!("Applying atomic binary swap...");
     let tx = InstallTransaction::apply(&layout, &extracted)?;
 
-    let hypha_bin = installed_hypha_path(&layout);
+    let cli_bin = layout.cli_path();
     let hyphad_bin = layout.hyphad_path();
 
-    // Smoke-check the newly installed hypha binary before committing.
-    let version_check = Command::new(&hypha_bin)
+    // Smoke-check the newly installed hyphactl binary before committing.
+    let version_check = Command::new(&cli_bin)
         .arg("--version")
         .output()
-        .with_context(|| format!("failed running {} --version", hypha_bin.display()));
+        .with_context(|| format!("failed running {} --version", cli_bin.display()));
     if let Err(err) = version_check.and_then(|out| {
         ensure!(
             out.status.success(),
-            "new hypha binary failed --version check ({})",
+            "new hyphactl binary failed --version check ({})",
             out.status
         );
         Ok(())
@@ -313,7 +302,7 @@ fn run_apply(
         #[cfg(windows)]
         if let Some(info) = &active_service {
             let _ = restart_registered_service(
-                &hypha_bin,
+                &cli_bin,
                 &hyphad_bin,
                 info,
                 config_path,
@@ -326,13 +315,13 @@ fn run_apply(
     if let Some(info) = &active_service {
         println!("Refreshing and verifying Hypha system service...");
         if let Err(err) =
-            restart_registered_service(&hypha_bin, &hyphad_bin, info, config_path, socket_path)
+            restart_registered_service(&cli_bin, &hyphad_bin, info, config_path, socket_path)
         {
             eprintln!("Service restart failed: {err:#}. Rolling back to previous version...");
             tx.rollback()
                 .context("rollback failed after service restart error")?;
             let _ = restart_registered_service(
-                &hypha_bin,
+                &cli_bin,
                 &hyphad_bin,
                 info,
                 config_path,

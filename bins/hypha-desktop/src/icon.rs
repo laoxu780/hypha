@@ -13,7 +13,7 @@ pub enum TrayVisualState {
 }
 
 /// Procedurally renders a crisp 32x32 anti-aliased RGBA Hypha mycelium-ring status icon
-/// with zero external image assets so `hypha-tray` ships as a single standalone binary.
+/// with zero external image assets so the desktop client ships as a single standalone binary.
 pub fn build_tray_icon(state: TrayVisualState) -> Icon {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];

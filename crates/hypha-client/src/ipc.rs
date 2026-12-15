@@ -22,7 +22,7 @@ pub async fn wait_for_daemon(socket_path: &Path, timeout: Duration) -> Result<Co
     .await
     .with_context(|| {
         format!(
-            "daemon did not become ready at {}; check `hypha service status` and the daemon log",
+            "daemon did not become ready at {}; check `hyphactl service status` and the daemon log",
             socket_path.display()
         )
     })
@@ -64,7 +64,7 @@ async fn request(socket_path: &Path, req: &ControlRequest) -> Result<ControlResp
     {
         match open_control_pipe(socket_path).await {
             Ok(stream) => return exchange(stream, req).await,
-            Err(error) => return Err(error).context("could not open the Hypha named pipe; upgrade older loopback IPC services with `hypha service install`"),
+            Err(error) => return Err(error).context("could not open the Hypha named pipe; upgrade older loopback IPC services with `hyphactl service install`"),
         }
     }
     #[cfg(unix)]

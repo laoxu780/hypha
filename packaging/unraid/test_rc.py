@@ -24,6 +24,7 @@ def test_arguments(root):
     )
     for name in ("modprobe", "sysctl", "iptables"):
         (stub / name).write_text("#!/bin/sh\nexit 1\n")
+    (stub / "hyphactl").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     for executable in stub.iterdir():
         executable.chmod(0o700)
     script = (HERE / "rc.hypha").read_text()
@@ -32,6 +33,7 @@ def test_arguments(root):
         ("/var/run/hypha.sock", root / "hypha.sock"),
         ("/var/run/hypha.pid", root / "hypha.pid"),
         ("/var/log/hypha.log", root / "hypha.log"),
+        ("/usr/local/bin/hyphactl", stub / "hyphactl"),
     ):
         script = script.replace(original, str(replacement))
     rc = root / "rc.hypha"
@@ -50,6 +52,15 @@ def test_arguments(root):
         assert argv[1:5] == ["--config", str(root / "node.toml"), "--socket", str(root / "hypha.sock")], argv
         assert argv[5:] == expected, argv
         print(f"{label}: {argv[5:] or '(HTTP disabled)'}")
+
+    (root / "hypha.pid").write_text(str(os.getpid()))
+    result = subprocess.run(
+        ["bash", str(rc), "status"], env=env, capture_output=True, text=True, timeout=6, check=True
+    )
+    assert result.stdout.splitlines()[1:] == [
+        "--config", str(root / "node.toml"), "--socket", str(root / "hypha.sock"), "status"
+    ], result.stdout
+    print("status: dispatched to hyphactl")
 
 
 if __name__ == "__main__":

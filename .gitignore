@@ -1,5 +1,5 @@
 /target
-/bins/hypha-tray/target
+/bins/hypha-desktop/target
 /dist/
 *.swp
 .DS_Store

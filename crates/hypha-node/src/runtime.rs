@@ -66,7 +66,7 @@ pub async fn run_node(
     let config_path =
         std::path::absolute(config_path.unwrap_or_else(|| default_config_dir().join("node.toml")))?;
     let mut config = NodeConfig::load(&config_path).context(
-        "initialize with `hypha init` or import an invite with `hypha join` before starting",
+        "initialize with `hyphactl init` or import an invite with `hyphactl join` before starting",
     )?;
     config.control_socket = Some(resolve_socket_path(socket, Some(&config)));
     if !args.stun_servers.is_empty() {

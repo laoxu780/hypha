@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # Builds the Unraid Slackware .txz package and native .plg manifests from static musl binaries.
-# Usage: ./build_unraid_pkg.sh <version> <hyphad_musl_bin> <hypha_musl_bin> <output_dir>
+# Usage: ./build_unraid_pkg.sh <version> <hyphad_musl_bin> <hyphactl_musl_bin> <output_dir>
 
 VERSION="${1:-2026.12.13}"
 HYPHAD_BIN="$2"
-HYPHA_BIN="$3"
+HYPHACTL_BIN="$3"
 OUT_DIR="$4"
 BASE_URL="${HYPHA_UNRAID_BASE_URL:-https://github.com/laoxu780/hypha/releases/latest/download}"
 
@@ -25,8 +25,8 @@ mkdir -p "${STAGE_DIR}/usr/local/emhttp/plugins/hypha/event"
 mkdir -p "${STAGE_DIR}/install"
 
 cp "${HYPHAD_BIN}" "${STAGE_DIR}/usr/local/bin/hyphad"
-cp "${HYPHA_BIN}"  "${STAGE_DIR}/usr/local/bin/hypha"
-chmod 0755 "${STAGE_DIR}/usr/local/bin/hyphad" "${STAGE_DIR}/usr/local/bin/hypha"
+cp "${HYPHACTL_BIN}"  "${STAGE_DIR}/usr/local/bin/hyphactl"
+chmod 0755 "${STAGE_DIR}/usr/local/bin/hyphad" "${STAGE_DIR}/usr/local/bin/hyphactl"
 
 cp "${SCRIPT_DIR}/rc.hypha" "${STAGE_DIR}/etc/rc.d/rc.hypha"
 chmod 0755 "${STAGE_DIR}/etc/rc.d/rc.hypha"

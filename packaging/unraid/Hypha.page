@@ -88,7 +88,7 @@ $csrf = $var['csrf_token'] ?? '';
   <div class="hypha-box">
     <h3>🔑 一键粘贴邀请码加入 Mesh 网络</h3>
     <dl>
-      <dt>邀请码（<code>hypha1_…</code>、<code>hypha2_…</code> 或完整 <code>hypha join ...</code> 命令）：</dt>
+      <dt>邀请码（<code>hypha1_…</code>、<code>hypha2_…</code> 或完整 <code>hyphactl join ...</code> 命令）：</dt>
       <dd><input type="text" id="hypha-join-token" style="width:480px;max-width:100%;" placeholder="粘贴邀请码" /></dd>
     </dl>
     <dl>

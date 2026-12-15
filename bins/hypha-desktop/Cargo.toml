@@ -1,8 +1,12 @@
 [package]
-name = "hypha-tray"
+name = "hypha-desktop"
 version = "0.1.1"
 edition = "2021"
 description = "Lightweight cross-platform native system tray / menu bar client for Hypha Mesh VPN"
+
+[[bin]]
+name = "hypha"
+path = "src/main.rs"
 
 [dependencies]
 hypha-protocol = { path = "../../crates/hypha-protocol" }

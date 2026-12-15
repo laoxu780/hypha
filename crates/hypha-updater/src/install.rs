@@ -5,6 +5,46 @@ use anyhow::{anyhow, ensure, Context, Result};
 
 use crate::manifest::hash_file_sha256;
 
+const MACOS_BIN_DIR: &str = "Contents/MacOS";
+const MACOS_DESKTOP: &str = "Hypha";
+const UNIX_CLI: &str = "hyphactl";
+const UNIX_DAEMON: &str = "hyphad";
+const UNIX_CA: &str = "hypha-ca";
+
+pub const fn cli_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "hyphactl.exe"
+    } else {
+        UNIX_CLI
+    }
+}
+
+pub const fn daemon_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "hyphad.exe"
+    } else {
+        UNIX_DAEMON
+    }
+}
+
+pub const fn ca_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "hypha-ca.exe"
+    } else {
+        UNIX_CA
+    }
+}
+
+pub const fn desktop_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "Hypha.exe"
+    } else if cfg!(target_os = "macos") {
+        MACOS_DESKTOP
+    } else {
+        "hypha"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallLayout {
     /// Installed inside a macOS `Hypha.app` bundle (e.g. `/Applications/Hypha.app`).
@@ -13,14 +53,11 @@ pub enum InstallLayout {
         ca_path: Option<PathBuf>,
     },
     /// Flat binary directory (Linux `/usr/local/bin`, Windows install dir, or standalone CLI dir).
-    BinaryDir {
-        dir: PathBuf,
-        include_tray: bool,
-    },
+    BinaryDir { dir: PathBuf, include_desktop: bool },
 }
 
 impl InstallLayout {
-    /// Detects the active installation layout from the path of the running `hypha` executable.
+    /// Detects the active installation layout from the path of the running Hypha executable.
     pub fn detect_from_exe(exe_path: &Path) -> Result<Self> {
         let exe = exe_path
             .canonicalize()
@@ -36,7 +73,7 @@ impl InstallLayout {
                 if contents.file_name().and_then(|n| n.to_str()) == Some("Contents") {
                     if let Some(app_dir) = contents.parent() {
                         if app_dir.extension().and_then(|e| e.to_str()) == Some("app") {
-                            let sibling_ca = app_dir.parent().map(|p| p.join("hypha-ca"));
+                            let sibling_ca = app_dir.parent().map(|p| p.join(UNIX_CA));
                             let ca_path = sibling_ca.filter(|p| p.is_file());
                             return Ok(Self::MacOsAppBundle {
                                 app_dir: app_dir.to_path_buf(),
@@ -48,48 +85,45 @@ impl InstallLayout {
             }
         }
 
-        let tray_name = if cfg!(windows) {
-            "hypha-tray.exe"
-        } else {
-            "hypha-tray"
-        };
-        let include_tray = dir.join(tray_name).is_file();
-        Ok(Self::BinaryDir { dir, include_tray })
+        let include_desktop = dir.join(desktop_bin_name()).is_file();
+        Ok(Self::BinaryDir {
+            dir,
+            include_desktop,
+        })
     }
 
     pub fn has_desktop(&self) -> bool {
         match self {
             Self::MacOsAppBundle { .. } => true,
-            Self::BinaryDir { include_tray, .. } => *include_tray,
+            Self::BinaryDir {
+                include_desktop, ..
+            } => *include_desktop,
+        }
+    }
+
+    pub fn cli_path(&self) -> PathBuf {
+        match self {
+            Self::MacOsAppBundle { app_dir, .. } => app_dir.join(MACOS_BIN_DIR).join(UNIX_CLI),
+            Self::BinaryDir { dir, .. } => dir.join(cli_bin_name()),
         }
     }
 
     pub fn hyphad_path(&self) -> PathBuf {
         match self {
-            Self::MacOsAppBundle { app_dir, .. } => app_dir.join("Contents/MacOS/hyphad"),
-            Self::BinaryDir { dir, .. } => dir.join(if cfg!(windows) {
-                "hyphad.exe"
-            } else {
-                "hyphad"
-            }),
+            Self::MacOsAppBundle { app_dir, .. } => app_dir.join(MACOS_BIN_DIR).join(UNIX_DAEMON),
+            Self::BinaryDir { dir, .. } => dir.join(daemon_bin_name()),
         }
     }
 
-    pub fn hypha_tray_path(&self) -> Option<PathBuf> {
+    pub fn desktop_path(&self) -> Option<PathBuf> {
         match self {
-            Self::MacOsAppBundle { app_dir, .. } => Some(app_dir.join("Contents/MacOS/hypha-tray")),
+            Self::MacOsAppBundle { app_dir, .. } => {
+                Some(app_dir.join(MACOS_BIN_DIR).join(MACOS_DESKTOP))
+            }
             Self::BinaryDir {
                 dir,
-                include_tray: true,
-            } => Some(dir.join(if cfg!(windows) {
-                "hypha-tray.exe"
-            } else {
-                "hypha-tray"
-            })),
-            Self::BinaryDir {
-                include_tray: false,
-                ..
-            } => None,
+                include_desktop,
+            } => include_desktop.then(|| dir.join(desktop_bin_name())),
         }
     }
 }
@@ -114,9 +148,10 @@ impl InstallTransaction {
             InstallLayout::MacOsAppBundle { app_dir, ca_path } => {
                 apply_macos_bundle(app_dir, ca_path.as_deref(), extracted_dir)
             }
-            InstallLayout::BinaryDir { dir, include_tray } => {
-                apply_binary_dir(dir, *include_tray, extracted_dir)
-            }
+            InstallLayout::BinaryDir {
+                dir,
+                include_desktop,
+            } => apply_binary_dir(dir, *include_desktop, extracted_dir),
         }
     }
 
@@ -327,9 +362,9 @@ fn apply_macos_bundle(
 ) -> Result<InstallTransaction> {
     let new_app = find_extracted_dir_named(extracted_dir, "Hypha.app")
         .ok_or_else(|| anyhow!("extracted macOS archive does not contain Hypha.app"))?;
-    for bin in ["hypha", "hyphad", "hypha-tray"] {
+    for bin in [UNIX_CLI, UNIX_DAEMON, MACOS_DESKTOP] {
         ensure!(
-            new_app.join("Contents/MacOS").join(bin).is_file(),
+            new_app.join(MACOS_BIN_DIR).join(bin).is_file(),
             "extracted Hypha.app is missing Contents/MacOS/{bin}"
         );
     }
@@ -390,7 +425,7 @@ fn apply_macos_bundle(
     });
 
     if let Some(ca_target) = ca_path {
-        if let Some(new_ca) = find_extracted_file(extracted_dir, "hypha-ca") {
+        if let Some(new_ca) = find_extracted_file(extracted_dir, UNIX_CA) {
             match stage_file_replace(&new_ca, ca_target, true) {
                 Ok(entry) => entries.push(entry),
                 Err(err) => {
@@ -406,27 +441,13 @@ fn apply_macos_bundle(
 
 fn apply_binary_dir(
     dir: &Path,
-    include_tray: bool,
+    include_desktop: bool,
     extracted_dir: &Path,
 ) -> Result<InstallTransaction> {
-    let mut required: Vec<&str> = if cfg!(windows) {
-        vec!["hypha.exe", "hyphad.exe"]
-    } else {
-        vec!["hypha", "hyphad"]
-    };
-    if include_tray {
-        required.push(if cfg!(windows) {
-            "hypha-tray.exe"
-        } else {
-            "hypha-tray"
-        });
+    let mut required = vec![cli_bin_name(), daemon_bin_name()];
+    if include_desktop {
+        required.push(desktop_bin_name());
     }
-
-    let optional_bins: &[&str] = if cfg!(windows) {
-        &["hypha-ca.exe"]
-    } else {
-        &["hypha-ca"]
-    };
 
     let mut to_install: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for bin in required {
@@ -434,12 +455,10 @@ fn apply_binary_dir(
             .ok_or_else(|| anyhow!("extracted release archive is missing required binary {bin}"))?;
         to_install.push((src, dir.join(bin), true));
     }
-    for &bin in optional_bins {
-        let target = dir.join(bin);
-        if target.exists() {
-            if let Some(src) = find_extracted_file(extracted_dir, bin) {
-                to_install.push((src, target, true));
-            }
+    let ca_target = dir.join(ca_bin_name());
+    if ca_target.is_file() {
+        if let Some(src) = find_extracted_file(extracted_dir, ca_bin_name()) {
+            to_install.push((src, ca_target, true));
         }
     }
 
@@ -474,4 +493,64 @@ fn apply_binary_dir(
     }
 
     Ok(InstallTransaction { entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn detects_bundle_paths_and_external_ca() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let app = dir.join("Hypha.app");
+        let bin = app.join(MACOS_BIN_DIR);
+        fs::create_dir_all(&bin).unwrap();
+        let ca = dir.join(UNIX_CA);
+        fs::write(&ca, b"ca").unwrap();
+        let cli = bin.join(UNIX_CLI);
+        fs::write(&cli, b"cli").unwrap();
+
+        let layout = InstallLayout::detect_from_exe(&cli).unwrap();
+        assert_eq!(
+            layout,
+            InstallLayout::MacOsAppBundle {
+                app_dir: app,
+                ca_path: Some(ca),
+            }
+        );
+        assert_eq!(layout.cli_path(), cli);
+        assert_eq!(layout.hyphad_path(), bin.join(UNIX_DAEMON));
+        assert_eq!(layout.desktop_path(), Some(bin.join(MACOS_DESKTOP)));
+    }
+
+    #[test]
+    fn desktop_archive_must_include_all_installed_binaries() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let bin = dir.join("bin");
+        let extracted = dir.join("extracted");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&extracted).unwrap();
+        for name in [cli_bin_name(), daemon_bin_name(), desktop_bin_name()] {
+            fs::write(bin.join(name), b"old").unwrap();
+        }
+        for name in [cli_bin_name(), daemon_bin_name()] {
+            fs::write(extracted.join(name), b"new").unwrap();
+        }
+
+        let layout = InstallLayout::detect_from_exe(&bin.join(cli_bin_name())).unwrap();
+        let desktop = bin.join(desktop_bin_name());
+        assert_eq!(layout.desktop_path(), Some(desktop.clone()));
+        assert!(layout.has_desktop());
+        assert!(InstallTransaction::apply(&layout, &extracted).is_err());
+        assert_eq!(fs::read(layout.cli_path()).unwrap(), b"old");
+
+        fs::write(extracted.join(desktop_bin_name()), b"new").unwrap();
+        let transaction = InstallTransaction::apply(&layout, &extracted).unwrap();
+        assert_eq!(fs::read(&desktop).unwrap(), b"new");
+        transaction.rollback().unwrap();
+        assert_eq!(fs::read(&desktop).unwrap(), b"old");
+    }
 }

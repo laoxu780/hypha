@@ -12,17 +12,17 @@ Push-Location $repo
 try {
     $Output = [IO.Path]::GetFullPath($Output)
     New-Item -ItemType Directory -Path "$stage/package" | Out-Null
-    cargo build --release --locked --target $target -p hypha -p hyphad -p hypha-ca
+    cargo build --release --locked --target $target -p hyphactl -p hyphad -p hypha-ca
     if ($LASTEXITCODE -ne 0) { throw 'Hypha core build failed.' }
-    cargo build --release --locked --target $target --manifest-path bins/hypha-tray/Cargo.toml
+    cargo build --release --locked --target $target --manifest-path bins/hypha-desktop/Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw 'Hypha desktop build failed.' }
 
     $coreTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-    $trayTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'bins/hypha-tray/target' }
-    foreach ($binary in @('hypha.exe', 'hyphad.exe', 'hypha-ca.exe')) {
+    $desktopTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'bins/hypha-desktop/target' }
+    foreach ($binary in @('hyphactl.exe', 'hyphad.exe', 'hypha-ca.exe')) {
         Copy-Item "$coreTarget/$target/release/$binary" "$stage/package"
     }
-    Copy-Item "$trayTarget/$target/release/hypha-tray.exe" "$stage/package"
+    Copy-Item "$desktopTarget/$target/release/hypha.exe" "$stage/package/Hypha.exe"
 
     Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile "$stage/wintun.zip"
     if ((Get-FileHash "$stage/wintun.zip" -Algorithm SHA256).Hash -ne $wintunSha256) {

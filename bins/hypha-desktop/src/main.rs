@@ -24,7 +24,7 @@ use crate::tray::{Tray, TrayAction};
 use crate::window::{DesktopWindow, Page};
 
 #[derive(Parser)]
-#[command(name = "hypha-tray", version, about = "Hypha Mesh VPN desktop client")]
+#[command(name = hypha_updater::desktop_bin_name(), version, about = "Hypha Mesh VPN desktop client")]
 struct Args {
     /// Path to node.toml.
     #[arg(long)]

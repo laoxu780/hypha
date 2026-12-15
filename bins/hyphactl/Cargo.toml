@@ -1,10 +1,10 @@
 [package]
-name = "hypha"
+name = "hyphactl"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "hypha"
+name = "hyphactl"
 path = "src/main.rs"
 
 [dependencies]

@@ -2,7 +2,7 @@
 """Builds a RouterOS 7 / Docker-compatible image tarball (`docker load` & RouterOS `/container/add file=...`)
 without requiring a local Docker daemon.
 
-Bundles Alpine minirootfs (for /bin/sh + mknod) + static musl `hyphad` & `hypha` + `entrypoint.sh`.
+Bundles Alpine minirootfs (for /bin/sh + mknod) + static musl `hyphad` & `hyphactl` + `entrypoint.sh`.
 """
 import hashlib
 import io
@@ -41,7 +41,7 @@ def build_image_tar(
     arch: str,
     alpine_tgz: str,
     hyphad_bin: str,
-    hypha_bin: str,
+    hyphactl_bin: str,
     entrypoint_sh: str,
     out_tar: str,
 ):
@@ -53,7 +53,7 @@ def build_image_tar(
                 fobj = base_tf.extractfile(member) if member.isfile() else None
                 layer_tf.addfile(member, fobj)
         add_file_to_tar(layer_tf, "usr/local/bin/hyphad", hyphad_bin, 0o755)
-        add_file_to_tar(layer_tf, "usr/local/bin/hypha", hypha_bin, 0o755)
+        add_file_to_tar(layer_tf, "usr/local/bin/hyphactl", hyphactl_bin, 0o755)
         add_file_to_tar(layer_tf, "usr/local/bin/entrypoint.sh", entrypoint_sh, 0o755)
 
         # Ensure /config directory exists
@@ -115,7 +115,7 @@ def build_image_tar(
 if __name__ == "__main__":
     if len(sys.argv) != 7:
         print(
-            "Usage: build_oci_tar.py <amd64|arm64> <alpine_minirootfs.tar.gz> <hyphad> <hypha> <entrypoint.sh> <out.tar>"
+            "Usage: build_oci_tar.py <amd64|arm64> <alpine_minirootfs.tar.gz> <hyphad> <hyphactl> <entrypoint.sh> <out.tar>"
         )
         sys.exit(1)
     build_image_tar(*sys.argv[1:7])

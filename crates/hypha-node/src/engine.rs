@@ -1220,10 +1220,10 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
             Ok(()) => ControlResponse::Ok {
                 message: match target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(t) => format!(
-                        "requested Exit Node '{t}'. Check `hypha status` for the routing state."
+                        "requested Exit Node '{t}'. Check `hyphactl status` for the routing state."
                     ),
                     None => {
-                        "requested Exit Node shutdown. Check `hypha status` for the routing state."
+                        "requested Exit Node shutdown. Check `hyphactl status` for the routing state."
                             .into()
                     }
                 },

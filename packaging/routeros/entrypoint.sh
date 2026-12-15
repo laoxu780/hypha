@@ -17,7 +17,7 @@ fi
 if [ ! -f "${NODE_TOML}" ]; then
     if [ -n "${HYPHA_JOIN_TOKEN:-}" ]; then
         echo "[hypha-container] Joining mesh using HYPHA_JOIN_TOKEN..."
-        set -- /usr/local/bin/hypha --config "${NODE_TOML}" --socket "${SOCK_FILE}" join "${HYPHA_JOIN_TOKEN}"
+        set -- /usr/local/bin/hyphactl --config "${NODE_TOML}" --socket "${SOCK_FILE}" join "${HYPHA_JOIN_TOKEN}"
         if [ -n "${HYPHA_NODE_NAME:-}" ]; then
             set -- "$@" --name "${HYPHA_NODE_NAME}"
         fi

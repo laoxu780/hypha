@@ -10,23 +10,18 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Locates a bundled sibling binary (e.g. `hypha` or `hyphad`) next to `hypha-tray`.
-pub fn find_sibling_binary(base_name: &str) -> Option<PathBuf> {
+/// Locates a bundled helper next to the desktop executable.
+pub fn find_sibling_binary(file_name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let file_name = if cfg!(windows) {
-        format!("{base_name}.exe")
-    } else {
-        base_name.to_string()
-    };
-    let candidate = dir.join(&file_name);
-    if candidate.exists() {
+    let candidate = dir.join(file_name);
+    if candidate.is_file() {
         return Some(candidate);
     }
     #[cfg(unix)]
     {
-        let usr_local = PathBuf::from("/usr/local/bin").join(&file_name);
-        if usr_local.exists() {
+        let usr_local = PathBuf::from("/usr/local/bin").join(file_name);
+        if usr_local.is_file() {
             return Some(usr_local);
         }
     }
@@ -121,7 +116,7 @@ pub fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Runs `hypha update apply --yes` with OS elevation so protected install paths and
+/// Runs `hyphactl update apply --yes` with OS elevation so protected install paths and
 /// background system services can be upgraded atomically.
 pub fn apply_update_elevated(
     hypha_bin: &Path,
@@ -209,9 +204,9 @@ pub fn apply_update_elevated(
     }
 }
 
-/// Launches the newly updated `hypha-tray` executable detached from the current process.
+/// Launches the newly updated `Hypha` desktop executable detached from the current process.
 pub fn relaunch_self(open_main: bool) -> Result<()> {
-    let exe = std::env::current_exe().context("cannot determine hypha-tray executable path")?;
+    let exe = std::env::current_exe().context("cannot determine Hypha desktop executable path")?;
     let mut cmd = Command::new(&exe);
     if open_main {
         cmd.arg("--open");
@@ -408,14 +403,14 @@ pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "linux")]
     {
         dirs::config_dir()
-            .map(|d| d.join("autostart/hypha-tray.desktop").exists())
+            .map(|d| d.join("autostart/hypha.desktop").exists())
             .unwrap_or(false)
     }
 }
 
 /// Enables or disables automatic login startup for the tray UI (no admin privileges needed).
 pub fn set_autostart(enabled: bool) -> Result<()> {
-    let exe = std::env::current_exe().context("cannot determine hypha-tray executable path")?;
+    let exe = std::env::current_exe().context("cannot determine Hypha desktop executable path")?;
 
     #[cfg(target_os = "macos")]
     {
@@ -491,7 +486,7 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         if let Some(dir) = dirs::config_dir() {
-            let desktop_path = dir.join("autostart/hypha-tray.desktop");
+            let desktop_path = dir.join("autostart/hypha.desktop");
             if enabled {
                 std::fs::create_dir_all(dir.join("autostart"))?;
                 let executable = exe
