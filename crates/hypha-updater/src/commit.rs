@@ -389,8 +389,14 @@ fn exchange(first: &Path, second: &Path) -> Result<()> {
 }
 
 fn copy_file(source: &Path, dest: &Path) -> Result<()> {
-    fs::copy(source, dest)?;
-    File::open(dest)?.sync_all()?;
+    fs::copy(source, dest)
+        .with_context(|| format!("cannot prepare updated file {}", dest.display()))?;
+    // FlushFileBuffers requires write access on Windows.
+    File::options()
+        .write(true)
+        .open(dest)
+        .and_then(|file| file.sync_all())
+        .with_context(|| format!("cannot flush prepared update file {}", dest.display()))?;
     Ok(())
 }
 
