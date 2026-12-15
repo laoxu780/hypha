@@ -2,23 +2,31 @@
 set -euo pipefail
 
 # Builds the Unraid Slackware .txz package and native .plg manifests from static musl binaries.
-# Usage: ./build_unraid_pkg.sh <version> <hyphad_musl_bin> <hyphactl_musl_bin> <output_dir>
-
-VERSION="${1:-2026.12.13}"
-HYPHAD_BIN="$2"
-HYPHACTL_BIN="$3"
-OUT_DIR="$4"
-BASE_URL="${HYPHA_UNRAID_BASE_URL:-https://github.com/laoxu780/hypha/releases/latest/download}"
+# Usage: ./build_unraid_pkg.sh [package-date] <hyphad_musl_bin> <hyphactl_musl_bin> <output_dir>
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PKG_NAME="hypha-unraid-${VERSION}-x86_64-1"
+VERSION="$(awk '/^\[workspace\.package\]$/ { workspace=1; next } /^\[/ { workspace=0 } workspace && /^version[[:space:]]*=/ { split($0, fields, "\""); print fields[2]; exit }' "${SCRIPT_DIR}/../../Cargo.toml")"
+[[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unable to read workspace version" >&2; exit 1; }
+if [[ $# -eq 4 ]]; then
+    PACKAGE_DATE="$1"
+    shift
+else
+    PACKAGE_DATE="$(date -u +%Y.%m.%d)"
+fi
+[[ $# -eq 3 && "${PACKAGE_DATE}" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$ ]] || { echo "Usage: $0 [YYYY.MM.DD] <hyphad> <hyphactl> <out>" >&2; exit 2; }
+HYPHAD_BIN="$1"
+HYPHACTL_BIN="$2"
+OUT_DIR="$3"
+BASE_URL="${HYPHA_UNRAID_BASE_URL:-https://github.com/laoxu780/hypha/releases/latest/download}"
+
+PKG_NAME="hypha-unraid-${PACKAGE_DATE}-x86_64-1"
 TXZ_FILE="${OUT_DIR}/${PKG_NAME}.txz"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
 mkdir -p "${OUT_DIR}"
 mkdir -p "${STAGE_DIR}/usr/local/bin"
-mkdir -p "${STAGE_DIR}/etc/rc.d"
+mkdir -p "${STAGE_DIR}/etc/rc.d" "${STAGE_DIR}/etc/profile.d"
 mkdir -p "${STAGE_DIR}/usr/local/emhttp/plugins/hypha/include"
 mkdir -p "${STAGE_DIR}/usr/local/emhttp/plugins/hypha/images"
 mkdir -p "${STAGE_DIR}/usr/local/emhttp/plugins/hypha/event"
@@ -37,6 +45,12 @@ chmod 0644 "${STAGE_DIR}/usr/local/emhttp/plugins/hypha/Hypha.page" "${STAGE_DIR
 
 python3 "${SCRIPT_DIR}/gen_icon.py" "${STAGE_DIR}/usr/local/emhttp/plugins/hypha/images/hypha.png"
 chmod 0644 "${STAGE_DIR}/usr/local/emhttp/plugins/hypha/images/hypha.png"
+
+cat > "${STAGE_DIR}/etc/profile.d/hypha.sh" <<'EOF'
+export HYPHA_CONFIG="${HYPHA_CONFIG:-/boot/config/plugins/hypha/node.toml}"
+export HYPHA_SOCKET="${HYPHA_SOCKET:-/var/run/hypha.sock}"
+EOF
+chmod 0644 "${STAGE_DIR}/etc/profile.d/hypha.sh"
 
 # Clean stop hook on Unraid shutdown / stopping services
 cat > "${STAGE_DIR}/usr/local/emhttp/plugins/hypha/event/stopping_svcs" <<'EOF'
@@ -86,7 +100,7 @@ cat > "${OUT_DIR}/hypha-local.plg" <<EOF
 
 <CHANGES>
 ### &version;
-- Initial native Unraid plugin release for Hypha Mesh VPN
+- Live subnet and exit settings, peer ping, invitations and ACL status
 - Static x86_64-musl binaries (zero glibc dependency, starts before Array &amp; Docker)
 - Built-in Subnet Router with automatic IP forwarding and iptables MASQUERADE
 - Native Unraid WebGUI settings page (Settings -> Network Services -> Hypha Mesh VPN)
@@ -104,6 +118,8 @@ if [ ! -f &plugdir;/hypha.cfg ]; then
 cat &lt;&lt;'CFG' &gt; &plugdir;/hypha.cfg
 SERVICE="enable"
 ADVERTISE_ROUTES=""
+ADVERTISE_EXIT_NODE="0"
+EXIT_NODE=""
 ACCEPT_ROUTES="0"
 ENABLE_MASQUERADE="1"
 DNS_LISTEN=""
@@ -112,8 +128,7 @@ TCP_FALLBACK=""
 CFG
 fi
 
-source &plugdir;/hypha.cfg
-if [ "\${SERVICE}" = "enable" ] &amp;&amp; [ -f &plugdir;/node.toml ]; then
+if ! grep -q '^SERVICE="disable"$' &plugdir;/hypha.cfg &amp;&amp; [ -f &plugdir;/node.toml ]; then
   /etc/rc.d/rc.hypha restart
 else
   echo "Hypha plugin installed! Open Settings -> Network Services -> Hypha Mesh VPN to paste your invite token."
@@ -152,7 +167,7 @@ cat > "${OUT_DIR}/hypha.plg" <<EOF
 
 <CHANGES>
 ### &version;
-- Initial native Unraid plugin release for Hypha Mesh VPN
+- Live subnet and exit settings, peer ping, invitations and ACL status
 - Static x86_64-musl binaries (zero glibc dependency, starts before Array &amp; Docker)
 - Built-in Subnet Router with automatic IP forwarding and iptables MASQUERADE
 - Native Unraid WebGUI settings page (Settings -> Network Services -> Hypha Mesh VPN)
@@ -171,6 +186,8 @@ if [ ! -f &plugdir;/hypha.cfg ]; then
 cat &lt;&lt;'CFG' &gt; &plugdir;/hypha.cfg
 SERVICE="enable"
 ADVERTISE_ROUTES=""
+ADVERTISE_EXIT_NODE="0"
+EXIT_NODE=""
 ACCEPT_ROUTES="0"
 ENABLE_MASQUERADE="1"
 DNS_LISTEN=""
@@ -179,8 +196,7 @@ TCP_FALLBACK=""
 CFG
 fi
 
-source &plugdir;/hypha.cfg
-if [ "\${SERVICE}" = "enable" ] &amp;&amp; [ -f &plugdir;/node.toml ]; then
+if ! grep -q '^SERVICE="disable"$' &plugdir;/hypha.cfg &amp;&amp; [ -f &plugdir;/node.toml ]; then
   /etc/rc.d/rc.hypha restart
 else
   echo "Hypha plugin installed! Open Settings -> Network Services -> Hypha Mesh VPN to paste your invite token."

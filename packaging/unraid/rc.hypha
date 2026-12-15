@@ -14,6 +14,8 @@ LOG_FILE="/var/log/hypha.log"
 # Default settings (overridden by hypha.cfg)
 SERVICE="enable"
 ADVERTISE_ROUTES=""
+ADVERTISE_EXIT_NODE="0"
+EXIT_NODE=""
 ACCEPT_ROUTES="0"
 ENABLE_MASQUERADE="1"
 DNS_LISTEN=""
@@ -21,8 +23,14 @@ API_LISTEN=""
 TCP_FALLBACK=""
 
 if [ -f "${CFG_FILE}" ]; then
-    # shellcheck source=/dev/null
-    source "${CFG_FILE}"
+    while IFS='=' read -r key value; do
+        value=${value#\"}
+        value=${value%\"}
+        case "${key}" in
+            SERVICE|ADVERTISE_ROUTES|ACCEPT_ROUTES|ENABLE_MASQUERADE|DNS_LISTEN|API_LISTEN|TCP_FALLBACK|ADVERTISE_EXIT_NODE|EXIT_NODE)
+                printf -v "${key}" '%s' "${value}" ;;
+        esac
+    done < "${CFG_FILE}"
 fi
 
 is_running() {
@@ -56,18 +64,22 @@ cleanup_nat_rules() {
 
 apply_nat_rules() {
     cleanup_nat_rules
-    if [ -z "${ADVERTISE_ROUTES}" ]; then
+    if [ -z "${ADVERTISE_ROUTES}" ] && [ "${ADVERTISE_EXIT_NODE}" != "1" ]; then
         return 0
     fi
 
     # Enable kernel IPv4 forwarding for Subnet Router
-    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+    if ! sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1; then
+        echo "Hypha could not enable IPv4 forwarding" >&2
+        return 1
+    fi
 
     if [ "${ENABLE_MASQUERADE}" != "1" ]; then
         return 0
     fi
     if ! command -v iptables >/dev/null 2>&1; then
-        return 0
+        echo "Hypha cannot enable NAT because iptables is missing" >&2
+        return 1
     fi
 
     # Read mesh CIDR dynamically from node.toml (supports custom CIDRs like 10.66.0.0/16)
@@ -75,17 +87,33 @@ apply_nat_rules() {
     mesh_cidr=$(grep -E '^[[:space:]]*cidr[[:space:]]*=' "${NODE_TOML}" 2>/dev/null | head -n 1 | cut -d'"' -f2)
     [ -z "${mesh_cidr}" ] && mesh_cidr="100.64.0.0/10"
 
+    if [ "${ADVERTISE_EXIT_NODE}" = "1" ]; then
+        local wan_interface
+        wan_interface=$(ip -4 route show default | awk '{for (i=1; i<NF; i++) if ($i == "dev") {print $(i+1); exit}}')
+        if [ -n "${wan_interface}" ]; then
+            iptables -t nat -A POSTROUTING -s "${mesh_cidr}" -o "${wan_interface}" \
+                -m comment --comment "hypha-subnet-router" -j MASQUERADE || return
+            iptables -I FORWARD 1 -s "${mesh_cidr}" -o "${wan_interface}" \
+                -m comment --comment "hypha-subnet-router" -j ACCEPT || return
+            iptables -I FORWARD 1 -d "${mesh_cidr}" -i "${wan_interface}" -m conntrack --ctstate RELATED,ESTABLISHED \
+                -m comment --comment "hypha-subnet-router" -j ACCEPT || return
+        else
+            echo "Hypha exit NAT: no default IPv4 egress interface" >&2
+            return 1
+        fi
+    fi
+
     IFS=',' read -ra CIDRS <<< "${ADVERTISE_ROUTES}"
     for raw in "${CIDRS[@]}"; do
         local cidr
         cidr=$(echo "${raw}" | xargs)
         [ -z "${cidr}" ] && continue
         iptables -t nat -A POSTROUTING -s "${mesh_cidr}" -d "${cidr}" \
-            -m comment --comment "hypha-subnet-router" -j MASQUERADE 2>/dev/null || true
+            -m comment --comment "hypha-subnet-router" -j MASQUERADE || return
         iptables -I FORWARD 1 -s "${mesh_cidr}" -d "${cidr}" \
-            -m comment --comment "hypha-subnet-router" -j ACCEPT 2>/dev/null || true
+            -m comment --comment "hypha-subnet-router" -j ACCEPT || return
         iptables -I FORWARD 1 -s "${cidr}" -d "${mesh_cidr}" -m conntrack --ctstate RELATED,ESTABLISHED \
-            -m comment --comment "hypha-subnet-router" -j ACCEPT 2>/dev/null || true
+            -m comment --comment "hypha-subnet-router" -j ACCEPT || return
     done
 }
 
@@ -110,6 +138,12 @@ start_hypha() {
     if [ -n "${ADVERTISE_ROUTES}" ]; then
         args+=("--advertise-routes" "${ADVERTISE_ROUTES}")
     fi
+    if [ "${ADVERTISE_EXIT_NODE}" = "1" ]; then
+        args+=("--advertise-exit-node")
+    fi
+    if [ -n "${EXIT_NODE}" ] && [ "${EXIT_NODE}" != "off" ]; then
+        args+=("--exit-node" "${EXIT_NODE}")
+    fi
     if [ "${ACCEPT_ROUTES}" = "1" ]; then
         args+=("--accept-routes")
     fi
@@ -123,7 +157,7 @@ start_hypha() {
         args+=("--tcp-fallback" "${TCP_FALLBACK}")
     fi
 
-    apply_nat_rules
+    apply_nat_rules || return
 
     echo "Starting Hypha Mesh VPN daemon..."
     nohup "${HYPHAD_BIN}" "${args[@]}" >>"${LOG_FILE}" 2>&1 &
@@ -178,6 +212,9 @@ case "$1" in
         sleep 0.5
         start_hypha
         ;;
+    reload-nat)
+        apply_nat_rules
+        ;;
     status)
         if is_running; then
             echo "Hypha is running (PID $(cat "${PID_FILE}"))."
@@ -189,7 +226,7 @@ case "$1" in
         fi
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status}"
+        echo "Usage: $0 {start|stop|restart|status|reload-nat}"
         exit 1
         ;;
 esac

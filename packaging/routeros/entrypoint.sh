@@ -2,83 +2,68 @@
 set -eu
 
 CONFIG_DIR="${HYPHA_CONFIG_DIR:-/config}"
-NODE_TOML="${CONFIG_DIR}/node.toml"
-SOCK_FILE="/run/hypha/hypha.sock"
+export HYPHA_CONFIG="${HYPHA_CONFIG:-${CONFIG_DIR}/node.toml}"
+export HYPHA_SOCKET="${HYPHA_SOCKET:-/run/hypha/hypha.sock}"
+mkdir -p "$(dirname "$HYPHA_CONFIG")" "$(dirname "$HYPHA_SOCKET")" /dev/net
 
-mkdir -p "${CONFIG_DIR}" /run/hypha /dev/net
-
-# Ensure /dev/net/tun exists inside RouterOS 7 / Docker containers
 if [ ! -c /dev/net/tun ]; then
-    mknod /dev/net/tun c 10 200 2>/dev/null || true
-    chmod 0666 /dev/net/tun 2>/dev/null || true
+    mknod /dev/net/tun c 10 200 || { echo '[hypha-container] Cannot create /dev/net/tun; grant the container TUN access.' >&2; exit 1; }
 fi
 
-# Auto-join on first boot if HYPHA_JOIN_TOKEN is provided and node.toml does not exist
-if [ ! -f "${NODE_TOML}" ]; then
-    if [ -n "${HYPHA_JOIN_TOKEN:-}" ]; then
-        echo "[hypha-container] Joining mesh using HYPHA_JOIN_TOKEN..."
-        set -- /usr/local/bin/hyphactl --config "${NODE_TOML}" --socket "${SOCK_FILE}" join "${HYPHA_JOIN_TOKEN}"
-        if [ -n "${HYPHA_NODE_NAME:-}" ]; then
-            set -- "$@" --name "${HYPHA_NODE_NAME}"
-        fi
-        if [ -n "${HYPHA_DOMAIN:-}" ]; then
-            set -- "$@" --domain "${HYPHA_DOMAIN}"
-        fi
-        if [ -n "${HYPHA_TCP_FALLBACK:-}" ]; then
-            set -- "$@" --tcp-fallback "${HYPHA_TCP_FALLBACK}"
-        fi
-        "$@"
-    else
-        echo "[hypha-container] ERROR: ${NODE_TOML} not found and HYPHA_JOIN_TOKEN is empty."
-        echo "[hypha-container] Mount node.toml to ${NODE_TOML} or set HYPHA_JOIN_TOKEN env var."
+if [ ! -f "$HYPHA_CONFIG" ]; then
+    if [ -z "${HYPHA_JOIN_TOKEN:-}" ]; then
+        echo "[hypha-container] Mount $HYPHA_CONFIG or provide HYPHA_JOIN_TOKEN." >&2
         exit 1
     fi
+    echo '[hypha-container] Joining the mesh.'
+    set -- /usr/local/bin/hyphactl join "$HYPHA_JOIN_TOKEN"
+    if [ -n "${HYPHA_NODE_NAME:-}" ]; then set -- "$@" --name "$HYPHA_NODE_NAME"; fi
+    if [ -n "${HYPHA_DOMAIN:-}" ]; then set -- "$@" --domain "$HYPHA_DOMAIN"; fi
+    if [ -n "${HYPHA_TCP_FALLBACK:-}" ]; then set -- "$@" --tcp-fallback "$HYPHA_TCP_FALLBACK"; fi
+    "$@"
 fi
 
-# Enable IPv4 forwarding and NAT MASQUERADE for Subnet Router / Exit Node
-if [ -n "${HYPHA_ADVERTISE_ROUTES:-}" ] || [ "${HYPHA_ADVERTISE_EXIT_NODE:-0}" = "1" ]; then
-    echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || sysctl -w net.ipv4.ip_forward=1 2>/dev/null || true
+if [ "${HYPHA_MASQUERADE:-0}" = 1 ]; then
+    mesh_cidr=$(awk -F '"' '/^[[:space:]]*cidr[[:space:]]*=/ { print $2; exit }' "$HYPHA_CONFIG")
+    egress="${HYPHA_EGRESS_IFACE:-eth0}"
+    if ! command -v iptables >/dev/null 2>&1 || [ -z "$mesh_cidr" ]; then
+        echo '[hypha-container] Container NAT requested but iptables or the mesh CIDR is unavailable; configure NAT on the router.' >&2
+    elif iptables -t nat -C POSTROUTING -s "$mesh_cidr" -o "$egress" -j MASQUERADE 2>/dev/null ||
+         iptables -t nat -A POSTROUTING -s "$mesh_cidr" -o "$egress" -j MASQUERADE; then
+        echo "[hypha-container] Container NAT enabled: $mesh_cidr via $egress."
+    else
+        echo '[hypha-container] Container NAT could not be enabled; configure NAT on the router.' >&2
+    fi
+else
+    echo '[hypha-container] Container NAT disabled; forwarding and masquerade are managed by RouterOS.'
+fi
 
-    if [ "${HYPHA_MASQUERADE:-1}" = "1" ] && command -v iptables >/dev/null 2>&1; then
-        MESH_CIDR=$(grep -E '^[[:space:]]*cidr[[:space:]]*=' "${NODE_TOML}" 2>/dev/null | head -n 1 | cut -d'"' -f2)
-        [ -z "${MESH_CIDR}" ] && MESH_CIDR="100.64.0.0/10"
-
-        # Masquerade traffic coming from the Mesh CIDR heading out to LAN / WAN via eth0
-        iptables -t nat -C POSTROUTING -s "${MESH_CIDR}" -o eth0 -j MASQUERADE 2>/dev/null || \
-            iptables -t nat -A POSTROUTING -s "${MESH_CIDR}" -o eth0 -j MASQUERADE 2>/dev/null || true
-        iptables -C FORWARD -s "${MESH_CIDR}" -j ACCEPT 2>/dev/null || \
-            iptables -I FORWARD 1 -s "${MESH_CIDR}" -j ACCEPT 2>/dev/null || true
-        iptables -C FORWARD -d "${MESH_CIDR}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
-            iptables -I FORWARD 1 -d "${MESH_CIDR}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+if [ -n "${HYPHA_ADVERTISE_ROUTES:-}" ] || [ "${HYPHA_ADVERTISE_EXIT_NODE:-0}" = 1 ]; then
+    if ! (echo 1 > /proc/sys/net/ipv4/ip_forward) 2>/dev/null && ! sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1; then
+        echo '[hypha-container] Could not enable IPv4 forwarding in this container.' >&2
     fi
 fi
 
-set -- /usr/local/bin/hyphad --config "${NODE_TOML}" --socket "${SOCK_FILE}"
+set -- /usr/local/bin/hyphad --config "$HYPHA_CONFIG" --socket "$HYPHA_SOCKET"
+if [ -n "${HYPHA_ADVERTISE_ROUTES:-}" ]; then set -- "$@" --advertise-routes "$HYPHA_ADVERTISE_ROUTES"; fi
+if [ "${HYPHA_ACCEPT_ROUTES:-0}" = 1 ]; then set -- "$@" --accept-routes; fi
+if [ "${HYPHA_ADVERTISE_EXIT_NODE:-0}" = 1 ]; then set -- "$@" --advertise-exit-node; fi
+if [ -n "${HYPHA_EXIT_NODE:-}" ]; then set -- "$@" --exit-node "$HYPHA_EXIT_NODE"; fi
+if [ -n "${HYPHA_API_LISTEN:-}" ]; then set -- "$@" --api-listen "$HYPHA_API_LISTEN"; fi
+if [ -n "${HYPHA_TCP_FALLBACK:-}" ]; then set -- "$@" --tcp-fallback "$HYPHA_TCP_FALLBACK"; fi
+if [ -n "${HYPHA_TCP_LISTEN:-}" ]; then set -- "$@" --tcp-listen "$HYPHA_TCP_LISTEN"; fi
 
-if [ -n "${HYPHA_ADVERTISE_ROUTES:-}" ]; then
-    set -- "$@" --advertise-routes "${HYPHA_ADVERTISE_ROUTES}"
+dns="${HYPHA_DNS_LISTEN:-}"
+if [ "$dns" = auto ]; then
+    # whoami reads and decodes the certificate in node.toml without a running daemon.
+    identity=$(/usr/local/bin/hyphactl whoami --json)
+    ip=$(printf '%s\n' "$identity" | awk -F '"' '$2 == "virtual_ip" { print $4; exit }')
+    case "$ip" in
+        ''|*[!0-9.]*) echo '[hypha-container] Cannot read the virtual IPv4 address for MagicDNS.' >&2; exit 1 ;;
+    esac
+    dns="${ip}:53"
 fi
-if [ "${HYPHA_ACCEPT_ROUTES:-0}" = "1" ]; then
-    set -- "$@" --accept-routes
-fi
-if [ "${HYPHA_ADVERTISE_EXIT_NODE:-0}" = "1" ]; then
-    set -- "$@" --advertise-exit-node
-fi
-if [ -n "${HYPHA_EXIT_NODE:-}" ]; then
-    set -- "$@" --exit-node "${HYPHA_EXIT_NODE}"
-fi
-if [ -n "${HYPHA_API_LISTEN:-}" ]; then
-    set -- "$@" --api-listen "${HYPHA_API_LISTEN}"
-fi
-if [ -n "${HYPHA_DNS_LISTEN:-}" ]; then
-    set -- "$@" --dns-listen "${HYPHA_DNS_LISTEN}"
-fi
-if [ -n "${HYPHA_TCP_FALLBACK:-}" ]; then
-    set -- "$@" --tcp-fallback "${HYPHA_TCP_FALLBACK}"
-fi
-if [ -n "${HYPHA_TCP_LISTEN:-}" ]; then
-    set -- "$@" --tcp-listen "${HYPHA_TCP_LISTEN}"
-fi
+if [ -n "$dns" ]; then set -- "$@" --dns-listen "$dns"; fi
 
-echo "[hypha-container] Launching: $*"
+echo '[hypha-container] Starting hyphad.'
 exec "$@"

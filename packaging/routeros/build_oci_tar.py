@@ -78,7 +78,9 @@ def build_image_tar(
             "Env": [
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HYPHA_CONFIG_DIR=/config",
-                "HYPHA_MASQUERADE=1",
+                "HYPHA_CONFIG=/config/node.toml",
+                "HYPHA_SOCKET=/run/hypha/hypha.sock",
+                "HYPHA_MASQUERADE=0",
             ],
             "Entrypoint": ["/usr/local/bin/entrypoint.sh"],
             "Volumes": {"/config": {}},
@@ -118,4 +120,6 @@ if __name__ == "__main__":
             "Usage: build_oci_tar.py <amd64|arm64> <alpine_minirootfs.tar.gz> <hyphad> <hyphactl> <entrypoint.sh> <out.tar>"
         )
         sys.exit(1)
+    if sys.argv[1] not in {"amd64", "arm64"}:
+        sys.exit("Architecture must be amd64 or arm64.")
     build_image_tar(*sys.argv[1:7])
