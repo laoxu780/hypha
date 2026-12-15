@@ -48,6 +48,20 @@ fn powershell() -> Result<Command> {
 }
 
 #[cfg(windows)]
+fn powershell_script(script: &str) -> Result<Command> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    // Windows PowerShell expects UTF-16LE for -EncodedCommand. This preserves
+    // multiline scripts and embedded quotes through Windows argument parsing.
+    let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut command = powershell()?;
+    command
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        .arg(STANDARD.encode(bytes));
+    Ok(command)
+}
+
+#[cfg(windows)]
 pub(super) fn state_dir() -> Result<PathBuf> {
     // Use the protected system directory for the privileged recovery record.
     Ok(system_directory()?.join("HyphaService"))
@@ -122,8 +136,7 @@ pub(super) fn manager() -> Manager {
 fn task_request(request: &serde_json::Value) -> Result<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut process = powershell()?
-        .args(["-NoProfile", "-NonInteractive", "-Command", TASK_SCRIPT])
+    let mut process = powershell_script(TASK_SCRIPT)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -174,8 +187,10 @@ impl ServiceManager for Manager {
             executable: String,
             arguments: Option<String>,
         }
-        let task: Option<Task> =
-            serde_json::from_slice(&task_request(&serde_json::json!({"operation": "observe"}))?)?;
+        let output = task_request(&serde_json::json!({"operation": "observe"}))
+            .context("could not query the HyphaDaemon scheduled task")?;
+        let task: Option<Task> = serde_json::from_slice(&output)
+            .context("Windows Task Scheduler returned no valid JSON for HyphaDaemon")?;
         let (definition, enabled, mut instances) = if let Some(task) = task {
             let mut command = vec![task.executable];
             command.extend(split_arguments(
@@ -280,10 +295,20 @@ pub(super) struct NrptRule {
 
 #[cfg(windows)]
 pub(super) fn nrpt_rules() -> Result<Vec<NrptRule>> {
-    let script = r#"$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new(); $rules = @(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'Hypha MagicDNS' } | ForEach-Object { @{ namespaces = @($_.Namespace); servers = @($_.NameServers) } }); ConvertTo-Json -InputObject $rules -Compress"#;
-    let result =
-        require_success(powershell()?.args(["-NoProfile", "-NonInteractive", "-Command", script]))?;
-    Ok(serde_json::from_slice(&result.stdout)?)
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+$rules = @(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'Hypha MagicDNS' } | ForEach-Object { @{ namespaces = @($_.Namespace); servers = @($_.NameServers) } })
+if ($rules.Count -eq 0) {
+    [Console]::Out.WriteLine('[]')
+} else {
+    [Console]::Out.WriteLine((ConvertTo-Json -InputObject $rules -Compress))
+}
+"#;
+    let result = require_success(&mut powershell_script(script)?)
+        .context("could not query Windows MagicDNS rules")?;
+    serde_json::from_slice(&result.stdout)
+        .context("Windows returned no valid JSON for the MagicDNS rules")
 }
 
 #[cfg(windows)]
@@ -328,6 +353,19 @@ pub(super) fn clear_dns() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn powershell_script_returns_json_after_multiple_lines() {
+        let mut command = powershell_script(
+            "$ErrorActionPreference = 'Stop'\n[Console]::Out.WriteLine('null')",
+        )
+        .unwrap();
+        let output = require_success(&mut command).unwrap();
+        assert!(serde_json::from_slice::<Option<serde_json::Value>>(&output.stdout)
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn windows_task_registration_keeps_action_fields_and_reports_inner_recovery() {
         assert_eq!(
@@ -337,6 +375,7 @@ mod tests {
         assert_eq!(quote_argument(r#"x\"y"#), r#""x\\\"y""#);
         assert!(TASK_SCRIPT.contains("$exec.Path = $request.executable"));
         assert!(TASK_SCRIPT.contains("$exec.Arguments = $request.arguments"));
+        assert!(TASK_SCRIPT.contains("[Console]::Out.WriteLine('null')"));
         assert!(
             TASK_SCRIPT.find("$folder.RegisterTaskDefinition").unwrap()
                 < TASK_SCRIPT.find("Stop-Task $replacement").unwrap()

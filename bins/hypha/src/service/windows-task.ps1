@@ -67,7 +67,11 @@ function Restore-Task($old, $current) {
 $previous = Read-Task
 $before = Describe $previous
 if ($request.operation -eq 'observe') {
-    ConvertTo-Json -InputObject $before -Compress -Depth 5
+    if ($null -eq $before) {
+        [Console]::Out.WriteLine('null')
+    } else {
+        [Console]::Out.WriteLine((ConvertTo-Json -InputObject $before -Compress -Depth 5))
+    }
     exit 0
 }
 $expected = $request.expected
