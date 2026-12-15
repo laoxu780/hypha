@@ -116,3 +116,46 @@ fn ping_requires_at_least_one_reply() {
         assert_eq!(output.status.success(), success, "{}", stderr(&output));
     }
 }
+
+#[test]
+fn config_environment_and_completions_work_through_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mesh.toml");
+    let init = cli()
+        .env("HYPHA_CONFIG", &path)
+        .args(["init", "--name", "env-device"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", stderr(&init));
+    let who = cli()
+        .env("HYPHA_CONFIG", &path)
+        .args(["whoami", "--json"])
+        .output()
+        .unwrap();
+    assert!(who.status.success(), "{}", stderr(&who));
+    let value: serde_json::Value = serde_json::from_slice(&who.stdout).unwrap();
+    assert_eq!(value["name"], "env-device");
+    assert!(value.get("ca_secret_hex").is_none());
+    let completions = cli().args(["completions", "bash"]).output().unwrap();
+    assert!(completions.status.success(), "{}", stderr(&completions));
+    assert!(String::from_utf8_lossy(&completions.stdout).contains("hyphactl"));
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_ping_json_and_crl_status_use_local_ipc() {
+    let response = r#"{"RemotePing":{"from":"node-a","to":"peer","results":[{"target_name":"peer","target_ip":"100.64.0.2","seq":1,"rtt_ms":1.25,"via_relay":true,"path":["node-a","peer"]}]}}"#;
+    let output = with_stub_response(
+        &["ping", "peer", "-c", "1", "--from", "node-a", "--json"],
+        "RemotePing",
+        response,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["summary"]["received"], 1);
+    let response = r#"{"CrlStatus":{"seq":11,"revoked_ids":["0000000a"]}}"#;
+    let output = with_stub_response(&["crl", "status", "--json"], "CrlStatus", response);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["CrlStatus"]["revoked_ids"][0], "0000000a");
+}

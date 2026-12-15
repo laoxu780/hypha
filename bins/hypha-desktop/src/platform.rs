@@ -530,11 +530,49 @@ fn authorization_error(
     let details = details
         .filter(|detail| !detail.trim().is_empty())
         .unwrap_or_else(|| stderr.trim().to_owned());
+    let details = localize_activation_detail(&details);
     if details.is_empty() {
         anyhow!("{context}（{}）", output.status)
     } else {
         anyhow!("{context} · {details}")
     }
+}
+
+fn localize_activation_detail(details: &str) -> String {
+    [
+        (
+            "activation recovery failed; the backup and pending identity are available",
+            "恢复失败，原配置备份和待启用身份已保留",
+        ),
+        (
+            "restored the previous activation state; retry enabling the saved identity",
+            "已恢复中断前的状态，请重新启用已保存的身份",
+        ),
+        (
+            "no service activation needs recovery",
+            "没有需要恢复的服务切换",
+        ),
+        (
+            "pending identity is invalid; replace or discard it",
+            "待启用身份无效，请替换或放弃",
+        ),
+        (
+            "previous network and service restored; the new identity is pending",
+            "旧网络与后台服务已恢复，新身份仍待启用",
+        ),
+        (
+            "service did not become ready; the new identity is pending",
+            "后台服务未就绪，新身份已保存",
+        ),
+        (
+            "timed out waiting for the matching tunnel; inspect the daemon log",
+            "等待匹配网络的隧道就绪超时，请查看后台日志",
+        ),
+    ]
+    .into_iter()
+    .fold(details.to_owned(), |message, (source, translation)| {
+        message.replace(source, translation)
+    })
 }
 
 pub fn show_window(window: &mut gpui::Window, cx: &mut gpui::App) {

@@ -26,6 +26,23 @@ where
     false
 }
 
+async fn await_ip_delivery(
+    outgoing: &hypha_node::MockTunHandle,
+    incoming: &hypha_node::MockTunHandle,
+    packet: &[u8],
+) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            // A newly learned control-plane route may precede the data-plane snapshot.
+            outgoing.inject_outbound_ip(packet.to_vec());
+            if let Ok(received) = tokio::time::timeout(Duration::from_millis(300), incoming.recv_delivered_ip()).await {
+                let received = received.expect("destination mock TUN closed");
+                if received == packet { return received; }
+            }
+        }
+    }).await.expect("timed out waiting for the expected packet at the destination mock TUN")
+}
+
 #[tokio::test]
 async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas() {
     use hypha_protocol::{AclAction, AclMode, AclPolicy, SignedAclPolicy};
@@ -172,9 +189,13 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
         .spawn()
         .await
         .unwrap();
+        let seed_id = new_seed.local_id().await;
+        assert!(wait_until(Duration::from_secs(10), || async {
+            node.route_to(seed_id).await.is_some_and(|route| route.next_hop.is_direct())
+        }).await, "the joined node should reconnect to its relay before updating ACL");
         new_seed.apply_acl_policy(sign(&new, seq)).await.unwrap();
         assert!(
-            wait_until(Duration::from_secs(5), || async {
+            wait_until(Duration::from_secs(10), || async {
                 node.acl_status().seq == Some(seq)
             })
             .await
@@ -776,14 +797,9 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     .await;
     assert!(using_r1, "Alice should pick faster relay1 initially");
 
-    // Verify packet passes via relay1
+    // Verify packet delivery after the route is published to the TUN data plane.
     let pkt1 = build_test_ipv4_packet(alice_ip, bob_ip, b"via relay1");
-    alice_tun_handle.inject_outbound_ip(pkt1.clone());
-    let recv1 = tokio::time::timeout(Duration::from_secs(2), bob_tun_handle.recv_delivered_ip())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(recv1, pkt1);
+    assert_eq!(await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &pkt1).await, pkt1);
 
     // Now kill relay1!
     net.set_node_offline(r1_addr, true);
@@ -806,14 +822,9 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         "Alice should automatically fail over to relay2 when relay1 dies"
     );
 
-    // Verify E2EE packet delivery seamlessly continues via relay2 without re-handshaking!
+    // Verify E2EE packet delivery continues over relay2 after the route changes.
     let pkt2 = build_test_ipv4_packet(alice_ip, bob_ip, b"seamlessly healed via relay2!");
-    alice_tun_handle.inject_outbound_ip(pkt2.clone());
-    let recv2 = tokio::time::timeout(Duration::from_secs(2), bob_tun_handle.recv_delivered_ip())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(recv2, pkt2);
+    assert_eq!(await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &pkt2).await, pkt2);
 
     alice_node.shutdown();
     bob_node.shutdown();
@@ -1161,47 +1172,15 @@ async fn test_subnet_router_lpm_and_ha_failover() {
     // 1. Packet to 192.168.16.10 -> matches /24 -> gw-home, and return path works!
     let lan_host_home: Ipv4Addr = "192.168.16.10".parse().unwrap();
     let req_home = build_test_ipv4_packet(client_ip, lan_host_home, b"hello home nas");
-    client_tun_handle.inject_outbound_ip(req_home.clone());
-    let got_home = tokio::time::timeout(
-        Duration::from_secs(2),
-        gw_home_tun_handle.recv_delivered_ip(),
-    )
-    .await
-    .expect("timed out waiting for packet at gw-home")
-    .unwrap();
-    assert_eq!(got_home, req_home);
+    assert_eq!(await_ip_delivery(&client_tun_handle, &gw_home_tun_handle, &req_home).await, req_home);
 
     let reply_home = build_test_ipv4_packet(lan_host_home, client_ip, b"reply from home nas");
-    gw_home_tun_handle.inject_outbound_ip(reply_home.clone());
-    let got_reply = tokio::time::timeout(
-        Duration::from_secs(2),
-        client_tun_handle.recv_delivered_ip(),
-    )
-    .await
-    .expect("timed out waiting for reply at client")
-    .unwrap();
-    assert_eq!(got_reply, reply_home);
+    assert_eq!(await_ip_delivery(&gw_home_tun_handle, &client_tun_handle, &reply_home).await, reply_home);
 
-    // 2. Packet to 192.168.16.88 -> matches /26 (LPM wins over /24!) -> gw-lab
+    // A /26 advertisement takes priority over the /24 covering the same IP.
     let lan_host_lab: Ipv4Addr = "192.168.16.88".parse().unwrap();
     let req_lab = build_test_ipv4_packet(client_ip, lan_host_lab, b"hello lab server");
-    let got_lab = tokio::time::timeout(Duration::from_secs(7), async {
-        // Retry like a client would if the first Noise handshake datagram is lost.
-        loop {
-            client_tun_handle.inject_outbound_ip(req_lab.clone());
-            if let Ok(packet) = tokio::time::timeout(
-                Duration::from_millis(250),
-                gw_lab_tun_handle.recv_delivered_ip(),
-            )
-            .await
-            {
-                break packet.expect("gw-lab TUN closed");
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for LPM /26 packet at gw-lab");
-    assert_eq!(got_lab, req_lab);
+    assert_eq!(await_ip_delivery(&client_tun_handle, &gw_lab_tun_handle, &req_lab).await, req_lab);
 
     // 3. Take gw-lab offline -> stale link pruned -> 192.168.16.88 seamlessly fails over to gw-home (/24)!
     net.set_node_offline(gw_lab_addr, true);

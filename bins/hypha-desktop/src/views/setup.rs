@@ -257,8 +257,8 @@ impl SetupWindow {
                     )))
                     .child(muted(
                         format!(
-                            "证书有效期至 Unix {} · {} CA 私钥",
-                            cert.expires_at,
+                            "证书有效期 · {} · {} CA 私钥",
+                            desktop::display_time(cert.expires_at),
                             if config.ca_secret_hex.is_some() {
                                 "包含"
                             } else {
@@ -284,8 +284,8 @@ impl SetupWindow {
                     )))
                     .child(muted(
                         format!(
-                            "有效期至 Unix {} · TCP 回退{}",
-                            info["expires_at"],
+                            "有效期 · {} · TCP 回退{}",
+                            desktop::display_time(info["expires_at"].as_u64().unwrap_or(0)),
                             if info["tcp"] == true {
                                 "可用"
                             } else {

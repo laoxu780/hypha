@@ -273,15 +273,45 @@ impl ServiceManager for Manager<'_> {
     }
 }
 
-pub fn service_status() -> Result<()> {
+pub(super) fn lifecycle(operation: &str) -> Result<()> {
     let manager = manager();
-    let state = manager.observe()?;
-    println!(
-        "Hypha LaunchDaemon: registered={}, loaded={}, running={}",
-        state.definition.is_some(),
-        state.loaded,
-        !state.instances.is_empty()
+    let before = manager.observe()?;
+    ensure!(
+        before.definition.is_some(),
+        "Hypha service is not installed"
     );
+    match operation {
+        "stop" if before.loaded => manager.bootout(),
+        "stop" => Ok(()),
+        "start" | "restart" if !before.loaded => {
+            ensure!(before.enabled, "Hypha launchd service is disabled");
+            manager.bootstrap()
+        }
+        "start" if !before.instances.is_empty() => Ok(()),
+        "start" => manager.launch(&["kickstart", SERVICE]).map(|_| ()),
+        "restart" => manager.launch(&["kickstart", "-k", SERVICE]).map(|_| ()),
+        _ => anyhow::bail!("unknown service operation '{operation}'"),
+    }
+}
+
+pub(super) fn remove_stale_daemons(root: &Path, keep: &[&String]) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(hash) = file_name
+            .to_str()
+            .and_then(|name| name.strip_prefix("hyphad-"))
+        else {
+            continue;
+        };
+        if hash.len() == 64
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && entry.file_type()?.is_file()
+            && !keep.iter().any(|path| Path::new(path) == entry.path())
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
     Ok(())
 }
 

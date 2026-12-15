@@ -1,4 +1,6 @@
 mod activation;
+mod diagnostics;
+mod output;
 mod service;
 mod update;
 
@@ -6,18 +8,14 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use hypha_client::{join_network, send_control_request};
-use hypha_config::{
-    default_config_dir, normalize_dns_domain, resolve_socket_path, NodeConfig, DEFAULT_CIDR,
-};
+use hypha_config::{normalize_dns_domain, resolve_socket_path, NodeConfig, DEFAULT_CIDR};
 use hypha_node::{run_node, RunArgs};
-use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState, InviteToken};
+use hypha_protocol::{ControlRequest, ControlResponse, InviteToken};
 use tracing_subscriber::EnvFilter;
 
-use crate::service::{
-    resolve_hyphad_path, service_status, DnsSnapshot, ServiceInstallParams, SystemService,
-};
+use crate::service::{resolve_hyphad_path, DnsSnapshot, ServiceInstallParams, SystemService};
 
 #[derive(Parser)]
 #[command(
@@ -26,13 +24,22 @@ use crate::service::{
     about = "Hypha — Decentralized self-healing mesh VPN combining Tailscale UX with tinc multi-hop mesh"
 )]
 struct Cli {
-    /// Path to node config file (default: ~/.config/hypha/node.toml)
-    #[arg(long, global = true)]
+    /// Node config file. Defaults to the platform config directory, then /etc/hypha/node.toml on Unix.
+    #[arg(
+        long,
+        env = "HYPHA_CONFIG",
+        global = true,
+        long_help = "Path to node.toml. Defaults to ~/Library/Application Support/hypha on macOS, %APPDATA%/hypha on Windows, and $XDG_CONFIG_HOME/hypha or ~/.config/hypha on Linux. Unix also checks /etc/hypha/node.toml."
+    )]
     config: Option<PathBuf>,
 
-    /// Path to daemon control Unix socket (default: ~/.config/hypha/hypha.sock)
-    #[arg(long, global = true)]
+    /// Local control socket or Windows named-pipe key. Defaults to control_socket in node.toml, then hypha.sock in the platform config directory.
+    #[arg(long, env = "HYPHA_SOCKET", global = true)]
     socket: Option<PathBuf>,
+
+    /// Write machine-readable JSON where supported
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -96,6 +103,10 @@ enum Commands {
         /// Replace the existing device assigned to --ip when the invite is redeemed.
         #[arg(long, requires = "ip")]
         replace: bool,
+
+        /// Print only the signed invitation token
+        #[arg(long, conflicts_with = "json")]
+        token_only: bool,
     },
 
     /// Join an existing Hypha mesh using a signed invitation.
@@ -121,6 +132,10 @@ enum Commands {
         /// Additional TCP address of the inviting relay (for UDP-blocked networks).
         #[arg(long)]
         tcp_fallback: Vec<SocketAddr>,
+
+        /// Publicly reachable UDP endpoints to publish for this node
+        #[arg(long = "public")]
+        public_endpoints: Vec<SocketAddr>,
     },
 
     /// Start the Hypha mesh daemon (TUN + Noise E2EE + Gossip + NAT traversal + MagicDNS)
@@ -128,9 +143,13 @@ enum Commands {
 
     /// Show live status of this node and all mesh peers
     Status {
-        /// Output raw JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
+        /// Include endpoint, last seen and local traffic counters
+        #[arg(short, long)]
+        verbose: bool,
+
+        /// Refresh at the given interval in seconds
+        #[arg(short, long, num_args = 0..=1, default_missing_value = "2", value_parser = clap::value_parser!(u64).range(1..))]
+        watch: Option<u64>,
     },
 
     /// Show the computed Dijkstra multi-hop mesh routing table
@@ -144,16 +163,20 @@ enum Commands {
         /// Number of echo probes to send
         #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
+
+        /// Send probes from a different mesh node
+        #[arg(long)]
+        from: Option<String>,
     },
 
-    /// Hot-resume the running Hypha daemon (reconnect without restarting the service)
+    /// Resume mesh connectivity for the current daemon session
     Connect,
 
-    /// Hot-pause the running Hypha daemon (disconnect TUN & clean OS routes without stopping service)
+    /// Pause mesh connectivity for the current daemon session
     Disconnect,
 
-    /// Hot-update runtime settings on a running daemon (accept-routes / advertise-routes / exit-node)
-    #[command(group(ArgGroup::new("setting").required(true).multiple(true).args(["accept_routes", "advertise_routes", "exit_node"])))]
+    /// Change network settings and persist them to node.toml
+    #[command(group(ArgGroup::new("setting").required(true).multiple(true).args(["accept_routes", "advertise_routes", "exit_node", "advertise_exit_node"])))]
     Set {
         /// Enable or disable accepting remote Subnet Router LAN routes
         #[arg(long = "accept-routes")]
@@ -166,6 +189,10 @@ enum Commands {
         /// Set active Exit Node by name/IP (pass "" or "none" to disable Exit Node)
         #[arg(long = "exit-node")]
         exit_node: Option<String>,
+
+        /// Advertise this node as a mesh exit (true or false)
+        #[arg(long, value_name = "true|false")]
+        advertise_exit_node: Option<bool>,
     },
 
     /// Install, uninstall, or inspect the background system service (`hyphad`) for rootless tray UX
@@ -180,11 +207,55 @@ enum Commands {
         action: AclCliCommands,
     },
 
+    /// Apply or inspect the CA-signed device revocation list
+    Crl {
+        #[command(subcommand)]
+        action: CrlCommands,
+    },
+
+    /// Show measured node-to-node connectivity
+    Matrix,
+
+    /// Check service, identity, tunnel, NAT and DNS health
+    Doctor,
+
+    /// Show the identity used by this device
+    Whoami,
+
+    /// Read daemon logs
+    Logs {
+        /// Follow newly written entries
+        #[arg(short, long)]
+        follow: bool,
+        /// Show the last N lines
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
+
+    /// Generate shell completions
+    Completions { shell: CompletionShell },
+
     /// Check for signed Hypha releases and perform atomic self-updates
     Update {
         #[command(subcommand)]
         action: update::UpdateCommands,
     },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+}
+
+#[derive(Subcommand)]
+enum CrlCommands {
+    /// Apply a signed CRL file or Base64 payload
+    Apply { file_or_b64: String },
+    /// Show the current CRL sequence and revoked node IDs
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -215,11 +286,11 @@ enum ServiceCommands {
         no_wait: bool,
 
         /// Activate the desktop's saved pending configuration, with rollback on failure.
-        #[arg(long, conflicts_with = "no_wait")]
+        #[arg(long, hide = true, conflicts_with = "no_wait")]
         activate_pending: bool,
 
         /// Recover the prior service after an interrupted desktop activation.
-        #[arg(long, conflicts_with_all = ["no_wait", "activate_pending"])]
+        #[arg(long, hide = true, conflicts_with_all = ["no_wait", "activate_pending"])]
         recover: bool,
 
         /// Report the activation error to the desktop across Windows elevation.
@@ -231,8 +302,20 @@ enum ServiceCommands {
         dns_listen: Option<SocketAddr>,
 
         /// Enable accepting remote LAN subnet routes by default
-        #[arg(long, default_value_t = false)]
-        accept_routes: bool,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = false, value_name = "true|false")]
+        accept_routes: Option<bool>,
+
+        /// Advertise this node as a mesh exit
+        #[arg(long)]
+        advertise_exit_node: bool,
+
+        /// Use the named node as this device's exit. Use "off" to clear it.
+        #[arg(long)]
+        exit_node: Option<String>,
+
+        /// Disable MagicDNS for this service
+        #[arg(long, conflicts_with = "dns_listen")]
+        no_dns: bool,
 
         /// Optional local LAN CIDR(s) to advertise
         #[arg(long = "advertise-routes", value_delimiter = ',')]
@@ -252,7 +335,18 @@ enum ServiceCommands {
     },
 
     /// Stop and remove the Hypha background system service
-    Uninstall,
+    Uninstall {
+        /// Remove the registration when the original node.toml is missing
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Start the service with its registered settings
+    Start,
+    /// Stop the service while retaining its registration
+    Stop,
+    /// Restart the service with its registered settings
+    Restart,
 
     /// Show background system service status
     Status,
@@ -303,9 +397,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let config_path = cli
-        .config
-        .unwrap_or_else(|| default_config_dir().join("node.toml"));
+    let explicit_config = cli.config.is_some();
+    let config_path = output::config_path(
+        cli.config,
+        matches!(cli.command, Commands::Init { .. } | Commands::Join { .. }),
+    );
 
     match cli.command {
         Commands::Init {
@@ -342,7 +438,7 @@ async fn main() -> Result<()> {
             println!("  MagicDNS   : *.{}", cfg.dns_domain);
             println!("  Relay mode : {}", cert.is_relay);
             println!("  Config     : {}", config_path.display());
-            println!("\nNext step: run `hyphactl up` to start this node, then `hyphactl invite --name <peer>` to add devices.");
+            output::next_steps(&config_path);
         }
 
         Commands::Invite {
@@ -351,6 +447,7 @@ async fn main() -> Result<()> {
             relay,
             ttl,
             replace,
+            token_only,
         } => {
             let cfg = NodeConfig::load(&config_path).ok();
             let sock_path = resolve_socket_path(cli.socket, cfg.as_ref());
@@ -366,15 +463,26 @@ async fn main() -> Result<()> {
             )
             .await?;
 
+            if cli.json {
+                output::json_response(&resp)?;
+                return Ok(());
+            }
             match resp {
                 ControlResponse::Invite {
                     token,
                     assigned_ip,
                     expires_at,
                 } => {
+                    if token_only {
+                        println!("{token}");
+                        return Ok(());
+                    }
                     println!("Created one-time invite for '{name}' ({assigned_ip}):");
                     println!("\n  hyphactl join {token}\n");
-                    println!("Expires at Unix timestamp: {expires_at} (in {ttl}s)");
+                    println!(
+                        "Expires: {} (UTC, in {ttl}s)",
+                        output::timestamp(expires_at)
+                    );
                 }
                 ControlResponse::Error { message } => return Err(anyhow!(message)),
                 other => return Err(anyhow!("unexpected daemon response: {other:?}")),
@@ -388,6 +496,7 @@ async fn main() -> Result<()> {
             domain,
             listen,
             tcp_fallback,
+            public_endpoints,
         } => {
             check_identity_destination(&config_path, force)?;
             let parsed = InviteToken::from_token_string(&token)?;
@@ -404,6 +513,7 @@ async fn main() -> Result<()> {
             if let Some(domain) = domain {
                 cfg.dns_domain = domain;
             }
+            cfg.public_endpoints = public_endpoints;
             cfg.control_socket = Some(resolve_socket_path(cli.socket, None));
             let cert = cfg.cert()?;
             save_identity(&cfg, &config_path, force)?;
@@ -413,172 +523,25 @@ async fn main() -> Result<()> {
             println!("  Virtual IP : {}/{}", cert.virtual_ip, cert.cidr_prefix);
             println!("  MagicDNS   : *.{}", cfg.dns_domain);
             println!("  Config     : {}", config_path.display());
-            println!("\nNext step: run `hyphactl up` to connect to the mesh.");
+            output::next_steps(&config_path);
         }
 
         Commands::Up(args) => run_node(Some(config_path), cli.socket, args).await?,
 
-        Commands::Status { json } => {
+        Commands::Status { verbose, watch } => {
             let cfg = NodeConfig::load(&config_path).ok();
-            let sock_path = resolve_socket_path(cli.socket, cfg.as_ref());
-            let resp = send_control_request(&sock_path, &ControlRequest::Status).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
-                return match resp {
-                    ControlResponse::Status { .. } => Ok(()),
-                    ControlResponse::Error { message } => Err(anyhow!(message)),
-                    other => Err(anyhow!("unexpected daemon response: {other:?}")),
-                };
-            }
-            match resp {
-                ControlResponse::Status {
-                    network_name,
-                    self_id,
-                    self_name,
-                    self_ip,
-                    listen_addr,
-                    external_addr,
-                    is_relay,
-                    nat_type,
-                    dns_domain,
-                    peers,
-                    paused,
-                    accept_routes,
-                    advertised_routes,
-                    subnet_routes,
-                    api_addr: _,
-                    active_exit_node,
-                    requested_exit_node,
-                    exit_node_status,
-                    exit_nodes,
-                    readiness,
-                    ..
-                } => {
-                    println!(
-                        "Hypha Mesh: {network_name}  |  Self: {self_name}.{dns_domain} ({self_ip}, id={self_id:08x}{}{})",
-                        if is_relay { ", relay" } else { "" },
-                        if paused { ", PAUSED" } else { "" }
-                    );
-                    println!(
-                        "Listen: {listen_addr}  |  IPv4 NAT: {nat_type}  |  External endpoint: {}  |  Accept Routes: {}",
-                        external_addr
-                            .map(|a| a.to_string())
-                            .unwrap_or_else(|| "discovering...".into()),
-                        if accept_routes { "on" } else { "off" }
-                    );
-                    let state = match exit_node_status.state {
-                        ExitNodeState::Unknown => "system routing state unavailable",
-                        ExitNodeState::Off => "Exit Node off",
-                        ExitNodeState::Waiting => {
-                            "waiting for the requested exit or its system routes"
-                        }
-                        ExitNodeState::Active => "IPv4 system routes active",
-                        ExitNodeState::Cleaning => "withdrawing system routes",
-                        ExitNodeState::Failed => "system route setup failed",
-                        ExitNodeState::TunnelOnly => "TUN forwarding only",
-                    };
-                    println!(
-                        "Exit Node requested={}  effective={}  |  {state}",
-                        requested_exit_node.as_deref().unwrap_or("off"),
-                        if exit_node_status.state == ExitNodeState::Unknown {
-                            "unknown"
-                        } else {
-                            active_exit_node.as_deref().unwrap_or("none")
-                        },
-                    );
-                    if exit_node_status.state == ExitNodeState::Cleaning
-                        && !exit_node_status.remaining_split_routes.is_empty()
-                    {
-                        println!(
-                            "Remaining exit routes: {}",
-                            exit_node_status.remaining_split_routes.join(", ")
-                        );
-                    }
-                    if let Some(error) = exit_node_status.error {
-                        println!("Exit Node error: {error}");
-                    }
-                    if let Some(state) = readiness {
-                        println!(
-                            "Daemon: running  |  Tunnel: {}",
-                            if state.tunnel_ready {
-                                "ready"
-                            } else {
-                                "inactive"
-                            }
-                        );
-                        if let Some(error) = state.dns_error {
-                            println!("MagicDNS: {error}");
-                        } else if let Some(addr) = state.dns_addr {
-                            println!("MagicDNS: ready on {addr}");
-                        } else {
-                            println!("MagicDNS: disabled");
-                        }
-                    }
-                    if !exit_nodes.is_empty() {
-                        println!("Available Exit Nodes: {}", exit_nodes.join(", "));
-                    }
-                    if !advertised_routes.is_empty() {
-                        println!("Advertising Subnets: {}", advertised_routes.join(", "));
-                    }
-                    println!();
-                    if peers.is_empty() {
-                        println!("No peers discovered yet.");
-                    } else {
-                        println!(
-                            "{:<14} {:<16} {:<8} {:<10} {:<10} {:<28} {}",
-                            "NAME", "VIRTUAL IP", "LINK", "RTT", "NOISE", "IPv4 NAT", "PATH"
-                        );
-                        for p in peers {
-                            let link_type = if p.direct_addr.is_some() {
-                                "direct"
-                            } else if !p.path.is_empty() {
-                                "relay"
-                            } else {
-                                "offline"
-                            };
-                            let rtt = p
-                                .rtt_ms
-                                .map(|ms| format!("{ms}ms"))
-                                .unwrap_or_else(|| "-".into());
-                            let noise = if p.session_established {
-                                "active"
-                            } else {
-                                "idle"
-                            };
-                            let path_str = if p.path.is_empty() {
-                                "-".into()
-                            } else {
-                                p.path.join(" -> ")
-                            };
-                            println!(
-                                "{:<14} {:<16} {:<8} {:<10} {:<10} {:<28} {}",
-                                p.name, p.virtual_ip, link_type, rtt, noise, p.nat_type.to_string(), path_str
-                            );
-                        }
-                    }
-                    if !subnet_routes.is_empty() {
-                        println!("\nRemote Subnet Routes:");
-                        for s in subnet_routes {
-                            println!(
-                                "  {:<18} via {} ({}) [{} {}ms]",
-                                s.cidr,
-                                s.gateway_name,
-                                s.gateway_ip,
-                                if s.direct { "direct" } else { "relay" },
-                                s.rtt_ms
-                            );
-                        }
-                    }
-                }
-                ControlResponse::Error { message } => return Err(anyhow!(message)),
-                other => return Err(anyhow!("unexpected response: {other:?}")),
-            }
+            let socket = resolve_socket_path(cli.socket, cfg.as_ref());
+            output::status(&socket, cli.json, verbose, watch).await?;
         }
 
         Commands::Routes => {
             let cfg = NodeConfig::load(&config_path).ok();
             let sock_path = resolve_socket_path(cli.socket, cfg.as_ref());
             let resp = send_control_request(&sock_path, &ControlRequest::Routes).await?;
+            if cli.json {
+                output::json_response(&resp)?;
+                return Ok(());
+            }
             match resp {
                 ControlResponse::Routes { routes } => {
                     if routes.is_empty() {
@@ -606,49 +569,14 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Ping { target, count } => {
+        Commands::Ping {
+            target,
+            count,
+            from,
+        } => {
             let cfg = NodeConfig::load(&config_path).ok();
-            let sock_path = resolve_socket_path(cli.socket, cfg.as_ref());
-            let resp = send_control_request(
-                &sock_path,
-                &ControlRequest::Ping {
-                    target: target.clone(),
-                    count,
-                },
-            )
-            .await?;
-            match resp {
-                ControlResponse::Ping { results } => {
-                    let received = results.iter().any(|r| r.rtt_ms.is_some());
-                    for r in results {
-                        match r.rtt_ms {
-                            Some(ms) => {
-                                let mode = if r.via_relay { "relay" } else { "direct" };
-                                println!(
-                                    "pong from {} ({}) seq={} time={:.2}ms via={} path={}",
-                                    r.target_name,
-                                    r.target_ip,
-                                    r.seq,
-                                    ms,
-                                    mode,
-                                    r.path.join(" -> ")
-                                );
-                            }
-                            None => {
-                                println!(
-                                    "timeout waiting for {} ({}) seq={}",
-                                    r.target_name, r.target_ip, r.seq
-                                );
-                            }
-                        }
-                    }
-                    if !received {
-                        bail!("no replies from {target}");
-                    }
-                }
-                ControlResponse::Error { message } => return Err(anyhow!(message)),
-                other => return Err(anyhow!("unexpected response: {other:?}")),
-            }
+            let socket = resolve_socket_path(cli.socket, cfg.as_ref());
+            output::ping(&socket, target, count, from, cli.json).await?;
         }
 
         Commands::Connect => {
@@ -679,52 +607,44 @@ async fn main() -> Result<()> {
             accept_routes,
             advertise_routes,
             exit_node,
+            advertise_exit_node,
         } => {
             let cfg = NodeConfig::load(&config_path).ok();
-            let sock_path = resolve_socket_path(cli.socket, cfg.as_ref());
-            if let Some(enabled) = accept_routes {
-                match send_control_request(&sock_path, &ControlRequest::SetAcceptRoutes { enabled })
-                    .await?
-                {
-                    ControlResponse::Ok { message } => println!("{message}"),
-                    ControlResponse::Error { message } => return Err(anyhow!(message)),
-                    other => return Err(anyhow!("unexpected response: {other:?}")),
-                }
-            }
-            if let Some(routes) = advertise_routes {
-                let clean: Vec<String> = routes
+            let socket = resolve_socket_path(cli.socket, cfg.as_ref());
+            let routes = advertise_routes.map(|routes| {
+                routes
                     .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                match send_control_request(
-                    &sock_path,
-                    &ControlRequest::SetAdvertiseRoutes { routes: clean },
-                )
-                .await?
-                {
-                    ControlResponse::Ok { message } => println!("{message}"),
-                    ControlResponse::Error { message } => return Err(anyhow!(message)),
-                    other => return Err(anyhow!("unexpected response: {other:?}")),
+                    .map(|route| route.trim().to_owned())
+                    .filter(|route| !route.is_empty())
+                    .collect()
+            });
+            let requests = [
+                routes.map(|routes| ControlRequest::SetAdvertiseRoutes { routes }),
+                accept_routes.map(|enabled| ControlRequest::SetAcceptRoutes { enabled }),
+                advertise_exit_node.map(|enabled| ControlRequest::SetAdvertiseExitNode { enabled }),
+                exit_node.map(|target| ControlRequest::SetExitNode {
+                    target: output::parse_exit_target(&target),
+                }),
+            ];
+            let mut responses = Vec::new();
+            for request in requests.into_iter().flatten() {
+                let response = send_control_request(&socket, &request).await?;
+                match response {
+                    ControlResponse::Ok { message } if !cli.json => println!("{message}"),
+                    response @ ControlResponse::Ok { .. } => responses.push(response),
+                    ControlResponse::Error { message } => {
+                        if cli.json {
+                            output::json_response(&ControlResponse::Error {
+                                message: message.clone(),
+                            })?;
+                        }
+                        bail!("{message}")
+                    }
+                    response => bail!("unexpected daemon response: {response:?}"),
                 }
             }
-            if let Some(en) = exit_node {
-                let trimmed = en.trim().to_string();
-                let target = if trimmed.is_empty()
-                    || trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("off")
-                {
-                    None
-                } else {
-                    Some(trimmed)
-                };
-                match send_control_request(&sock_path, &ControlRequest::SetExitNode { target })
-                    .await?
-                {
-                    ControlResponse::Ok { message } => println!("{message}"),
-                    ControlResponse::Error { message } => return Err(anyhow!(message)),
-                    other => return Err(anyhow!("unexpected response: {other:?}")),
-                }
+            if cli.json {
+                output::print_json(&responses)?;
             }
         }
 
@@ -738,11 +658,16 @@ async fn main() -> Result<()> {
                 activation_error_file,
                 dns_listen,
                 accept_routes,
+                advertise_exit_node,
+                exit_node,
+                no_dns,
                 advertise_routes,
                 tcp_listen,
                 tcp_fallback,
                 tcp_public_endpoints,
             } => {
+                service::require_admin("service install")?;
+                let config_path = service::installation_config(config_path, explicit_config)?;
                 if activate_pending || recover {
                     let absolute = std::path::absolute(&config_path)?;
                     let hyphad_bin = resolve_hyphad_path(hyphad)?;
@@ -787,15 +712,19 @@ async fn main() -> Result<()> {
                 // Smart default MagicDNS bind:
                 // - macOS: 127.0.0.1:15353 (avoids mDNS/Clash port 5353 conflict; /etc/resolver/<domain> supports custom port)
                 // - Windows / Linux: <virtual_ip>:53 (standard port 53 on TUN IP for NRPT / systemd-resolved)
-                let effective_dns = dns_listen.or_else(|| {
-                    if cfg!(target_os = "macos") {
-                        Some("127.0.0.1:15353".parse().unwrap())
-                    } else {
-                        Some(SocketAddr::from((virtual_ip, 53)))
-                    }
+                let effective_dns = (!no_dns).then(|| {
+                    dns_listen.unwrap_or_else(|| {
+                        if cfg!(target_os = "macos") {
+                            "127.0.0.1:15353".parse().unwrap()
+                        } else {
+                            SocketAddr::from((virtual_ip, 53))
+                        }
+                    })
                 });
                 let config_changed = cfg.control_socket.as_ref() != Some(&sock_path)
-                    || accept_routes
+                    || accept_routes.is_some()
+                    || advertise_exit_node
+                    || exit_node.is_some()
                     || !advertise_routes.is_empty()
                     || tcp_listen.is_some()
                     || !tcp_fallback.is_empty()
@@ -807,7 +736,13 @@ async fn main() -> Result<()> {
                 };
                 if config_changed {
                     cfg.control_socket = Some(sock_path.clone());
-                    cfg.accept_routes |= accept_routes;
+                    if let Some(accept_routes) = accept_routes {
+                        cfg.accept_routes = accept_routes;
+                    }
+                    cfg.advertise_exit_node |= advertise_exit_node;
+                    if let Some(exit_node) = exit_node {
+                        cfg.exit_node = output::parse_exit_target(&exit_node);
+                    }
                     if !advertise_routes.is_empty() {
                         cfg.advertise_routes = advertise_routes;
                     }
@@ -892,11 +827,46 @@ async fn main() -> Result<()> {
                         }
                     });
                 }
+                #[cfg(target_os = "macos")]
+                if let Err(error) = system.prune_daemons(&change) {
+                    eprintln!("Could not remove old Hypha daemon binaries: {error:#}");
+                }
             }
-            ServiceCommands::Uninstall => {
-                SystemService::lock()?.uninstall(&std::path::absolute(config_path)?)?
+            ServiceCommands::Uninstall { force } => {
+                service::require_admin("service uninstall")?;
+                let path = service::registered_config(config_path, explicit_config)?;
+                let removed =
+                    SystemService::lock()?.uninstall(&std::path::absolute(path)?, force)?;
+                if cli.json {
+                    output::print_json(&serde_json::json!({ "removed": removed }))?;
+                } else {
+                    println!(
+                        "{}",
+                        if removed {
+                            "Hypha service uninstalled."
+                        } else {
+                            "Hypha service is not installed."
+                        }
+                    );
+                }
             }
-            ServiceCommands::Status => service_status()?,
+            ServiceCommands::Status => service::service_status(cli.json).await?,
+            ServiceCommands::Start | ServiceCommands::Stop | ServiceCommands::Restart => {
+                let operation = match action {
+                    ServiceCommands::Start => "start",
+                    ServiceCommands::Stop => "stop",
+                    _ => "restart",
+                };
+                service::require_admin(&format!("service {operation}"))?;
+                SystemService::lock()?.lifecycle(operation)?;
+                if cli.json {
+                    output::print_json(
+                        &serde_json::json!({ "operation": operation, "success": true }),
+                    )?;
+                } else {
+                    println!("Hypha service {operation} completed.");
+                }
+            }
         },
 
         Commands::Acl { action } => {
@@ -921,7 +891,13 @@ async fn main() -> Result<()> {
                     }
                 }
                 AclCliCommands::Status => {
-                    match send_control_request(&sock_path, &ControlRequest::AclStatus).await? {
+                    let response =
+                        send_control_request(&sock_path, &ControlRequest::AclStatus).await?;
+                    if cli.json {
+                        output::json_response(&response)?;
+                        return Ok(());
+                    }
+                    match response {
                         ControlResponse::AclStatus {
                             seq,
                             mode,
@@ -955,8 +931,63 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::Crl { action } => {
+            let cfg = NodeConfig::load(&config_path).ok();
+            let socket = resolve_socket_path(cli.socket, cfg.as_ref());
+            match action {
+                CrlCommands::Apply { file_or_b64 } => {
+                    let crl_b64 = output::payload(&file_or_b64)?;
+                    output::send_ok(&socket, ControlRequest::ApplyCrl { crl_b64 }, cli.json)
+                        .await?;
+                }
+                CrlCommands::Status => {
+                    let response =
+                        send_control_request(&socket, &ControlRequest::CrlStatus).await?;
+                    if cli.json {
+                        output::json_response(&response)?;
+                    } else {
+                        match response {
+                            ControlResponse::CrlStatus { seq, revoked_ids } => {
+                                println!(
+                                    "CRL sequence: {seq} · {} revoked nodes",
+                                    revoked_ids.len()
+                                );
+                                for id in revoked_ids {
+                                    println!("  {id}");
+                                }
+                            }
+                            ControlResponse::Error { message } => bail!("{message}"),
+                            other => bail!("unexpected response: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Matrix => {
+            let cfg = NodeConfig::load(&config_path).ok();
+            let socket = resolve_socket_path(cli.socket, cfg.as_ref());
+            output::matrix(&socket, cli.json).await?;
+        }
+        Commands::Whoami => diagnostics::whoami(&config_path, cli.json)?,
+        Commands::Doctor => diagnostics::doctor(&config_path, cli.socket, cli.json).await?,
+        Commands::Logs { follow, lines } => diagnostics::logs(&config_path, follow, lines).await?,
+        Commands::Completions { shell } => {
+            let shell = match shell {
+                CompletionShell::Bash => clap_complete::Shell::Bash,
+                CompletionShell::Zsh => clap_complete::Shell::Zsh,
+                CompletionShell::Fish => clap_complete::Shell::Fish,
+                CompletionShell::Powershell => clap_complete::Shell::PowerShell,
+            };
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "hyphactl",
+                &mut std::io::stdout(),
+            );
+        }
+
         Commands::Update { action } => {
-            update::run(action, &config_path, cli.socket.as_deref()).await?;
+            update::run(action, &config_path, cli.socket.as_deref(), cli.json).await?;
         }
     }
 

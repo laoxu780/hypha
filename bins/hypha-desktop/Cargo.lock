@@ -3655,6 +3655,7 @@ dependencies = [
  "hypha-protocol",
  "hypha-router",
  "hypha-updater",
+ "jiff 0.2.46",
  "libc",
  "objc2-app-kit 0.3.2",
  "qrcode",

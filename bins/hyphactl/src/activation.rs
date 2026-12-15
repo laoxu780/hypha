@@ -68,21 +68,24 @@ pub fn run(
             return finish(&paths, &journal, true);
         }
         rollback(&manager(), &paths, &journal, &record, runtime)
-            .context("恢复失败：旧配置备份及待启用身份已保留")?;
-        ensure!(recover, "已恢复中断前的状态。请再次启用已保存的新身份");
+            .context("activation recovery failed; the backup and pending identity are available")?;
+        ensure!(
+            recover,
+            "restored the previous activation state; retry enabling the saved identity"
+        );
         return Ok(());
     }
 
     if paths.journal().try_exists()? {
         return recover_legacy(&system, &paths, recover);
     }
-    ensure!(!recover, "没有需要恢复的服务切换");
+    ensure!(!recover, "no service activation needs recovery");
 
     let pending = paths.pending();
     let pending_bytes = fs::read(&pending)?;
     let new = config_from_bytes(&pending_bytes)?;
     new.validate_identity()
-        .context("待启用身份无效，请替换或放弃")?;
+        .context("pending identity is invalid; replace or discard it")?;
     let socket = resolve_socket_path(None, Some(&new));
     let params = ServiceInstallParams {
         hyphad_bin: daemon.to_owned(),
@@ -101,7 +104,7 @@ pub fn run(
     let original_bytes = read_optional(&path)?;
     ensure!(
         original_bytes.is_some() || !service.was_running(),
-        "当前系统服务仍在运行，但原配置文件缺失，无法安全切换网络"
+        "the system service is running, but its config is missing; cannot safely switch networks"
     );
     let paused = if let Some(bytes) = &original_bytes {
         let old = config_from_bytes(bytes)?;
@@ -166,11 +169,11 @@ pub fn run(
     if let Err(error) = result {
         return match rollback(&manager(), &paths, &journal, &record, runtime) {
             Ok(()) if record.original_config.is_some() => {
-                Err(error.context("旧网络与服务已恢复，新身份仍待启用"))
+                Err(error.context("previous network and service restored; the new identity is pending"))
             }
-            Ok(()) => Err(error.context("服务未就绪，新身份仍待启用")),
+            Ok(()) => Err(error.context("service did not become ready; the new identity is pending")),
             Err(restore) => Err(error.context(format!(
-                "恢复失败：{restore:#}。旧配置备份及待启用身份已保留"
+                "activation recovery failed: {restore:#}; the backup and pending identity are available"
             ))),
         };
     }
@@ -352,7 +355,10 @@ fn recover_legacy(
     let record: serde_json::Value = serde_json::from_slice(&fs::read(&marker)?)?;
     if record["version"] == 2 {
         remove_if_present(&marker)?;
-        ensure!(recover, "已清理中断记录。请再次启用已保存的新身份");
+        ensure!(
+            recover,
+            "cleared a stale activation record; retry enabling the saved identity"
+        );
         return Ok(());
     }
     if record["committed"] == true {
@@ -360,7 +366,7 @@ fn recover_legacy(
         return remove_if_present(&marker);
     }
     system.check_owner(paths.0)?;
-    anyhow::bail!("上次切换由旧版本发起，未记录原系统服务定义。请保留配置、备份及恢复记录，由管理员核对原服务定义后处理{}", if recover { "" } else { "，再重试启用" })
+    anyhow::bail!("the previous activation did not record the original service definition; preserve the config, backup and recovery record and verify the service definition as administrator before retrying")
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -569,7 +575,7 @@ pub async fn wait_for_identity_at(
         }
     })
     .await
-    .context("等待匹配网络的隧道就绪超时，请查看后台日志")
+    .context("timed out waiting for the matching tunnel; inspect the daemon log")
 }
 
 #[cfg(test)]

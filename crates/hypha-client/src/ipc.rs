@@ -55,7 +55,7 @@ async fn request(socket_path: &Path, req: &ControlRequest) -> Result<ControlResp
         .await
         .with_context(|| {
             format!(
-                "failed to connect to hypha daemon at {} (is `hyphactl up` running?)",
+                "could not connect to the Hypha daemon at {}; run `hyphactl service status` and verify --config/--socket if sudo uses a different configuration directory",
                 socket_path.display()
             )
         })?;
@@ -64,7 +64,7 @@ async fn request(socket_path: &Path, req: &ControlRequest) -> Result<ControlResp
     {
         match open_control_pipe(socket_path).await {
             Ok(stream) => return exchange(stream, req).await,
-            Err(error) => return Err(error).context("could not open the Hypha named pipe; upgrade older loopback IPC services with `hyphactl service install`"),
+            Err(error) => return Err(error).context("could not open the Hypha named pipe; run `hyphactl service status` and verify the config and socket paths used by the service"),
         }
     }
     #[cfg(unix)]

@@ -17,10 +17,10 @@ use std::path::PathBuf;
 #[command(name = hypha_updater::desktop_bin_name(), version, about = "Hypha Mesh VPN desktop client")]
 struct Args {
     /// Path to node.toml.
-    #[arg(long)]
+    #[arg(long, env = "HYPHA_CONFIG")]
     config: Option<PathBuf>,
     /// Path to the local daemon IPC socket.
-    #[arg(long)]
+    #[arg(long, env = "HYPHA_SOCKET")]
     socket: Option<PathBuf>,
     /// Open the main window at launch.
     #[arg(long)]

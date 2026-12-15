@@ -461,6 +461,17 @@ fn same_file(left: &Path, right: &Path) -> bool {
     matches!((left.canonicalize(), right.canonicalize()), (Ok(left), Ok(right)) if left == right)
 }
 
+pub fn display_time(time: u64) -> String {
+    if time == 0 {
+        return "无期限".into();
+    }
+    i64::try_from(time)
+        .ok()
+        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+        .map(|timestamp| timestamp.to_string().replace('T', " ").replace('Z', " UTC"))
+        .unwrap_or_else(|| time.to_string())
+}
+
 pub fn preview(input: &str) -> Result<Value> {
     let token = invite_from_input(input)?;
     let now = now_unix_secs();

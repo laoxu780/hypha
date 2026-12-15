@@ -12,11 +12,12 @@ path = "src/main.rs"
 hypha-protocol = { path = "../../crates/hypha-protocol" }
 hypha-config = { path = "../../crates/hypha-config" }
 hypha-client = { path = "../../crates/hypha-client" }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 hypha-crypto = { path = "../../crates/hypha-crypto" }
 hypha-router = { path = "../../crates/hypha-router" }
 hypha-updater = { path = "../../crates/hypha-updater" }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

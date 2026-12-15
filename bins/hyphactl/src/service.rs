@@ -27,7 +27,6 @@ use windows as platform;
 
 #[cfg(windows)]
 pub use platform::configure_dns;
-pub use platform::service_status;
 
 #[cfg(target_os = "macos")]
 pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
@@ -149,6 +148,9 @@ pub(crate) struct DnsSnapshot {
     resolvers: Vec<(String, Vec<u8>)>,
     #[cfg(windows)]
     rules: Vec<windows::NrptRule>,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    resolved: Option<Vec<u8>>,
 }
 
 impl DnsSnapshot {
@@ -158,6 +160,8 @@ impl DnsSnapshot {
             resolvers: managed_resolvers(Path::new("/etc/resolver"))?,
             #[cfg(windows)]
             rules: windows::nrpt_rules()?,
+            #[cfg(target_os = "linux")]
+            resolved: linux::resolved_snapshot()?,
         })
     }
 
@@ -167,7 +171,7 @@ impl DnsSnapshot {
         #[cfg(windows)]
         return windows::restore_nrpt_rules(&self.rules);
         #[cfg(target_os = "linux")]
-        Ok(())
+        return linux::restore_resolved(self.resolved.as_deref());
     }
 }
 
@@ -190,12 +194,7 @@ fn finish_dns(
 }
 
 #[cfg(target_os = "linux")]
-pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
-    if let Some(address) = params.dns_listen {
-        println!("MagicDNS: *.{} -> {address}", params.dns_domain);
-    }
-    Ok(())
-}
+pub use linux::configure_dns;
 
 pub struct ServiceInstallParams {
     pub hyphad_bin: PathBuf,
@@ -495,6 +494,246 @@ fn recovery_state(manager: &impl ServiceManager, change: &ServiceChange) -> Resu
     Ok(current)
 }
 
+#[cfg(unix)]
+fn permission_error(as_admin: bool, operation: &str) -> Result<()> {
+    ensure!(
+        as_admin,
+        "administrator privileges are required. Please run with sudo: sudo hyphactl {operation}"
+    );
+    Ok(())
+}
+
+pub fn require_admin(operation: &str) -> Result<()> {
+    #[cfg(unix)]
+    return permission_error(unsafe { libc::geteuid() } == 0, operation);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+        ensure!(
+            unsafe { IsUserAnAdmin() } != 0,
+            "Run as Administrator: hyphactl {operation}"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sudo_user_config(user: &str) -> Option<PathBuf> {
+    let user = std::ffi::CString::new(user).ok()?;
+    let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = [0u8; 16384];
+    let mut result = std::ptr::null_mut();
+    // getpwnam_r returns pointers into the caller's scratch buffer.
+    let code = unsafe {
+        libc::getpwnam_r(
+            user.as_ptr(),
+            pw.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if code != 0 || result.is_null() {
+        return None;
+    }
+    let home = unsafe { std::ffi::CStr::from_ptr((*result).pw_dir) }
+        .to_str()
+        .ok()?;
+    let relative = if cfg!(target_os = "macos") {
+        "Library/Application Support/hypha/node.toml"
+    } else {
+        ".config/hypha/node.toml"
+    };
+    Some(Path::new(home).join(relative))
+}
+
+#[cfg(unix)]
+fn missing_root_config(config: PathBuf, user_config: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = user_config.filter(|path| path.is_file()) {
+        anyhow::bail!("the root config {} does not exist. Use the original user's identity: sudo hyphactl --config {} service install", config.display(), crate::output::shell_quote(&path));
+    }
+    Ok(config)
+}
+
+pub fn installation_config(config: PathBuf, explicit: bool) -> Result<PathBuf> {
+    #[cfg(unix)]
+    if !explicit && !config.is_file() && unsafe { libc::geteuid() } == 0 {
+        return missing_root_config(
+            config,
+            std::env::var("SUDO_USER")
+                .ok()
+                .and_then(|user| sudo_user_config(&user)),
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = explicit;
+    Ok(config)
+}
+
+pub fn registered_config(fallback: PathBuf, explicit: bool) -> Result<PathBuf> {
+    if explicit {
+        return Ok(fallback);
+    }
+    Ok(active_service_info()?
+        .and_then(|info| info.config_path)
+        .unwrap_or(fallback))
+}
+
+#[derive(Serialize)]
+pub struct ServiceStatus {
+    pub registered: bool,
+    pub enabled: bool,
+    pub running: bool,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub config_path: Option<PathBuf>,
+    pub socket_path: Option<PathBuf>,
+    pub binary_path: Option<PathBuf>,
+    pub log_path: Option<PathBuf>,
+    pub dns_addr: Option<SocketAddr>,
+    pub dns_domain: Option<String>,
+    pub recovery_pending: Option<bool>,
+    pub ipc_healthy: bool,
+    pub ipc_error: Option<String>,
+}
+
+pub async fn inspect_service() -> Result<ServiceStatus> {
+    #[cfg(target_os = "linux")]
+    let (registration, transition) = linux::manager().observe_status()?;
+    #[cfg(not(target_os = "linux"))]
+    let (registration, transition) = (manager().observe()?, None::<String>);
+    let command = registration
+        .definition
+        .as_ref()
+        .map(|definition| definition.command.as_slice())
+        .unwrap_or_default();
+    let config_path = argument(command, "--config").map(PathBuf::from);
+    let socket_path = argument(command, "--socket").map(PathBuf::from);
+    let dns_addr = argument(command, "--dns-listen")
+        .map(str::parse)
+        .transpose()?;
+    let journal_path = platform::state_dir()?.join("activation.json");
+    let local_pending = config_path
+        .as_ref()
+        .is_some_and(|path| hypha_config::ActivationPaths(path).journal().is_file());
+    let recovery_pending = if local_pending {
+        Some(true)
+    } else {
+        journal_path.try_exists().ok()
+    };
+    let running = !registration.instances.is_empty();
+    let mut report = ServiceStatus {
+        state: transition.unwrap_or_else(|| {
+            if running {
+                "running"
+            } else if registration.definition.is_some() {
+                "stopped"
+            } else {
+                "not installed"
+            }
+            .into()
+        }),
+        registered: registration.definition.is_some(),
+        enabled: registration.enabled && registration.definition.is_some(),
+        running,
+        pid: registration
+            .instances
+            .first()
+            .and_then(|id| id.split(':').next()?.parse().ok()),
+        binary_path: command.first().map(PathBuf::from),
+        log_path: argument(command, "--log-file")
+            .map(PathBuf::from)
+            .or_else(default_log_path),
+        dns_addr,
+        dns_domain: config_path
+            .as_ref()
+            .and_then(|path| hypha_config::NodeConfig::load(path).ok())
+            .map(|node| node.dns_domain),
+        config_path,
+        socket_path,
+        recovery_pending,
+        ipc_healthy: false,
+        ipc_error: None,
+    };
+    if let Some(socket) = &report.socket_path {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            hypha_client::send_control_request(socket, &hypha_protocol::ControlRequest::Status),
+        )
+        .await
+        {
+            Ok(Ok(hypha_protocol::ControlResponse::Status { .. })) => report.ipc_healthy = true,
+            Ok(Ok(other)) => report.ipc_error = Some(format!("unexpected IPC response: {other:?}")),
+            Ok(Err(error)) => report.ipc_error = Some(format!("{error:#}")),
+            Err(_) => report.ipc_error = Some("IPC readiness probe timed out".into()),
+        }
+    }
+    Ok(report)
+}
+
+fn default_log_path() -> Option<PathBuf> {
+    if cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux") && Path::new("/etc/unraid-version").is_file())
+    {
+        return Some("/var/log/hypha.log".into());
+    }
+    None
+}
+
+pub async fn service_status(json: bool) -> Result<()> {
+    let report = inspect_service().await?;
+    if json {
+        return crate::output::print_json(&report);
+    }
+    println!(
+        "Hypha service: {} (enabled: {})",
+        report.state, report.enabled
+    );
+    if let Some(pid) = report.pid {
+        println!("  PID: {pid}");
+    }
+    for (name, field) in [
+        ("Config", &report.config_path),
+        ("IPC", &report.socket_path),
+        ("Executable", &report.binary_path),
+        ("Log", &report.log_path),
+    ] {
+        if let Some(path) = field {
+            println!("  {name}: {}", path.display());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if report.log_path.is_none() {
+        println!("  Log: journalctl -u hypha.service");
+    }
+    println!(
+        "  IPC health: {}",
+        if report.ipc_healthy {
+            "ready"
+        } else {
+            "unavailable"
+        }
+    );
+    if let Some(error) = report.ipc_error {
+        println!("  {error}");
+    }
+    if let Some(address) = report.dns_addr {
+        println!(
+            "  MagicDNS: *.{} via {address}",
+            report.dns_domain.as_deref().unwrap_or("hypha")
+        );
+    }
+    println!(
+        "  Activation recovery: {}",
+        match report.recovery_pending {
+            Some(true) => "pending",
+            Some(false) => "clear",
+            None => "requires administrator access to inspect",
+        }
+    );
+    Ok(())
+}
+
 pub(crate) struct SystemService {
     root: PathBuf,
     _lock: fs::File,
@@ -547,7 +786,7 @@ impl SystemService {
     pub(crate) fn ensure_idle(&self) -> Result<()> {
         ensure!(
             !self.journal().try_exists()?,
-            "a desktop service activation still needs recovery"
+            "a desktop service activation still needs recovery. Run hyphactl --config <node.toml> service install --recover as administrator"
         );
         Ok(())
     }
@@ -578,33 +817,78 @@ impl SystemService {
         recovery_state(&platform::manager(), change).map(|_| ())
     }
 
-    pub(crate) fn uninstall(&self, path: &Path) -> Result<()> {
+    pub(crate) fn lifecycle(&self, operation: &str) -> Result<()> {
+        self.ensure_idle()?;
+        platform::lifecycle(operation)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prune_daemons(&self, change: &ServiceChange) -> Result<()> {
+        self.ensure_idle()?;
+        let mut keep: Vec<_> = change.candidate.command.first().into_iter().collect();
+        if let Some(previous) = change
+            .before
+            .definition
+            .as_ref()
+            .and_then(|definition| definition.command.first())
+        {
+            keep.push(previous);
+        }
+        macos::remove_stale_daemons(&self.root, &keep)
+    }
+
+    pub(crate) fn uninstall(&self, path: &Path, force: bool) -> Result<bool> {
         self.ensure_idle()?;
         let manager = platform::manager();
         let current = manager.observe()?;
         current.ensure_owner(path)?;
         if current.definition.is_some() {
-            manager.restore(
-                &current,
-                &Registration {
-                    definition: None,
-                    loaded: false,
-                    enabled: !cfg!(target_os = "linux") && !cfg!(windows),
-                    reload_pending: false,
-                    instances: vec![],
-                    unique_instances: false,
-                },
-            )?;
-            let remaining = manager.observe()?;
-            ensure!(
-                remaining.definition.is_none()
-                    && !remaining.loaded
-                    && remaining.instances.is_empty(),
-                "system service removal could not be verified"
-            );
-            clear_dns()?;
+            ensure!(path.is_file() || force, "configuration {} is missing. Use service uninstall --force after verifying this is the intended service", path.display());
+            let dns = DnsSnapshot::capture()?;
+            let removal = (|| -> Result<()> {
+                manager.restore(
+                    &current,
+                    &Registration {
+                        definition: None,
+                        loaded: false,
+                        enabled: !cfg!(target_os = "linux") && !cfg!(windows),
+                        reload_pending: false,
+                        instances: vec![],
+                        unique_instances: false,
+                    },
+                )?;
+                let remaining = manager.observe()?;
+                ensure!(
+                    remaining.definition.is_none()
+                        && !remaining.loaded
+                        && remaining.instances.is_empty(),
+                    "system service removal could not be verified"
+                );
+                clear_dns()?;
+                Ok(())
+            })();
+            if let Err(error) = removal {
+                let recovery = (|| -> Result<()> {
+                    let actual = manager.observe()?;
+                    ensure!(
+                        actual.definition.is_none() || actual.definition == current.definition,
+                        "service registration changed during uninstall"
+                    );
+                    if actual != current {
+                        manager.restore(&actual, &current)?;
+                    }
+                    dns.restore()
+                })();
+                return Err(match recovery {
+                    Ok(()) => error,
+                    Err(restore) => {
+                        error.context(format!("service uninstall recovery failed: {restore:#}"))
+                    }
+                });
+            }
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -663,7 +947,7 @@ pub(crate) fn clear_dns() -> Result<()> {
     #[cfg(windows)]
     return windows::clear_dns();
     #[cfg(target_os = "linux")]
-    Ok(())
+    return linux::clear_resolved();
 }
 
 #[cfg(test)]
@@ -745,5 +1029,32 @@ mod tests {
         restore_resolvers(dir, &original).unwrap();
         assert!(!dir.join("new.test").exists());
         assert_eq!(managed_resolvers(dir).unwrap(), original);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn permission_hint_and_sudo_config_are_explicit() {
+        assert!(permission_error(true, "service start").is_ok());
+        assert!(permission_error(false, "service start")
+            .unwrap_err()
+            .to_string()
+            .contains("sudo hyphactl service start"));
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root.toml");
+        let user = directory.path().join("original user's node.toml");
+        assert_eq!(
+            missing_root_config(root.clone(), Some(user.clone())).unwrap(),
+            root
+        );
+        fs::write(&user, "identity").unwrap();
+        let error = missing_root_config(root, Some(user.clone()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&crate::output::shell_quote(&user)));
+        assert!(sudo_user_config("invalid\0user").is_none());
     }
 }

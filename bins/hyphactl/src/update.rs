@@ -5,7 +5,7 @@ use std::process::Command;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Subcommand;
 use hypha_updater::{
-    check_for_update, cleanup_stale_backups, download_and_extract, InstallLayout,
+    check_for_update, cleanup_stale_backups, download_and_extract_with_progress, InstallLayout,
     InstallTransaction, UpdateConfig,
 };
 
@@ -26,10 +26,6 @@ pub(crate) enum UpdateCommands {
         /// Optional Bearer token for private release endpoints (or set HYPHA_UPDATE_TOKEN)
         #[arg(long)]
         token: Option<String>,
-
-        /// Emit machine-readable JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
 
     /// Download, verify (Ed25519 + SHA-256), atomically install, and restart the Hypha service
@@ -45,6 +41,10 @@ pub(crate) enum UpdateCommands {
         /// Replace binaries only without restarting the registered OS background service
         #[arg(long, default_value_t = false)]
         no_restart: bool,
+
+        /// Verify the manifest and report the planned update without downloading or installing
+        #[arg(long)]
+        dry_run: bool,
 
         /// Override the signed `update-manifest.json` URL
         #[arg(long)]
@@ -120,6 +120,8 @@ fn restart_registered_service(
     }
     if let Some(dns) = info.dns_listen {
         cmd.arg("--dns-listen").arg(dns.to_string());
+    } else {
+        cmd.arg("--no-dns");
     }
     let output = cmd
         .output()
@@ -138,16 +140,15 @@ pub(crate) async fn run(
     action: UpdateCommands,
     config_path: &Path,
     socket_path: Option<&Path>,
+    json: bool,
 ) -> Result<()> {
     match action {
         UpdateCommands::Check {
             manifest_url,
             pubkey,
             token,
-            json,
         } => {
             let layout = current_layout()?;
-            cleanup_layout_backups(&layout);
             let cfg = build_config(&layout, manifest_url, pubkey, token);
             let result = check_for_update(&cfg)?;
             if json {
@@ -156,6 +157,15 @@ pub(crate) async fn run(
                 println!("Current version : v{}", result.current_version);
                 println!("Latest version  : v{}", result.latest_version);
                 println!("Platform asset  : {}", result.asset_key);
+                println!("Published       : {}", result.published_at);
+                if let Some(asset) = &result.asset {
+                    println!(
+                        "Package         : {} ({:.1} MB)\nSHA-256         : {}",
+                        asset.filename,
+                        asset.size as f64 / 1_000_000.,
+                        asset.sha256
+                    );
+                }
                 if result.update_available {
                     println!("Status          : UPDATE AVAILABLE");
                     if let Some(notes) = &result.notes {
@@ -183,6 +193,7 @@ pub(crate) async fn run(
             yes,
             force,
             no_restart,
+            dry_run,
             manifest_url,
             pubkey,
             token,
@@ -192,6 +203,8 @@ pub(crate) async fn run(
                 yes,
                 force,
                 no_restart,
+                dry_run,
+                json,
                 manifest_url,
                 pubkey,
                 token,
@@ -199,6 +212,13 @@ pub(crate) async fn run(
                 socket_path,
             )
             .await;
+            if let Err(error) = &result {
+                if json {
+                    crate::output::print_json(
+                        &serde_json::json!({"status":"failed", "error":format!("{error:#}")}),
+                    )?;
+                }
+            }
             if let (Err(err), Some(path)) = (&result, &error_file) {
                 let _ = std::fs::write(path, format!("{err:#}"));
             }
@@ -212,6 +232,8 @@ async fn run_apply(
     yes: bool,
     force: bool,
     no_restart: bool,
+    dry_run: bool,
+    json: bool,
     manifest_url: Option<String>,
     pubkey: Option<String>,
     token: Option<String>,
@@ -223,7 +245,6 @@ async fn run_apply(
     if !force && is_unraid_ramfs_update(&layout, Path::new("/etc")) {
         bail!("Unraid stores /usr/local/bin in RAMFS. Update from Plugins → Check for Updates to keep the upgrade after reboot. Use --force to override.");
     }
-    cleanup_layout_backups(&layout);
     let cfg = build_config(&layout, manifest_url, pubkey, token);
     let check = check_for_update(&cfg)?;
 
@@ -234,10 +255,16 @@ async fn run_apply(
         check.latest_version
     );
     if !check.update_available && !force {
-        println!(
-            "Hypha v{} is already up to date (latest: v{}).",
-            check.current_version, check.latest_version
-        );
+        if json {
+            crate::output::print_json(
+                &serde_json::json!({"status":"up_to_date", "version":check.current_version}),
+            )?;
+        } else {
+            println!(
+                "Hypha v{} is already up to date (latest: v{}).",
+                check.current_version, check.latest_version
+            );
+        }
         return Ok(());
     }
 
@@ -249,7 +276,43 @@ async fn run_apply(
         )
     })?;
 
-    println!(
+    let observed = if no_restart {
+        Ok(None)
+    } else {
+        service::active_service_info()
+    };
+    if dry_run {
+        if json {
+            crate::output::print_json(
+                &serde_json::json!({"status":"dry_run", "current":check.current_version, "version":check.latest_version, "asset":asset, "restart_service":observed.as_ref().ok().and_then(|info| info.as_ref()).is_some_and(|service| service.running)}),
+            )?;
+        } else {
+            println!(
+                "Verified v{}: {} ({} bytes)\nSHA-256: {}\nInstall directory: {}",
+                check.latest_version,
+                asset.filename,
+                asset.size,
+                asset.sha256,
+                install_root(&layout)?.display()
+            );
+        }
+        return Ok(());
+    }
+    preflight(&layout)?;
+    if !no_restart
+        && observed
+            .as_ref()
+            .ok()
+            .and_then(|service| service.as_ref())
+            .is_some_and(|service| service.running)
+    {
+        service::require_admin("update apply").context("restarting the registered service requires administrator privileges; use --no-restart to replace binaries only")?;
+    }
+    cleanup_layout_backups(&layout);
+    let desktop_running = layout
+        .desktop_path()
+        .is_some_and(|path| desktop_running(&path));
+    eprintln!(
         "Verified signed release manifest: v{} -> v{} ({})",
         check.current_version, check.latest_version, asset.filename
     );
@@ -258,29 +321,65 @@ async fn run_apply(
         if !io::stdin().is_terminal() {
             bail!("refusing interactive update without --yes in non-interactive mode");
         }
-        print!("Proceed with downloading and installing v{}? [y/N]: ", check.latest_version);
-        io::stdout().flush()?;
+        eprint!(
+            "Proceed with downloading and installing v{}? [y/N]: ",
+            check.latest_version
+        );
+        io::stderr().flush()?;
         let mut answer = String::new();
         io::stdin().read_line(&mut answer)?;
         let normalized = answer.trim().to_ascii_lowercase();
         if normalized != "y" && normalized != "yes" {
-            println!("Update cancelled.");
+            if json {
+                crate::output::print_json(&serde_json::json!({"status":"cancelled"}))?;
+            } else {
+                println!("Update cancelled.");
+            }
             return Ok(());
         }
     }
 
     let work = tempfile::tempdir().context("failed creating temporary update staging directory")?;
-    println!(
+    eprintln!(
         "Downloading {} ({} bytes) and verifying SHA-256...",
         asset.filename, asset.size
     );
-    let extracted = download_and_extract(&asset, cfg.token.as_deref(), work.path())?;
-    println!("Archive checksum verified and extracted.");
+    let tty = io::stderr().is_terminal();
+    let mut progress = 0;
+    let extracted = download_and_extract_with_progress(
+        &asset,
+        cfg.token.as_deref(),
+        work.path(),
+        |done, total| {
+            if tty {
+                if let Some(total) = total.filter(|total| *total > 0) {
+                    let percent = (done.saturating_mul(100) / total).min(100);
+                    if percent != progress || done == total {
+                        progress = percent;
+                        let fill = (percent / 5) as usize;
+                        eprint!(
+                            "\r[{}{}] {percent:3}%  {:.1}/{:.1} MB",
+                            "=".repeat(fill),
+                            " ".repeat(20 - fill),
+                            done as f64 / 1_000_000.,
+                            total as f64 / 1_000_000.
+                        );
+                        let _ = io::stderr().flush();
+                    }
+                }
+            }
+        },
+    );
+    if tty {
+        eprintln!();
+    }
+    let extracted = extracted?;
+    eprintln!("Archive checksum verified and extracted.");
 
     let (active_service, restart_hint) = if no_restart {
         (None, Some("Service restart was skipped. Restart the running Hypha daemon manually to load the new version.".to_string()))
     } else {
-        match service::active_service_info() {
+        match observed {
             Ok(Some(info)) if info.running => (Some(info), None),
             Ok(_) if daemon_is_running(config_path, socket_path).await => (
                 None,
@@ -296,14 +395,14 @@ async fn run_apply(
 
     #[cfg(windows)]
     if active_service.is_some() {
-        println!("Stopping Hypha Windows service before replacing binaries...");
+        eprintln!("Stopping Hypha Windows service before replacing binaries...");
         if let Err(error) = service::stop_running_task_for_update() {
             resume_windows_after_failure(&active_service);
             return Err(error);
         }
     }
 
-    println!("Applying atomic binary swap...");
+    eprintln!("Applying atomic binary swap...");
     let tx = match InstallTransaction::apply(&layout, &extracted) {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -338,7 +437,7 @@ async fn run_apply(
     }
 
     if let Some(info) = &active_service {
-        println!("Refreshing and verifying Hypha system service...");
+        eprintln!("Refreshing and verifying Hypha system service...");
         if let Err(err) =
             restart_registered_service(&cli_bin, &hyphad_bin, info, config_path, socket_path)
         {
@@ -355,11 +454,71 @@ async fn run_apply(
     }
 
     tx.commit();
-    println!("Hypha successfully updated to v{}!", check.latest_version);
+    if json {
+        crate::output::print_json(
+            &serde_json::json!({"status":"updated", "version":check.latest_version, "desktop_restart_needed":desktop_running, "warning":restart_hint}),
+        )?;
+    } else {
+        println!("Hypha successfully updated to v{}!", check.latest_version);
+    }
     if let Some(hint) = restart_hint {
         eprintln!("Warning: {hint}");
     }
+    if desktop_running {
+        eprintln!("Restart the running Hypha desktop application to load the new version.");
+    }
     Ok(())
+}
+
+fn install_root(layout: &InstallLayout) -> Result<&Path> {
+    match layout {
+        InstallLayout::MacOsAppBundle { app_dir, .. } => {
+            app_dir.parent().context("app bundle has no parent")
+        }
+        InstallLayout::BinaryDir { dir, .. } => Ok(dir),
+    }
+}
+
+fn preflight(layout: &InstallLayout) -> Result<()> {
+    let root = install_root(layout)?;
+    tempfile::NamedTempFile::new_in(root).with_context(|| {
+        format!(
+            "cannot write to {}. Run hyphactl update apply with administrator privileges",
+            root.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn desktop_running(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let output = Command::new("ps")
+            .args(["-axww", "-o", "command="])
+            .output();
+        let executable = path.display().to_string();
+        output.is_ok_and(|output| {
+            String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                let line = line.trim_start();
+                line == executable
+                    || line
+                        .strip_prefix(executable.as_str())
+                        .is_some_and(|suffix| suffix.starts_with(' '))
+            })
+        })
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq Hypha.exe", "/FO", "CSV", "/NH"])
+            .output()
+            .is_ok_and(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .to_ascii_lowercase()
+                    .contains(r#""hypha.exe""#)
+            })
+    }
 }
 
 async fn daemon_is_running(config_path: &Path, socket_path: Option<&Path>) -> bool {
@@ -395,6 +554,25 @@ fn is_unraid_ramfs_update(layout: &InstallLayout, etc: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_probes_the_directory_without_leaving_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = InstallLayout::BinaryDir {
+            dir: temp.path().into(),
+            include_desktop: false,
+        };
+        assert!(preflight(&directory).is_ok());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        let missing = InstallLayout::BinaryDir {
+            dir: temp.path().join("missing"),
+            include_desktop: false,
+        };
+        assert!(preflight(&missing)
+            .unwrap_err()
+            .to_string()
+            .contains("administrator privileges"));
+    }
 
     #[test]
     fn detects_only_unraid_system_binary_updates() {

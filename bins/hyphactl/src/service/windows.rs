@@ -255,14 +255,15 @@ pub(super) fn resume_task_after_update_failure() -> Result<()> {
 }
 
 #[cfg(windows)]
-pub fn service_status() -> Result<()> {
-    let task = manager().observe()?;
-    println!(
-        "Hypha scheduled task: registered={}, enabled={}, running={}",
-        task.loaded,
-        task.enabled,
-        !task.instances.is_empty()
+pub(super) fn lifecycle(operation: &str) -> Result<()> {
+    let registration = manager().observe()?;
+    ensure!(
+        registration.definition.is_some(),
+        "Hypha service is not installed"
     );
+    task_request(
+        &serde_json::json!({"operation": operation, "expected": task_snapshot(&registration)}),
+    )?;
     Ok(())
 }
 

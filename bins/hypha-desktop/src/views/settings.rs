@@ -168,7 +168,7 @@ impl MainWindow {
                     update.current_version,
                     update
                         .last_checked_at
-                        .map(|time| format!(" · 上次检查 Unix {time}"))
+                        .map(|time| format!(" · 上次检查 {}", desktop::display_time(time)))
                         .unwrap_or_default()
                 ),
                 palette,

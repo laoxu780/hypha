@@ -90,6 +90,13 @@ if (($null -eq $before) -ne ($null -eq $expected) -or
         $before.enabled -ne $expected.enabled -or ($before.instances -join ',') -ne ($expected.instances -join ',')))) {
     throw 'Windows task changed before service operation'
 }
+if ($request.operation -in @('start', 'stop', 'restart')) {
+    if ($null -eq $previous) { throw 'Hypha task is not installed' }
+    if ($request.operation -ne 'stop' -and !$previous.Enabled) { throw 'Hypha task is disabled' }
+    if ($request.operation -ne 'start') { Stop-Task $previous }
+    if ($request.operation -ne 'stop' -and $previous.GetInstances(0).Count -eq 0) { $null = $previous.Run($null) }
+    exit 0
+}
 if ($request.operation -eq 'restore') {
     Restore-Task $request.old $previous
     exit 0

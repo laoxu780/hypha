@@ -53,6 +53,6 @@ snow = "0.10"
 tun-rs = { version = "2", features = ["async"] }
 socket2 = "0.6"
 getifaddrs = "0.6"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
 tempfile = "3"

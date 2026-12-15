@@ -155,8 +155,8 @@ impl Manager<'_> {
     }
 }
 
-impl ServiceManager for Manager<'_> {
-    fn observe(&self) -> Result<Registration> {
+impl Manager<'_> {
+    pub(super) fn observe_status(&self) -> Result<(Registration, Option<String>)> {
         let output = self.systemctl(&["show", NAME, "--all", "--property=LoadState,FragmentPath,DropInPaths,UnitFileState,ActiveState,MainPID,InvocationID,NeedDaemonReload"])?;
         let report = std::str::from_utf8(&output.stdout)?;
         let field = |key| {
@@ -191,12 +191,16 @@ impl ServiceManager for Manager<'_> {
             state => anyhow::bail!("systemd registration is uncertain (LoadState={state})"),
         };
         let pid = field("MainPID")?.parse::<u32>()?;
+        let active = field("ActiveState")?;
+        let transition = matches!(active, "activating" | "deactivating" | "reloading")
+            .then(|| active.to_owned());
         ensure!(
-            match field("ActiveState")? {
-                "active" => pid > 0,
-                "inactive" | "failed" => pid == 0,
-                _ => false,
-            },
+            transition.is_some()
+                || match active {
+                    "active" => pid > 0,
+                    "inactive" | "failed" => pid == 0,
+                    _ => false,
+                },
             "systemd service is transitioning; retry when it has settled"
         );
         let definition = raw
@@ -212,23 +216,37 @@ impl ServiceManager for Manager<'_> {
         let unique_instances = invocation.len() == 32
             && invocation.bytes().all(|byte| byte.is_ascii_hexdigit())
             && invocation.bytes().any(|byte| byte != b'0');
-        Ok(Registration {
-            definition,
-            loaded,
-            enabled,
-            reload_pending,
-            instances: (pid != 0)
-                .then(|| {
-                    if unique_instances {
-                        format!("{pid}:{invocation}")
-                    } else {
-                        pid.to_string()
-                    }
-                })
-                .into_iter()
-                .collect(),
-            unique_instances,
-        })
+        Ok((
+            Registration {
+                definition,
+                loaded,
+                enabled,
+                reload_pending,
+                instances: (pid != 0)
+                    .then(|| {
+                        if unique_instances {
+                            format!("{pid}:{invocation}")
+                        } else {
+                            pid.to_string()
+                        }
+                    })
+                    .into_iter()
+                    .collect(),
+                unique_instances,
+            },
+            transition,
+        ))
+    }
+}
+
+impl ServiceManager for Manager<'_> {
+    fn observe(&self) -> Result<Registration> {
+        let (registration, transition) = self.observe_status()?;
+        ensure!(
+            transition.is_none(),
+            "systemd service is transitioning; retry when it has settled"
+        );
+        Ok(registration)
     }
 
     fn replace(&self, _: &Registration, candidate: &Candidate) -> Result<()> {
@@ -270,20 +288,161 @@ impl ServiceManager for Manager<'_> {
     }
 }
 
-pub fn service_status() -> Result<()> {
-    let state = manager().observe()?;
-    println!(
-        "Hypha systemd unit: registered={}, enabled={}, running={}",
-        state.definition.is_some(),
-        state.enabled,
-        !state.instances.is_empty()
+pub(super) fn lifecycle(operation: &str) -> Result<()> {
+    let manager = manager();
+    let status = manager.observe()?;
+    ensure!(
+        status.loaded && status.definition.is_some() && !status.reload_pending,
+        "Hypha service is not installed or requires daemon-reload"
     );
+    manager.systemctl(&[operation, NAME])?;
     Ok(())
+}
+
+const RESOLVED_DROP_IN: &str = "/etc/systemd/resolved.conf.d/99-hypha.conf";
+const RESOLVED_MARKER: &str = "# Managed by Hypha Mesh VPN\n";
+
+fn set_resolved(
+    path: &Path,
+    contents: Option<&[u8]>,
+    mut reload: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let old = read_definition(path)?;
+    if old
+        .as_ref()
+        .is_some_and(|bytes| !bytes.starts_with(RESOLVED_MARKER.as_bytes()))
+    {
+        if contents.is_none() {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "resolver configuration {} belongs to another application",
+            path.display()
+        );
+    }
+    if old.as_deref() == contents {
+        return Ok(());
+    }
+    let write = |contents: Option<&[u8]>| -> Result<()> {
+        if let Some(contents) = contents {
+            fs::create_dir_all(path.parent().context("invalid resolved drop-in path")?)?;
+            write_definition(path, contents, 0o644)
+        } else {
+            fs::remove_file(path)?;
+            Ok(())
+        }
+    };
+    write(contents)?;
+    if let Err(error) = reload() {
+        write(old.as_deref()).context("failed restoring the previous systemd-resolved drop-in")?;
+        if let Err(recovery) = reload() {
+            return Err(error.context(format!(
+                "could not reload the restored resolver configuration: {recovery:#}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn resolved_active() -> Result<bool> {
+    let output = run_command(
+        Command::new("/usr/bin/systemctl").args(["is-active", "systemd-resolved.service"]),
+    )?;
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "active" => Ok(true),
+        "inactive" | "failed" | "unknown" | "deactivating" => Ok(false),
+        other => anyhow::bail!(
+            "could not inspect systemd-resolved ({other}): {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+fn reload_resolved() -> Result<()> {
+    if resolved_active()? {
+        manager().systemctl(&["restart", "systemd-resolved.service"])?;
+    }
+    Ok(())
+}
+
+fn resolved_contents(address: SocketAddr, domain: &str) -> Result<String> {
+    let domain = hypha_config::normalize_dns_domain(domain)?;
+    let address = if address.port() == 53 {
+        address.ip().to_string()
+    } else {
+        address.to_string()
+    };
+    Ok(format!(
+        "{RESOLVED_MARKER}[Resolve]\nDNS={address}\nDomains=~{domain}\n"
+    ))
+}
+
+pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
+    let Some(address) = params.dns_listen else {
+        return clear_resolved();
+    };
+    let domain = hypha_config::normalize_dns_domain(&params.dns_domain)?;
+    if resolved_active()? {
+        let contents = resolved_contents(address, &domain)?;
+        set_resolved(
+            Path::new(RESOLVED_DROP_IN),
+            Some(contents.as_bytes()),
+            reload_resolved,
+        )?;
+        eprintln!("MagicDNS: *.{domain} via {address} (systemd-resolved)");
+    } else {
+        eprintln!("MagicDNS listens on {address}. systemd-resolved is inactive. To use dnsmasq for split DNS, add `server=/{domain}/{}#{}` to /etc/dnsmasq.d/99-hypha.conf, then run `sudo systemctl restart dnsmasq` and point the host resolver at dnsmasq.", address.ip(), address.port());
+    }
+    Ok(())
+}
+
+pub(super) fn resolved_snapshot() -> Result<Option<Vec<u8>>> {
+    Ok(read_definition(Path::new(RESOLVED_DROP_IN))?
+        .filter(|bytes| bytes.starts_with(RESOLVED_MARKER.as_bytes())))
+}
+
+pub(super) fn restore_resolved(contents: Option<&[u8]>) -> Result<()> {
+    set_resolved(Path::new(RESOLVED_DROP_IN), contents, reload_resolved)
+}
+
+pub(super) fn clear_resolved() -> Result<()> {
+    restore_resolved(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_drop_in_reconciles_and_rolls_back_without_touching_host_dns() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resolved.conf.d/99-hypha.conf");
+        let previous = resolved_contents("100.64.0.1:53".parse().unwrap(), "hypha").unwrap();
+        assert_eq!(
+            previous,
+            "# Managed by Hypha Mesh VPN\n[Resolve]\nDNS=100.64.0.1\nDomains=~hypha\n"
+        );
+        set_resolved(&path, Some(previous.as_bytes()), || Ok(())).unwrap();
+        let next = resolved_contents("127.0.0.1:15353".parse().unwrap(), "mesh.lan").unwrap();
+        let mut attempts = 0;
+        assert!(set_resolved(&path, Some(next.as_bytes()), || {
+            attempts += 1;
+            if attempts == 1 {
+                anyhow::bail!("stub restart failed");
+            }
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(attempts, 2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), previous);
+        set_resolved(&path, None, || Ok(())).unwrap();
+        assert!(!path.exists());
+        fs::write(&path, b"user config").unwrap();
+        set_resolved(&path, None, || unreachable!()).unwrap();
+        assert!(set_resolved(&path, Some(next.as_bytes()), || unreachable!()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"user config");
+    }
 
     const SYSTEMCTL: &str = r#"#!/bin/sh
 set -eu

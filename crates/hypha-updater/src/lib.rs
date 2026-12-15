@@ -118,13 +118,23 @@ pub fn download_and_extract(
     token: Option<&str>,
     work_dir: &Path,
 ) -> Result<PathBuf> {
+    download_and_extract_with_progress(asset, token, work_dir, |_, _| {})
+}
+
+pub fn download_and_extract_with_progress(
+    asset: &ReleaseAsset,
+    token: Option<&str>,
+    work_dir: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf> {
     let archive_path = work_dir.join(&asset.filename);
-    http::download_and_verify(
+    http::download_with_progress(
         &asset.url,
         token,
         &archive_path,
         &asset.sha256,
         Some(asset.size),
+        progress,
     )?;
     let extract_dir = work_dir.join("extracted");
     archive::extract_archive(&archive_path, asset.format, &extract_dir)?;
