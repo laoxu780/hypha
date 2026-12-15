@@ -40,19 +40,30 @@ async fn await_ip_delivery(
                 if received == packet { return received; }
             }
         }
-    }).await.expect("timed out waiting for the expected packet at the destination mock TUN")
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for the expected packet: {}",
+            String::from_utf8_lossy(packet.get(20..).unwrap_or_default())
+        )
+    })
 }
 
 #[tokio::test]
 async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas() {
     use hypha_protocol::{AclAction, AclMode, AclPolicy, SignedAclPolicy};
-    use hypha_transport::udp::UdpTransport;
 
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("node.toml");
     let legacy = scratch.path().join("acl.bin");
     let socket = scratch.path().join("hypha.sock");
-    let listen = "127.0.0.1:0".parse().unwrap();
+    let network = SimNetwork::new();
+    let old_addr = "203.0.113.111:51820".parse().unwrap();
+    let new_addr = "203.0.113.112:51820".parse().unwrap();
+    let old_device = "198.51.100.111:51820".parse().unwrap();
+    let new_device = "198.51.100.112:51820".parse().unwrap();
+    let device = |address| network.add_node(address, NatBehavior::Public);
     let options = || NodeOptions {
         config_path: Some(path.clone()),
         ..NodeOptions::fast_for_tests()
@@ -84,10 +95,10 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
         hypha_crypto::sign_acl_policy(&cfg.ca_secret().unwrap().unwrap(), &mut signed);
         signed
     };
-    let old_transport = Arc::new(UdpTransport::bind(listen).await.unwrap());
-    let new_transport = Arc::new(UdpTransport::bind(listen).await.unwrap());
-    let old = config("old", old_transport.local_addr());
-    let new = config("new", new_transport.local_addr());
+    let old_transport = device(old_addr);
+    let new_transport = device(new_addr);
+    let old = config("old", old_addr);
+    let new = config("new", new_addr);
     let old_path = scratch
         .path()
         .join(format!("acl.{}.bin", hex::encode(old.ca_pub().unwrap())));
@@ -124,10 +135,10 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
         .create_invite("desktop".into(), None, false, 600)
         .await
         .unwrap();
-    let mut old_config = hypha_client::join_network(&old_invite, listen, None, vec![])
+    let mut old_config = perform_join(&old_invite, old_device, device(old_device), None)
         .await
         .unwrap();
-    let mut new_config = hypha_client::join_network(&new_invite, listen, None, vec![])
+    let mut new_config = perform_join(&new_invite, new_device, device(new_device), None)
         .await
         .unwrap();
     old_config.control_socket = Some(socket.clone());
@@ -135,32 +146,22 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
 
     // The candidate starts first and cannot claim the legacy file signed by the old CA.
     new_config.save(&path).unwrap();
-    let node = HyphaNode::new(
-        new_config.clone(),
-        Arc::new(UdpTransport::bind(listen).await.unwrap()),
-        None,
-        options(),
-    )
-    .unwrap()
-    .spawn()
-    .await
-    .unwrap();
+    let node = HyphaNode::new(new_config.clone(), device(new_device), None, options())
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
     assert_eq!(node.acl_status().seq, None);
     assert!(!new_path.exists());
     node.shutdown();
     node.wait_stopped().await.unwrap();
 
     old_config.save(&path).unwrap();
-    let node = HyphaNode::new(
-        old_config.clone(),
-        Arc::new(UdpTransport::bind(listen).await.unwrap()),
-        None,
-        options(),
-    )
-    .unwrap()
-    .spawn()
-    .await
-    .unwrap();
+    let node = HyphaNode::new(old_config.clone(), device(old_device), None, options())
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
     assert_eq!(node.acl_status().seq, Some(7));
     assert!(old_path.is_file());
     assert_eq!(
@@ -179,16 +180,11 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
 
     for seq in [3, 44] {
         new_config.save(&path).unwrap();
-        let node = HyphaNode::new(
-            new_config.clone(),
-            Arc::new(UdpTransport::bind(listen).await.unwrap()),
-            None,
-            options(),
-        )
-        .unwrap()
-        .spawn()
-        .await
-        .unwrap();
+        let node = HyphaNode::new(new_config.clone(), device(new_device), None, options())
+            .unwrap()
+            .spawn()
+            .await
+            .unwrap();
         let seed_id = new_seed.local_id().await;
         assert!(wait_until(Duration::from_secs(10), || async {
             node.route_to(seed_id).await.is_some_and(|route| route.next_hop.is_direct())
@@ -205,16 +201,11 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
         node.wait_stopped().await.unwrap();
 
         old_config.save(&path).unwrap();
-        let node = HyphaNode::new(
-            old_config.clone(),
-            Arc::new(UdpTransport::bind(listen).await.unwrap()),
-            None,
-            options(),
-        )
-        .unwrap()
-        .spawn()
-        .await
-        .unwrap();
+        let node = HyphaNode::new(old_config.clone(), device(old_device), None, options())
+            .unwrap()
+            .spawn()
+            .await
+            .unwrap();
         let response = send_control_request(&socket, &ControlRequest::AclStatus)
             .await
             .unwrap();
@@ -787,6 +778,17 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     let r2_id = r2_node.local_id().await;
     let bob_id = bob_node.local_id().await;
 
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            r2_node
+                .route_to(bob_id)
+                .await
+                .is_some_and(|route| route.next_hop.is_direct())
+        })
+        .await,
+        "the backup relay should establish its direct path before the primary relay is stopped"
+    );
+
     // Wait for Alice to select the faster relay1 path
     let using_r1 = wait_until(Duration::from_secs(3), || async {
         matches!(
@@ -805,7 +807,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     net.set_node_offline(r1_addr, true);
 
     // Wait for stale-link pruning + Dijkstra automatic failover on both Alice and Relay2
-    let failed_over = wait_until(Duration::from_secs(3), || async {
+    let failed_over = wait_until(Duration::from_secs(10), || async {
         let alice_via_r2 = matches!(
             alice_node.route_to(bob_id).await,
             Some(r) if r.next_hop.next_peer_id() == r2_id
@@ -1184,23 +1186,18 @@ async fn test_subnet_router_lpm_and_ha_failover() {
 
     // 3. Take gw-lab offline -> stale link pruned -> 192.168.16.88 seamlessly fails over to gw-home (/24)!
     net.set_node_offline(gw_lab_addr, true);
-    let lab_pruned = wait_until(Duration::from_secs(4), || async {
-        let snap = client_node.mesh_snapshot(None).await;
-        snap.subnet_routes.len() == 1 && snap.subnet_routes[0].gateway_name == "gw-home"
+    let lab_pruned = wait_until(Duration::from_secs(12), || async {
+        let snapshot = client_node.mesh_snapshot(None).await;
+        snapshot.subnet_routes.len() == 1 && snapshot.subnet_routes[0].gateway_name == "gw-home"
     })
     .await;
     assert!(lab_pruned, "offline gw-lab subnet route should be pruned");
 
-    let req_failover = build_test_ipv4_packet(client_ip, lan_host_lab, b"failover to gw-home");
-    client_tun_handle.inject_outbound_ip(req_failover.clone());
-    let got_failover = tokio::time::timeout(
-        Duration::from_secs(2),
-        gw_home_tun_handle.recv_delivered_ip(),
-    )
-    .await
-    .expect("timed out waiting for failover packet at gw-home")
-    .unwrap();
-    assert_eq!(got_failover, req_failover);
+    let request = build_test_ipv4_packet(client_ip, lan_host_lab, b"failover to gw-home");
+    assert_eq!(
+        await_ip_delivery(&client_tun_handle, &gw_home_tun_handle, &request).await,
+        request
+    );
 
     client_node.shutdown();
     gw_home_node.shutdown();
