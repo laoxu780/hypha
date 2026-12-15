@@ -1,6 +1,6 @@
 use gpui::{
     canvas, div, fill, point, prelude::*, px, size, Bounds, Canvas, Context, Div, PathBuilder,
-    Pixels, Point,
+    Pixels, Point, SharedString, TextAlign, TruncateFrom,
 };
 use gpui_component::input::Input;
 use hypha_protocol::{ControlRequest, ControlResponse, MeshSnapshot};
@@ -287,7 +287,7 @@ fn graph(
 ) -> Canvas<()> {
     canvas(
         move |bounds, _, _| geometry.set(Some(bounds)),
-        move |bounds, _, window, _| {
+        move |bounds, _, window, cx| {
             let count = mesh.nodes.len();
             let positions: std::collections::HashMap<_, _> = mesh
                 .nodes
@@ -324,7 +324,7 @@ fn graph(
                     );
                 }
             }
-            for node in mesh.nodes {
+            for node in &mesh.nodes {
                 let p = positions[&node.id];
                 let color = if node.is_exit_node {
                     gpui::rgb(0x8254ce).into()
@@ -338,7 +338,7 @@ fn graph(
                 } else {
                     PathBuilder::stroke(px(1.8)).dash_array(&[px(3.), px(3.)])
                 };
-                let radius = px(if node.id == mesh.view_id { 12. } else { 8. });
+                let radius = node_radius(node.id == mesh.view_id);
                 let vertices: Vec<_> = (0..20)
                     .map(|i| {
                         let theta = i as f32 * std::f32::consts::TAU / 20.;
@@ -350,6 +350,45 @@ fn graph(
                     window.paint_path(path, color);
                 }
             }
+            let font_size = px(13.);
+            let line_height = px(18.);
+            let padding = px(4.);
+            let max_width = (bounds.size.width - padding * 4.).min(px(160.));
+            if max_width > px(0.) {
+                let mut style = window.text_style();
+                style.color = palette.text;
+                let mut wrapper = cx.text_system().line_wrapper(style.font(), font_size);
+                for node in &mesh.nodes {
+                    let p = positions[&node.id];
+                    let name: SharedString = node.name.replace(['\r', '\n'], " ").into();
+                    let runs = [style.to_run(name.len())];
+                    let (name, runs) =
+                        wrapper.truncate_line(name, max_width, "…", &runs, TruncateFrom::End);
+                    let line = window.text_system().shape_line(name, font_size, &runs, None);
+                    let radius = node_radius(node.id == mesh.view_id);
+                    let label_width = line.width + padding * 2.;
+                    let left = (p.x - label_width / 2.)
+                        .max(bounds.left() + padding)
+                        .min(bounds.right() - label_width - padding);
+                    let top = if p.y < bounds.center().y {
+                        p.y - radius - padding - line_height
+                    } else {
+                        p.y + radius + padding
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(point(left, top), size(label_width, line_height)),
+                        palette.surface,
+                    ));
+                    let _ = line.paint(
+                        point(left + padding, top),
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
             if count == 0 {
                 window.paint_quad(fill(
                     Bounds::new(bounds.center(), size(px(2.), px(2.))),
@@ -359,4 +398,8 @@ fn graph(
         },
     )
     .size_full()
+}
+
+fn node_radius(selected: bool) -> Pixels {
+    px(if selected { 12. } else { 8. })
 }
