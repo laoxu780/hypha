@@ -3,6 +3,8 @@ name: Package Hypha
 on:
   workflow_dispatch:
   push:
+    branches:
+      - ux-optimization
     tags:
       - 'v*'
 
