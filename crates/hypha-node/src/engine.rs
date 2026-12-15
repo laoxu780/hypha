@@ -80,10 +80,10 @@ impl NodeOptions {
     /// Fast tick intervals tailored for deterministic in-memory multi-node tests.
     pub fn fast_for_tests() -> Self {
         Self {
-            gossip_interval: Duration::from_millis(80),
-            ping_interval: Duration::from_millis(60),
-            stale_link_timeout: Duration::from_millis(350),
-            punch_cooldown: Duration::from_millis(120),
+            gossip_interval: Duration::from_millis(150),
+            ping_interval: Duration::from_millis(100),
+            stale_link_timeout: Duration::from_secs(2),
+            punch_cooldown: Duration::from_millis(250),
             enable_stun: false,
             discover_local_interfaces: false,
             dns_listen: None,
