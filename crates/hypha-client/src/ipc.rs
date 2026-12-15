@@ -22,13 +22,13 @@ pub async fn wait_for_daemon(socket_path: &Path, timeout: Duration) -> Result<Co
     .await
     .with_context(|| {
         format!(
-            "daemon did not become ready at {}; check `hypha service status` and the daemon log",
+            "daemon did not become ready at {}; check `hyphactl service status` and the daemon log",
             socket_path.display()
         )
     })
 }
 
-/// Sends a single control command to a running `hypha up` daemon.
+/// Sends a single control command to a running `hyphactl up` daemon.
 /// Uses a Unix domain socket on Unix/macOS and a named pipe on Windows.
 pub async fn send_control_request(
     socket_path: &Path,
@@ -55,7 +55,7 @@ async fn request(socket_path: &Path, req: &ControlRequest) -> Result<ControlResp
         .await
         .with_context(|| {
             format!(
-                "failed to connect to hypha daemon at {} (is `hypha up` running?)",
+                "could not connect to the Hypha daemon at {}; run `hyphactl service status` and verify --config/--socket if sudo uses a different configuration directory",
                 socket_path.display()
             )
         })?;
@@ -64,7 +64,7 @@ async fn request(socket_path: &Path, req: &ControlRequest) -> Result<ControlResp
     {
         match open_control_pipe(socket_path).await {
             Ok(stream) => return exchange(stream, req).await,
-            Err(error) => return Err(error).context("could not open the Hypha named pipe; upgrade older loopback IPC services with `hypha service install`"),
+            Err(error) => return Err(error).context("could not open the Hypha named pipe; run `hyphactl service status` and verify the config and socket paths used by the service"),
         }
     }
     #[cfg(unix)]

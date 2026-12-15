@@ -1,0 +1,48 @@
+[package]
+name = "hypha-desktop"
+version = "0.2.0"
+edition = "2021"
+description = "Lightweight cross-platform native system tray / menu bar client for Hypha Mesh VPN"
+
+[build-dependencies]
+embed-resource = "3"
+
+[[bin]]
+name = "hypha"
+path = "src/main.rs"
+
+[dependencies]
+hypha-protocol = { path = "../../crates/hypha-protocol" }
+hypha-config = { path = "../../crates/hypha-config" }
+hypha-client = { path = "../../crates/hypha-client" }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+hypha-crypto = { path = "../../crates/hypha-crypto" }
+hypha-router = { path = "../../crates/hypha-router" }
+hypha-updater = { path = "../../crates/hypha-updater" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+async-channel = "2.5"
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "x11", "wayland"] }
+gpui-component = "=1.0.0"
+qrcode = { version = "0.14", default-features = false }
+tray-icon = { version = "=0.19.3", default-features = false }
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow"] }
+raw-window-handle = "0.6"

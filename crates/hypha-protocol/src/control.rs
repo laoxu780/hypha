@@ -29,6 +29,9 @@ pub enum ControlRequest {
     SetAdvertiseRoutes {
         routes: Vec<String>,
     },
+    SetAdvertiseExitNode {
+        enabled: bool,
+    },
     SetExitNode {
         target: Option<String>,
     },
@@ -36,6 +39,10 @@ pub enum ControlRequest {
         policy_b64: String,
     },
     AclStatus,
+    ApplyCrl {
+        crl_b64: String,
+    },
+    CrlStatus,
     MeshSnapshot {
         from: Option<String>,
     },
@@ -156,6 +163,8 @@ pub enum ControlResponse {
         #[serde(default)]
         advertised_routes: Vec<String>,
         #[serde(default)]
+        advertise_exit_node: bool,
+        #[serde(default)]
         subnet_routes: Vec<SubnetRouteStatusInfo>,
         #[serde(default)]
         api_addr: Option<SocketAddr>,
@@ -190,6 +199,10 @@ pub enum ControlResponse {
         denied_packets: u64,
         spoof_dropped: u64,
         conntrack_entries: usize,
+    },
+    CrlStatus {
+        seq: u64,
+        revoked_ids: Vec<String>,
     },
     Ok {
         message: String,

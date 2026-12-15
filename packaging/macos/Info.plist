@@ -9,11 +9,13 @@
     <key>CFBundleIdentifier</key>
     <string>io.hypha.tray</string>
     <key>CFBundleVersion</key>
-    <string>0.1.1</string>
+    <string>0.2.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.1</string>
+    <string>0.2.0</string>
     <key>CFBundleExecutable</key>
-    <string>hypha-tray</string>
+    <string>Hypha</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSUIElement</key>

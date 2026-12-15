@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hypha
+Comment=Hypha Mesh VPN
+Comment[zh_CN]=Hypha 网状虚拟专用网络
+Exec=hypha --open
+Icon=hypha
+Terminal=false
+Categories=Network;

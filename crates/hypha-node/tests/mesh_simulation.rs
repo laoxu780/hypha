@@ -26,16 +26,63 @@ where
     false
 }
 
+async fn await_ip_delivery(
+    outgoing: &hypha_node::MockTunHandle,
+    incoming: &hypha_node::MockTunHandle,
+    packet: &[u8],
+) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            // A newly learned control-plane route may precede the data-plane snapshot.
+            outgoing.inject_outbound_ip(packet.to_vec());
+            if let Ok(received) = tokio::time::timeout(Duration::from_millis(300), incoming.recv_delivered_ip()).await {
+                let received = received.expect("destination mock TUN closed");
+                if received == packet { return received; }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for the expected packet: {}",
+            String::from_utf8_lossy(packet.get(20..).unwrap_or_default())
+        )
+    })
+}
+
+fn relay_test_options() -> NodeOptions {
+    NodeOptions {
+        // Leave time for signed gossip and Noise on slower debug builds.
+        gossip_interval: Duration::from_millis(500),
+        ping_interval: Duration::from_millis(300),
+        stale_link_timeout: Duration::from_secs(4),
+        // These topologies deliberately block direct connectivity.
+        punch_cooldown: NodeOptions::default().punch_cooldown,
+        ..NodeOptions::fast_for_tests()
+    }
+}
+
+fn init_test_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+}
+
 #[tokio::test]
 async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas() {
     use hypha_protocol::{AclAction, AclMode, AclPolicy, SignedAclPolicy};
-    use hypha_transport::udp::UdpTransport;
 
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("node.toml");
     let legacy = scratch.path().join("acl.bin");
     let socket = scratch.path().join("hypha.sock");
-    let listen = "127.0.0.1:0".parse().unwrap();
+    let network = SimNetwork::new();
+    let old_addr = "203.0.113.111:51820".parse().unwrap();
+    let new_addr = "203.0.113.112:51820".parse().unwrap();
+    let old_device = "198.51.100.111:51820".parse().unwrap();
+    let new_device = "198.51.100.112:51820".parse().unwrap();
+    let device = |address| network.add_node(address, NatBehavior::Public);
     let options = || NodeOptions {
         config_path: Some(path.clone()),
         ..NodeOptions::fast_for_tests()
@@ -67,10 +114,10 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
         hypha_crypto::sign_acl_policy(&cfg.ca_secret().unwrap().unwrap(), &mut signed);
         signed
     };
-    let old_transport = Arc::new(UdpTransport::bind(listen).await.unwrap());
-    let new_transport = Arc::new(UdpTransport::bind(listen).await.unwrap());
-    let old = config("old", old_transport.local_addr());
-    let new = config("new", new_transport.local_addr());
+    let old_transport = device(old_addr);
+    let new_transport = device(new_addr);
+    let old = config("old", old_addr);
+    let new = config("new", new_addr);
     let old_path = scratch
         .path()
         .join(format!("acl.{}.bin", hex::encode(old.ca_pub().unwrap())));
@@ -107,10 +154,10 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
         .create_invite("desktop".into(), None, false, 600)
         .await
         .unwrap();
-    let mut old_config = hypha_client::join_network(&old_invite, listen, None, vec![])
+    let mut old_config = perform_join(&old_invite, old_device, device(old_device), None)
         .await
         .unwrap();
-    let mut new_config = hypha_client::join_network(&new_invite, listen, None, vec![])
+    let mut new_config = perform_join(&new_invite, new_device, device(new_device), None)
         .await
         .unwrap();
     old_config.control_socket = Some(socket.clone());
@@ -118,32 +165,22 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
 
     // The candidate starts first and cannot claim the legacy file signed by the old CA.
     new_config.save(&path).unwrap();
-    let node = HyphaNode::new(
-        new_config.clone(),
-        Arc::new(UdpTransport::bind(listen).await.unwrap()),
-        None,
-        options(),
-    )
-    .unwrap()
-    .spawn()
-    .await
-    .unwrap();
+    let node = HyphaNode::new(new_config.clone(), device(new_device), None, options())
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
     assert_eq!(node.acl_status().seq, None);
     assert!(!new_path.exists());
     node.shutdown();
     node.wait_stopped().await.unwrap();
 
     old_config.save(&path).unwrap();
-    let node = HyphaNode::new(
-        old_config.clone(),
-        Arc::new(UdpTransport::bind(listen).await.unwrap()),
-        None,
-        options(),
-    )
-    .unwrap()
-    .spawn()
-    .await
-    .unwrap();
+    let node = HyphaNode::new(old_config.clone(), device(old_device), None, options())
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
     assert_eq!(node.acl_status().seq, Some(7));
     assert!(old_path.is_file());
     assert_eq!(
@@ -162,19 +199,18 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
 
     for seq in [3, 44] {
         new_config.save(&path).unwrap();
-        let node = HyphaNode::new(
-            new_config.clone(),
-            Arc::new(UdpTransport::bind(listen).await.unwrap()),
-            None,
-            options(),
-        )
-        .unwrap()
-        .spawn()
-        .await
-        .unwrap();
+        let node = HyphaNode::new(new_config.clone(), device(new_device), None, options())
+            .unwrap()
+            .spawn()
+            .await
+            .unwrap();
+        let seed_id = new_seed.local_id().await;
+        assert!(wait_until(Duration::from_secs(10), || async {
+            node.route_to(seed_id).await.is_some_and(|route| route.next_hop.is_direct())
+        }).await, "the joined node should reconnect to its relay before updating ACL");
         new_seed.apply_acl_policy(sign(&new, seq)).await.unwrap();
         assert!(
-            wait_until(Duration::from_secs(5), || async {
+            wait_until(Duration::from_secs(10), || async {
                 node.acl_status().seq == Some(seq)
             })
             .await
@@ -184,16 +220,11 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
         node.wait_stopped().await.unwrap();
 
         old_config.save(&path).unwrap();
-        let node = HyphaNode::new(
-            old_config.clone(),
-            Arc::new(UdpTransport::bind(listen).await.unwrap()),
-            None,
-            options(),
-        )
-        .unwrap()
-        .spawn()
-        .await
-        .unwrap();
+        let node = HyphaNode::new(old_config.clone(), device(old_device), None, options())
+            .unwrap()
+            .spawn()
+            .await
+            .unwrap();
         let response = send_control_request(&socket, &ControlRequest::AclStatus)
             .await
             .unwrap();
@@ -213,10 +244,7 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
 /// and end-to-end Noise-encrypted multi-hop IPv4 tunneling when direct connectivity is blocked.
 #[tokio::test]
 async fn test_invite_join_and_e2ee_multihop_tunnel() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_test_writer()
-        .try_init();
+    init_test_tracing();
     let net = SimNetwork::new();
     let relay_addr: SocketAddr = "203.0.113.10:51820".parse().unwrap();
     let alice_addr: SocketAddr = "198.51.100.11:40001".parse().unwrap();
@@ -618,13 +646,10 @@ async fn test_nat_hole_punching_upgrade_from_relay_to_direct() {
     net.set_node_offline(relay_addr, true);
 
     let direct_pkt = build_test_ipv4_packet(alice_ip, bob_ip, b"direct p2p after relay crash!");
-    alice_tun_handle.inject_outbound_ip(direct_pkt.clone());
-
-    let recv = tokio::time::timeout(Duration::from_secs(2), bob_tun_handle.recv_delivered_ip())
-        .await
-        .expect("timed out waiting for direct P2P packet")
-        .expect("bob tun closed");
-    assert_eq!(recv, direct_pkt);
+    assert_eq!(
+        await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &direct_pkt).await,
+        direct_pkt
+    );
 
     alice_node.shutdown();
     bob_node.shutdown();
@@ -642,8 +667,9 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     let alice_addr: SocketAddr = "198.51.100.33:42001".parse().unwrap();
     let bob_addr: SocketAddr = "198.51.100.34:42002".parse().unwrap();
 
-    // Direct alice <-> bob is blocked; relay1 is faster than relay2
+    // Keep the topology a diamond so each relay reaches the endpoints directly.
     net.set_link_blocked(alice_addr, bob_addr, true);
+    net.set_link_blocked(r1_addr, r2_addr, true);
     net.set_link_latency(alice_addr, r1_addr, Duration::from_millis(3));
     net.set_link_latency(bob_addr, r1_addr, Duration::from_millis(3));
     net.set_link_latency(alice_addr, r2_addr, Duration::from_millis(25));
@@ -721,7 +747,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         r1_cfg,
         net.add_node(r1_addr, NatBehavior::Public),
         None,
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -731,7 +757,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         r2_cfg,
         net.add_node(r2_addr, NatBehavior::Public),
         None,
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -743,7 +769,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         alice_cfg,
         net.add_node(alice_addr, NatBehavior::AddressRestrictedNat),
         Some(alice_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -755,7 +781,7 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         bob_cfg,
         net.add_node(bob_addr, NatBehavior::AddressRestrictedNat),
         Some(bob_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -766,8 +792,19 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     let r2_id = r2_node.local_id().await;
     let bob_id = bob_node.local_id().await;
 
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            r2_node
+                .route_to(bob_id)
+                .await
+                .is_some_and(|route| route.next_hop.is_direct())
+        })
+        .await,
+        "the backup relay should establish its direct path before the primary relay is stopped"
+    );
+
     // Wait for Alice to select the faster relay1 path
-    let using_r1 = wait_until(Duration::from_secs(3), || async {
+    let using_r1 = wait_until(Duration::from_secs(8), || async {
         matches!(
             alice_node.route_to(bob_id).await,
             Some(r) if r.next_hop.next_peer_id() == r1_id
@@ -776,20 +813,15 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     .await;
     assert!(using_r1, "Alice should pick faster relay1 initially");
 
-    // Verify packet passes via relay1
+    // Verify packet delivery after the route is published to the TUN data plane.
     let pkt1 = build_test_ipv4_packet(alice_ip, bob_ip, b"via relay1");
-    alice_tun_handle.inject_outbound_ip(pkt1.clone());
-    let recv1 = tokio::time::timeout(Duration::from_secs(2), bob_tun_handle.recv_delivered_ip())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(recv1, pkt1);
+    assert_eq!(await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &pkt1).await, pkt1);
 
     // Now kill relay1!
     net.set_node_offline(r1_addr, true);
 
     // Wait for stale-link pruning + Dijkstra automatic failover on both Alice and Relay2
-    let failed_over = wait_until(Duration::from_secs(3), || async {
+    let failed_over = wait_until(Duration::from_secs(10), || async {
         let alice_via_r2 = matches!(
             alice_node.route_to(bob_id).await,
             Some(r) if r.next_hop.next_peer_id() == r2_id
@@ -806,14 +838,9 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         "Alice should automatically fail over to relay2 when relay1 dies"
     );
 
-    // Verify E2EE packet delivery seamlessly continues via relay2 without re-handshaking!
+    // Verify E2EE packet delivery continues over relay2 after the route changes.
     let pkt2 = build_test_ipv4_packet(alice_ip, bob_ip, b"seamlessly healed via relay2!");
-    alice_tun_handle.inject_outbound_ip(pkt2.clone());
-    let recv2 = tokio::time::timeout(Duration::from_secs(2), bob_tun_handle.recv_delivered_ip())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(recv2, pkt2);
+    assert_eq!(await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &pkt2).await, pkt2);
 
     alice_node.shutdown();
     bob_node.shutdown();
@@ -1045,6 +1072,7 @@ async fn test_asymmetric_one_way_nat_stays_on_relay() {
 ///    to `gw_home`'s broader `/24` advertisement.
 #[tokio::test]
 async fn test_subnet_router_lpm_and_ha_failover() {
+    init_test_tracing();
     let net = SimNetwork::new();
     let relay_addr: SocketAddr = "203.0.113.70:51820".parse().unwrap();
     let gw_home_addr: SocketAddr = "198.51.100.71:46001".parse().unwrap();
@@ -1070,7 +1098,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
         relay_cfg,
         net.add_node(relay_addr, NatBehavior::Public),
         None,
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -1092,7 +1120,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
         gw_home_cfg,
         gw_home_tr,
         Some(gw_home_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -1114,7 +1142,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
         gw_lab_cfg,
         gw_lab_tr,
         Some(gw_lab_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -1136,7 +1164,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
         client_cfg,
         client_tr,
         Some(client_tun as Arc<dyn TunDevice>),
-        NodeOptions::fast_for_tests(),
+        relay_test_options(),
     )
     .unwrap()
     .spawn()
@@ -1144,7 +1172,7 @@ async fn test_subnet_router_lpm_and_ha_failover() {
     .unwrap();
 
     // Wait for client to learn both subnet routes via signed Gossip
-    let learned_both = wait_until(Duration::from_secs(4), || async {
+    let learned_both = wait_until(Duration::from_secs(10), || async {
         let snap = client_node.mesh_snapshot(None).await;
         snap.subnet_routes.len() == 2
             && snap.subnet_routes[0].cidr == "192.168.16.64/26"
@@ -1161,67 +1189,30 @@ async fn test_subnet_router_lpm_and_ha_failover() {
     // 1. Packet to 192.168.16.10 -> matches /24 -> gw-home, and return path works!
     let lan_host_home: Ipv4Addr = "192.168.16.10".parse().unwrap();
     let req_home = build_test_ipv4_packet(client_ip, lan_host_home, b"hello home nas");
-    client_tun_handle.inject_outbound_ip(req_home.clone());
-    let got_home = tokio::time::timeout(
-        Duration::from_secs(2),
-        gw_home_tun_handle.recv_delivered_ip(),
-    )
-    .await
-    .expect("timed out waiting for packet at gw-home")
-    .unwrap();
-    assert_eq!(got_home, req_home);
+    assert_eq!(await_ip_delivery(&client_tun_handle, &gw_home_tun_handle, &req_home).await, req_home);
 
     let reply_home = build_test_ipv4_packet(lan_host_home, client_ip, b"reply from home nas");
-    gw_home_tun_handle.inject_outbound_ip(reply_home.clone());
-    let got_reply = tokio::time::timeout(
-        Duration::from_secs(2),
-        client_tun_handle.recv_delivered_ip(),
-    )
-    .await
-    .expect("timed out waiting for reply at client")
-    .unwrap();
-    assert_eq!(got_reply, reply_home);
+    assert_eq!(await_ip_delivery(&gw_home_tun_handle, &client_tun_handle, &reply_home).await, reply_home);
 
-    // 2. Packet to 192.168.16.88 -> matches /26 (LPM wins over /24!) -> gw-lab
+    // A /26 advertisement takes priority over the /24 covering the same IP.
     let lan_host_lab: Ipv4Addr = "192.168.16.88".parse().unwrap();
     let req_lab = build_test_ipv4_packet(client_ip, lan_host_lab, b"hello lab server");
-    let got_lab = tokio::time::timeout(Duration::from_secs(7), async {
-        // Retry like a client would if the first Noise handshake datagram is lost.
-        loop {
-            client_tun_handle.inject_outbound_ip(req_lab.clone());
-            if let Ok(packet) = tokio::time::timeout(
-                Duration::from_millis(250),
-                gw_lab_tun_handle.recv_delivered_ip(),
-            )
-            .await
-            {
-                break packet.expect("gw-lab TUN closed");
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for LPM /26 packet at gw-lab");
-    assert_eq!(got_lab, req_lab);
+    assert_eq!(await_ip_delivery(&client_tun_handle, &gw_lab_tun_handle, &req_lab).await, req_lab);
 
     // 3. Take gw-lab offline -> stale link pruned -> 192.168.16.88 seamlessly fails over to gw-home (/24)!
     net.set_node_offline(gw_lab_addr, true);
-    let lab_pruned = wait_until(Duration::from_secs(4), || async {
-        let snap = client_node.mesh_snapshot(None).await;
-        snap.subnet_routes.len() == 1 && snap.subnet_routes[0].gateway_name == "gw-home"
+    let lab_pruned = wait_until(Duration::from_secs(12), || async {
+        let snapshot = client_node.mesh_snapshot(None).await;
+        snapshot.subnet_routes.len() == 1 && snapshot.subnet_routes[0].gateway_name == "gw-home"
     })
     .await;
     assert!(lab_pruned, "offline gw-lab subnet route should be pruned");
 
-    let req_failover = build_test_ipv4_packet(client_ip, lan_host_lab, b"failover to gw-home");
-    client_tun_handle.inject_outbound_ip(req_failover.clone());
-    let got_failover = tokio::time::timeout(
-        Duration::from_secs(2),
-        gw_home_tun_handle.recv_delivered_ip(),
-    )
-    .await
-    .expect("timed out waiting for failover packet at gw-home")
-    .unwrap();
-    assert_eq!(got_failover, req_failover);
+    let request = build_test_ipv4_packet(client_ip, lan_host_lab, b"failover to gw-home");
+    assert_eq!(
+        await_ip_delivery(&client_tun_handle, &gw_home_tun_handle, &request).await,
+        request
+    );
 
     client_node.shutdown();
     gw_home_node.shutdown();

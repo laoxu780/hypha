@@ -1,0 +1,696 @@
+use std::future::Future;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result};
+use gpui::{prelude::*, AnyWindowHandle, App, Context};
+use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState};
+use tray_icon::{menu::MenuEvent, TrayIconEvent};
+
+use crate::desktop::{self, Paths, Preferences, SetupInput, State, UpdateState};
+use crate::platform;
+use crate::tray::{Tray, TrayAction};
+use crate::views::{self, Page, WindowKind};
+
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+    pub error: bool,
+}
+
+pub enum TrayEvent {
+    #[cfg(not(target_os = "linux"))]
+    Menu(MenuEvent),
+    Open,
+    #[cfg(target_os = "linux")]
+    Action(TrayAction),
+}
+
+#[cfg(target_os = "linux")]
+struct TrayRefresh {
+    state: State,
+    preferences: Preferences,
+    busy: bool,
+    update: UpdateState,
+}
+
+pub struct AppState {
+    pub paths: Paths,
+    pub preferences: Preferences,
+    pub state: State,
+    pub update: UpdateState,
+    pub autostart: bool,
+    pub toast: Option<Toast>,
+    pub setup_progress: Option<u8>,
+    pub setup_result: Option<desktop::Status>,
+    pub setup_error: Option<String>,
+    pub did_install_service: bool,
+    pub busy: bool,
+    pub main: Option<AnyWindowHandle>,
+    pub setup: Option<AnyWindowHandle>,
+    pub main_opening: bool,
+    pub setup_opening: bool,
+    pub page: Page,
+    pub invite: bool,
+    pub settings_logs: bool,
+    runtime: tokio::runtime::Runtime,
+    #[cfg(not(target_os = "linux"))]
+    tray: Option<Tray>,
+    #[cfg(target_os = "linux")]
+    tray: async_channel::Sender<TrayRefresh>,
+    toast_id: u64,
+    generation: u64,
+    dns_probe: Option<(Option<std::net::SocketAddr>, u32, Instant, Option<String>)>,
+    next_update: Instant,
+}
+
+pub fn start(cx: &mut App, paths: Paths, runtime: tokio::runtime::Runtime, show: bool) {
+    let (send, events) = async_channel::unbounded();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let menu = send.clone();
+        MenuEvent::set_event_handler(Some(move |event| {
+            let _ = menu.try_send(TrayEvent::Menu(event));
+        }));
+    }
+    let icon_events = send.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if matches!(
+            event,
+            TrayIconEvent::DoubleClick {
+                button: tray_icon::MouseButton::Left,
+                ..
+            }
+        ) || (cfg!(target_os = "macos")
+            && matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                }
+            ))
+        {
+            let _ = icon_events.try_send(TrayEvent::Open);
+        }
+    }));
+
+    #[cfg(not(target_os = "linux"))]
+    let tray = Tray::new()
+        .map_err(|error| eprintln!("Hypha tray: {error:#}"))
+        .ok();
+    #[cfg(target_os = "linux")]
+    let tray = {
+        let (refresh, receiver) = async_channel::bounded::<TrayRefresh>(1);
+        std::thread::spawn(move || {
+            if let Err(error) = gtk::init() {
+                eprintln!("Hypha tray: {error:#}");
+                let _ = send.try_send(TrayEvent::Open);
+                return;
+            }
+            let mut tray = match Tray::new() {
+                Ok(tray) => tray,
+                Err(error) => {
+                    eprintln!("Hypha tray: {error:#}");
+                    let _ = send.try_send(TrayEvent::Open);
+                    return;
+                }
+            };
+            gtk::glib::timeout_add_local(Duration::from_millis(60), move || {
+                while let Ok(update) = receiver.try_recv() {
+                    tray.update(
+                        &update.state,
+                        &update.preferences,
+                        update.busy,
+                        &update.update,
+                    );
+                }
+                while let Ok(event) = MenuEvent::receiver().try_recv() {
+                    if let Some(action) = tray.action(&event.id) {
+                        let _ = send.try_send(TrayEvent::Action(action));
+                    }
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+            gtk::main();
+        });
+        refresh
+    };
+
+    let state = cx.new(|_| AppState::new(paths, runtime, tray, platform::is_autostart_enabled()));
+    let window_state = state.clone();
+    cx.on_window_closed(move |cx, id| {
+        window_state.update(cx, |state, cx| {
+            if state.main.is_some_and(|window| window.window_id() == id) {
+                state.main = None;
+                state.invite = false;
+            }
+            if state.setup.is_some_and(|window| window.window_id() == id) {
+                state.setup = None;
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+    let actions = state.clone();
+    cx.spawn(async move |cx| {
+        while let Ok(event) = events.recv().await {
+            actions.update(cx, |state, cx| state.tray_event(event, cx));
+        }
+    })
+    .detach();
+    #[cfg(not(target_os = "linux"))]
+    let show = show || state.read(cx).tray.is_none();
+    state.update(cx, |state, cx| state.poll_loop(show, cx));
+}
+
+fn poll_interval(visible: bool) -> Duration {
+    Duration::from_secs(if visible { 2 } else { 5 })
+}
+
+impl AppState {
+    fn new(
+        paths: Paths,
+        runtime: tokio::runtime::Runtime,
+        #[cfg(not(target_os = "linux"))] tray: Option<Tray>,
+        #[cfg(target_os = "linux")] tray: async_channel::Sender<TrayRefresh>,
+        autostart: bool,
+    ) -> Self {
+        Self {
+            preferences: Preferences::load(&paths),
+            paths,
+            runtime,
+            tray,
+            state: State {
+                initial: true,
+                ..Default::default()
+            },
+            update: UpdateState::default(),
+            autostart,
+            toast: None,
+            setup_progress: None,
+            setup_result: None,
+            setup_error: None,
+            did_install_service: false,
+            busy: false,
+            main: None,
+            setup: None,
+            main_opening: false,
+            setup_opening: false,
+            page: Page::Devices,
+            invite: false,
+            settings_logs: false,
+            generation: 0,
+            toast_id: 0,
+            dns_probe: None,
+            next_update: Instant::now(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_tests(paths: Paths) -> Self {
+        Self::new(
+            paths,
+            tokio::runtime::Runtime::new().unwrap(),
+            #[cfg(not(target_os = "linux"))]
+            None,
+            #[cfg(target_os = "linux")]
+            async_channel::bounded(1).0,
+            false,
+        )
+    }
+
+    fn tray_event(&mut self, event: TrayEvent, cx: &mut Context<Self>) {
+        let action = match event {
+            #[cfg(not(target_os = "linux"))]
+            TrayEvent::Menu(event) => self.tray.as_ref().and_then(|tray| tray.action(&event.id)),
+            TrayEvent::Open => Some(TrayAction::Open),
+            #[cfg(target_os = "linux")]
+            TrayEvent::Action(action) => Some(action),
+        };
+        match action {
+            Some(TrayAction::Open) => views::open(cx, WindowKind::Main),
+            Some(TrayAction::Repair) => {
+                self.page = Page::Settings;
+                views::open(cx, WindowKind::Main);
+            }
+            Some(TrayAction::Setup) => views::open(cx, WindowKind::Setup { switching: false }),
+            Some(TrayAction::Copy(text)) => self.copy(text, true, cx),
+            Some(TrayAction::Invite) => {
+                self.page = Page::Devices;
+                self.invite = true;
+                views::open(cx, WindowKind::Main);
+            }
+            Some(TrayAction::Diagnostics) => {
+                let snapshot = self.state.clone();
+                self.maintenance(
+                    move |paths| Ok(desktop::diagnostic(&paths, &snapshot, true)),
+                    |state, report, cx| state.copy(report, true, cx),
+                    cx,
+                );
+            }
+            Some(TrayAction::Change(request)) => self.change(request, cx),
+            Some(TrayAction::CheckUpdate) => self.check_update(true, cx),
+            Some(TrayAction::OpenUpdate) => {
+                self.page = Page::Settings;
+                views::open(cx, WindowKind::Main);
+            }
+            Some(TrayAction::Quit) => cx.quit(),
+            None => {}
+        }
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(tray) = &mut self.tray {
+            tray.update(&self.state, &self.preferences, self.busy, &self.update);
+        }
+        #[cfg(target_os = "linux")]
+        let _ = self.tray.force_send(TrayRefresh {
+            state: self.state.clone(),
+            preferences: self.preferences.clone(),
+            busy: self.busy,
+            update: self.update.clone(),
+        });
+        cx.notify();
+    }
+
+    pub fn toast(&mut self, message: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        self.toast_id += 1;
+        let id = self.toast_id;
+        self.toast = Some(Toast {
+            id,
+            text: message.into(),
+            error,
+        });
+        cx.notify();
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |state, cx| {
+            timer
+                .timer(Duration::from_secs(if error { 9 } else { 4 }))
+                .await;
+            let _ = state.update(cx, |state, cx| {
+                state.dismiss_toast(id, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.toast.as_ref().is_some_and(|toast| toast.id == id) {
+            self.toast = None;
+            cx.notify();
+        }
+    }
+
+    pub fn copy(&mut self, text: String, notify: bool, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        if notify {
+            platform::notify("Hypha", "已复制到剪贴板");
+        }
+        self.toast("已复制到剪贴板", false, cx);
+    }
+
+    pub fn preferences(&mut self, update: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
+        let mut preferences = self.preferences.clone();
+        update(&mut preferences);
+        match preferences.save(&self.paths) {
+            Ok(()) => {
+                self.preferences = preferences;
+                self.refresh(cx);
+            }
+            Err(error) => self.toast(format!("无法保存偏好 · {error:#}"), true, cx),
+        }
+    }
+
+    fn poll_loop(&mut self, mut open: bool, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| loop {
+            let Ok((runtime, paths, visible, generation, probe, busy)) =
+                entity.update(cx, |state, _| {
+                    (
+                        state.runtime.handle().clone(),
+                        state.paths.clone(),
+                        state.main.is_some() || state.setup.is_some() || open,
+                        state.generation,
+                        state.dns_probe.clone(),
+                        state.busy,
+                    )
+                })
+            else {
+                break;
+            };
+            if !busy {
+                let result = runtime
+                    .spawn(async move {
+                        let mut state = desktop::query_with_mesh(&paths, visible).await;
+                        let mut probe = probe;
+                        if let Some(status) = state
+                            .status
+                            .as_mut()
+                            .filter(|status| !status.paused && status.warning().is_none())
+                        {
+                            let address = status.readiness.as_ref().and_then(|r| r.dns_addr);
+                            let should_probe = probe.as_ref().is_none_or(|(old, id, time, _)| {
+                                *old != address
+                                    || *id != status.self_id
+                                    || time.elapsed() >= Duration::from_secs(30)
+                            });
+                            if should_probe {
+                                let error = desktop::verify_system_dns(status)
+                                    .await
+                                    .err()
+                                    .map(|error| error.to_string());
+                                probe = Some((address, status.self_id, Instant::now(), error));
+                            }
+                            if let Some((_, _, _, Some(error))) = &probe {
+                                if let Some(readiness) = &mut status.readiness {
+                                    readiness.dns_error = Some(error.clone());
+                                }
+                            }
+                        } else {
+                            probe = None;
+                        }
+                        state.update_warning();
+                        (state, probe)
+                    })
+                    .await;
+                if let Ok((snapshot, probe)) = result {
+                    let _ = entity.update(cx, |state, cx| {
+                        if state.generation != generation {
+                            return;
+                        }
+                        let initial = state.state.initial;
+                        let previous = health_problem(&state.state);
+                        let current = health_problem(&snapshot);
+                        if !initial && current != previous {
+                            if let Some(problem) = current {
+                                platform::notify("Hypha", &problem);
+                            }
+                        }
+                        state.dns_probe = probe;
+                        state.state = snapshot;
+                        if open {
+                            views::open(cx, WindowKind::Main);
+                            open = false;
+                        } else if initial
+                            && (state.state.recovery_needed
+                                || (!state.preferences.offered_setup
+                                    && state.state.status.is_none()))
+                        {
+                            views::open(cx, WindowKind::Setup { switching: false });
+                        }
+                        if state.preferences.auto_check_updates
+                            && Instant::now() >= state.next_update
+                        {
+                            state.check_update(false, cx);
+                        }
+                        state.refresh(cx);
+                    });
+                }
+            }
+            let Ok(visible) =
+                entity.update(cx, |state, _| state.main.is_some() || state.setup.is_some())
+            else {
+                break;
+            };
+            timer.timer(poll_interval(visible)).await;
+        })
+        .detach();
+    }
+
+    pub fn control(
+        &self,
+        request: ControlRequest,
+    ) -> tokio::task::JoinHandle<Result<ControlResponse>> {
+        let socket = self
+            .state
+            .socket
+            .clone()
+            .unwrap_or_else(|| self.paths.socket());
+        self.runtime
+            .spawn(async move { desktop::request(&socket, request).await })
+    }
+
+    pub fn change(&mut self, request: ControlRequest, cx: &mut Context<Self>) {
+        if self.busy {
+            self.toast("请等待当前操作完成", true, cx);
+            return;
+        }
+        let job = self.control(request);
+        let paths = self.paths.clone();
+        let runtime = self.runtime.handle().clone();
+        self.run(
+            async move {
+                job.await??;
+                let state = runtime
+                    .spawn(async move { desktop::query(&paths).await })
+                    .await?;
+                Ok(state)
+            },
+            |state, state_after, cx| {
+                state.state = state_after;
+                state.toast("设置已更新", false, cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn run<T: 'static>(
+        &mut self,
+        job: impl Future<Output = Result<T>> + 'static,
+        success: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            self.toast("请等待当前操作完成", true, cx);
+            return;
+        }
+        self.busy = true;
+        self.generation += 1;
+        self.refresh(cx);
+        cx.spawn(async move |entity, cx| {
+            let result = job.await;
+            let _ = entity.update(cx, |state, cx| {
+                state.busy = false;
+                match result {
+                    Ok(value) => success(state, value, cx),
+                    Err(error) => state.toast(format!("{error:#}"), true, cx),
+                }
+                state.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn activate(&mut self, input: SetupInput, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.generation += 1;
+        self.setup_progress = Some(0);
+        self.setup_error = None;
+        self.setup_result = None;
+        self.refresh(cx);
+        let paths = self.paths.clone();
+        let (progress, updates) = async_channel::unbounded();
+        let job = self.runtime.spawn(async move {
+            let result = desktop::setup_service(&paths, input, |stage| {
+                let _ = progress.try_send(stage);
+            })
+            .await;
+            (result, desktop::query(&paths).await)
+        });
+        cx.spawn(async move |entity, cx| {
+            while let Ok(stage) = updates.recv().await {
+                let _ = entity.update(cx, |state, cx| {
+                    state.setup_progress = Some(stage);
+                    cx.notify();
+                });
+            }
+            let result = job.await;
+            let _ = entity.update(cx, |state, cx| {
+                state.setup_progress = None;
+                state.busy = false;
+                match result {
+                    Ok((result, snapshot)) => {
+                        state.state = snapshot;
+                        match result {
+                            Ok(status) => {
+                                state.setup_result = Some(status);
+                                state.did_install_service = true;
+                                state.preferences(|p| p.offered_setup = true, cx);
+                                state.toast("后台服务已就绪", false, cx);
+                            }
+                            Err(error) => {
+                                state.setup_error = Some(format!("{error:#}"));
+                                state.toast(format!("{error:#}"), true, cx);
+                            }
+                        }
+                    }
+                    Err(error) => state.toast(error.to_string(), true, cx),
+                }
+                state.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update.checking || self.update.updating {
+            return;
+        }
+        self.update.checking = true;
+        self.next_update = Instant::now() + Duration::from_secs(12 * 3600);
+        self.refresh(cx);
+        let job = self
+            .runtime
+            .spawn_blocking(desktop::check_for_updates_blocking);
+        cx.spawn(async move |entity, cx| {
+            let result = job
+                .await
+                .context("更新检查已中断")
+                .and_then(|result| result);
+            let _ = entity.update(cx, |state, cx| {
+                state.update.checking = false;
+                state.update.last_checked_at = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                );
+                match result {
+                    Ok(info) => {
+                        let message = if info.update_available {
+                            format!("发现新版本 v{}", info.latest_version)
+                        } else {
+                            "已是最新版本".into()
+                        };
+                        state.update.available = Some(info);
+                        state.update.error = None;
+                        if manual {
+                            state.toast(message, false, cx);
+                        }
+                    }
+                    Err(error) => {
+                        state.update.error = Some(format!("{error:#}"));
+                        if manual {
+                            state.toast(format!("更新检查失败 · {error:#}"), true, cx);
+                        }
+                    }
+                }
+                state.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.update.updating = true;
+        let paths = self.paths.clone();
+        let job = self
+            .runtime
+            .spawn_blocking(move || desktop::apply_update_blocking(&paths));
+        self.run(
+            async move {
+                Ok(job
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result))
+            },
+            |state, result, cx| {
+                state.update.updating = false;
+                match result.and_then(|_| platform::relaunch_self(true)) {
+                    Ok(()) => cx.quit(),
+                    Err(error) => state.toast(format!("更新失败 · {error:#}"), true, cx),
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn maintenance<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce(Paths) -> Result<T> + Send + 'static,
+        success: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            self.toast("请等待当前操作完成", true, cx);
+            return;
+        }
+        let paths = self.paths.clone();
+        let job = self.runtime.spawn_blocking(move || job(paths));
+        self.run(async move { job.await? }, success, cx);
+    }
+}
+
+fn health_problem(state: &State) -> Option<String> {
+    if state.status.is_none() && state.has_config {
+        return Some("后台连接已断开".into());
+    }
+    state.warning.clone().or_else(|| {
+        let status = state.status.as_ref()?;
+        (status.exit_node_status.state == ExitNodeState::Failed)
+            .then(|| status.exit_description())
+            .flatten()
+    })
+}
+
+pub async fn choose_file(cx: &gpui::AsyncApp, prompt: &'static str) -> Result<Option<PathBuf>> {
+    let selected = cx
+        .update(|cx| {
+            cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(prompt.into()),
+            })
+        })
+        .await??;
+    Ok(selected.and_then(|paths| paths.into_iter().next()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeMode;
+    use gpui::{TestAppContext, WindowAppearance};
+
+    #[gpui::test]
+    fn toast_dismissal_and_theme_preference_survive_updates(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("node.toml"),
+            explicit_socket: None,
+        };
+        let state = cx.new(|_| AppState::for_tests(paths.clone()));
+        state.update(cx, |state, cx| {
+            state.toast("first", false, cx);
+            let old = state.toast.as_ref().unwrap().id;
+            state.toast("new", true, cx);
+            state.dismiss_toast(old, cx);
+            let current = state.toast.as_ref().unwrap();
+            assert_eq!(current.text, "new");
+            assert!(current.error);
+            state.dismiss_toast(current.id, cx);
+            assert!(state.toast.is_none());
+            state.preferences(|preferences| preferences.theme = ThemeMode::Dark, cx);
+        });
+        let preferences = Preferences::load(&paths);
+        assert_eq!(preferences.theme, ThemeMode::Dark);
+        assert!(preferences.theme.dark(WindowAppearance::Light));
+        assert!(!ThemeMode::Light.dark(WindowAppearance::Dark));
+        assert!(ThemeMode::System.dark(WindowAppearance::Dark));
+    }
+
+    #[test]
+    fn polling_relaxes_without_a_visible_window() {
+        assert_eq!(poll_interval(true), Duration::from_secs(2));
+        assert_eq!(poll_interval(false), Duration::from_secs(5));
+    }
+}

@@ -10,16 +10,16 @@ members = [
     "crates/hypha-client",
     "crates/hypha-updater",
     "crates/hypha-node",
-    "bins/hypha",
+    "bins/hyphactl",
     "bins/hyphad",
     "bins/hypha-ca",
 ]
 exclude = [
-    "bins/hypha-tray",
+    "bins/hypha-desktop",
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -53,6 +53,6 @@ snow = "0.10"
 tun-rs = { version = "2", features = ["async"] }
 socket2 = "0.6"
 getifaddrs = "0.6"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
 tempfile = "3"

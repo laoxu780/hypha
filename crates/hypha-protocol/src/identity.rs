@@ -51,7 +51,7 @@ impl RevocationList {
     }
 }
 
-/// One-time signed invitation token for zero-config onboarding (`hypha join <token>`).
+/// One-time signed invitation token for zero-config onboarding (`hyphactl join <token>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteToken {
     pub network_name: String,

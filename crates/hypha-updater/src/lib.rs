@@ -9,7 +9,10 @@ use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 
 pub use archive::extract_archive;
-pub use install::{cleanup_stale_backups, InstallLayout, InstallTransaction};
+pub use install::{
+    ca_bin_name, cleanup_stale_backups, cli_bin_name, daemon_bin_name, desktop_bin_name,
+    InstallLayout, InstallTransaction,
+};
 pub use manifest::{
     asset_key_for_platform, build_manifest_from_dist, current_platform_asset_key, hash_file_sha256,
     is_newer_version, parse_hex_key_32, parse_semver, sign_manifest_bytes, verify_manifest_bytes,
@@ -115,13 +118,23 @@ pub fn download_and_extract(
     token: Option<&str>,
     work_dir: &Path,
 ) -> Result<PathBuf> {
+    download_and_extract_with_progress(asset, token, work_dir, |_, _| {})
+}
+
+pub fn download_and_extract_with_progress(
+    asset: &ReleaseAsset,
+    token: Option<&str>,
+    work_dir: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf> {
     let archive_path = work_dir.join(&asset.filename);
-    http::download_and_verify(
+    http::download_with_progress(
         &asset.url,
         token,
         &archive_path,
         &asset.sha256,
         Some(asset.size),
+        progress,
     )?;
     let extract_dir = work_dir.join("extracted");
     archive::extract_archive(&archive_path, asset.format, &extract_dir)?;
@@ -226,12 +239,12 @@ mod tests {
     #[test]
     fn tar_gz_extract_and_binary_dir_atomic_rollback() {
         let tmp = TempDir::new().unwrap();
-        let install_dir = tmp.path().join("bin");
+        let install_dir = tmp.path().canonicalize().unwrap().join("bin");
         fs::create_dir_all(&install_dir).unwrap();
 
-        let hypha_name = if cfg!(windows) { "hypha.exe" } else { "hypha" };
-        let hyphad_name = if cfg!(windows) { "hyphad.exe" } else { "hyphad" };
-        fs::write(install_dir.join(hypha_name), b"old-hypha").unwrap();
+        let cli_name = cli_bin_name();
+        let hyphad_name = daemon_bin_name();
+        fs::write(install_dir.join(cli_name), b"old-hypha").unwrap();
         fs::write(install_dir.join(hyphad_name), b"old-hyphad").unwrap();
 
         // Build a tar.gz containing the new binaries.
@@ -241,7 +254,7 @@ mod tests {
             let enc = GzEncoder::new(file, Compression::default());
             let mut tar = tar::Builder::new(enc);
             for (name, content) in [
-                (hypha_name, &b"new-hypha"[..]),
+                (cli_name, &b"new-hypha"[..]),
                 (hyphad_name, &b"new-hyphad"[..]),
             ] {
                 let mut header = tar::Header::new_gnu();
@@ -257,12 +270,12 @@ mod tests {
         let extracted = tmp.path().join("extracted");
         extract_archive(&archive_path, ArchiveFormat::TarGz, &extracted).unwrap();
 
-        let layout = InstallLayout::BinaryDir {
-            dir: install_dir.clone(),
-            include_tray: false,
-        };
+        let layout = InstallLayout::detect_from_exe(&install_dir.join(cli_name)).unwrap();
+        assert_eq!(layout.cli_path(), install_dir.join(cli_name));
+        assert_eq!(layout.hyphad_path(), install_dir.join(hyphad_name));
+        assert!(!layout.has_desktop());
         let tx = InstallTransaction::apply(&layout, &extracted).unwrap();
-        assert_eq!(fs::read(install_dir.join(hypha_name)).unwrap(), b"new-hypha");
+        assert_eq!(fs::read(install_dir.join(cli_name)).unwrap(), b"new-hypha");
         assert_eq!(
             fs::read(install_dir.join(hyphad_name)).unwrap(),
             b"new-hyphad"
@@ -270,7 +283,7 @@ mod tests {
 
         // Simulate post-update health-check failure -> rollback must restore exact old binaries.
         tx.rollback().unwrap();
-        assert_eq!(fs::read(install_dir.join(hypha_name)).unwrap(), b"old-hypha");
+        assert_eq!(fs::read(install_dir.join(cli_name)).unwrap(), b"old-hypha");
         assert_eq!(
             fs::read(install_dir.join(hyphad_name)).unwrap(),
             b"old-hyphad"
