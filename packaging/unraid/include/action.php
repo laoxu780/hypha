@@ -104,8 +104,11 @@ switch ($action) {
         $cfg['ADVERTISE_ROUTES']  = trim((string)($_POST['ADVERTISE_ROUTES'] ?? ''));
         $cfg['ACCEPT_ROUTES']     = ($_POST['ACCEPT_ROUTES'] ?? '0') === '1' ? '1' : '0';
         $cfg['ENABLE_MASQUERADE'] = ($_POST['ENABLE_MASQUERADE'] ?? '1') === '0' ? '0' : '1';
-        $cfg['DNS_LISTEN']        = trim((string)($_POST['DNS_LISTEN'] ?? ''));
-        $cfg['TCP_FALLBACK']      = trim((string)($_POST['TCP_FALLBACK'] ?? ''));
+        foreach (['DNS_LISTEN', 'TCP_FALLBACK'] as $key) {
+            if (array_key_exists($key, $_POST)) {
+                $cfg[$key] = trim((string)$_POST[$key]);
+            }
+        }
 
         if (!hypha_save_cfg($cfgFile, $cfg)) {
             echo json_encode(['ok' => false, 'error' => 'Failed to write hypha.cfg']);

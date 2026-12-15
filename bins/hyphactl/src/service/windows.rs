@@ -1,6 +1,7 @@
 #[cfg(windows)]
 use super::*;
 
+const TASK_NAME: &str = "HyphaDaemon";
 const TASK_SCRIPT: &str = include_str!("windows-task.ps1");
 
 fn quote_argument(arg: &str) -> String {
@@ -136,6 +137,8 @@ pub(super) fn manager() -> Manager {
 fn task_request(request: &serde_json::Value) -> Result<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
+    let mut request = request.clone();
+    request["taskName"] = serde_json::json!(TASK_NAME);
     let mut process = powershell_script(TASK_SCRIPT)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -143,7 +146,7 @@ fn task_request(request: &serde_json::Value) -> Result<Vec<u8>> {
         .spawn()?;
     // ASCII JSON avoids dependence on the console code page with redirected stdin.
     let mut input = String::new();
-    for ch in serde_json::to_string(request)?.encode_utf16() {
+    for ch in serde_json::to_string(&request)?.encode_utf16() {
         if ch <= 0x7f {
             input.push(char::from_u32(ch as u32).unwrap());
         } else {
@@ -241,20 +244,13 @@ impl ServiceManager for Manager {
 
 #[cfg(windows)]
 pub(super) fn stop_task_for_update() -> Result<()> {
-    let output = powershell()?
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Stop-ScheduledTask -TaskName 'HyphaMeshVPN' -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500",
-        ])
-        .output()
-        .context("failed stopping Windows Scheduled Task HyphaMeshVPN")?;
-    ensure!(
-        output.status.success(),
-        "failed stopping HyphaMeshVPN task: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    task_request(&serde_json::json!({"operation": "stop_for_update"}))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn resume_task_after_update_failure() -> Result<()> {
+    task_request(&serde_json::json!({"operation": "resume_after_update_failure"}))?;
     Ok(())
 }
 
@@ -373,6 +369,10 @@ mod tests {
             r#""C:\目录 with spaces\\""#
         );
         assert_eq!(quote_argument(r#"x\"y"#), r#""x\\\"y""#);
+        assert_eq!(TASK_NAME, "HyphaDaemon");
+        assert!(TASK_SCRIPT.contains("$name = $request.taskName"));
+        assert!(TASK_SCRIPT.contains("$folder.GetTask($name)"));
+        assert!(TASK_SCRIPT.contains("Stop-Task $previous"));
         assert!(TASK_SCRIPT.contains("$exec.Path = $request.executable"));
         assert!(TASK_SCRIPT.contains("$exec.Arguments = $request.arguments"));
         assert!(TASK_SCRIPT.contains("[Console]::Out.WriteLine('null')"));

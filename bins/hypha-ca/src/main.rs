@@ -3,8 +3,11 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use clap::{Parser, Subcommand};
-use hypha_config::{encode_cert_b64, now_unix_secs, BootstrapPeerConfig, NodeConfig, DEFAULT_CIDR};
+use clap::{ArgGroup, Parser, Subcommand};
+use hypha_config::{
+    encode_cert_b64, normalize_dns_domain, now_unix_secs, BootstrapPeerConfig, NodeConfig,
+    DEFAULT_CIDR,
+};
 use hypha_crypto::{generate_ed25519_keypair, sign_acl_policy, sign_crl};
 use hypha_protocol::{
     evaluate_policy_offline, AclPolicyFile, RevocationList, SignedAclPolicy, IPPROTO_ICMP,
@@ -86,8 +89,12 @@ enum Commands {
         bootstrap_node: Option<PathBuf>,
 
         /// Public UDP endpoint of the bootstrap relay (e.g. 8.138.205.144:51820)
-        #[arg(long)]
+        #[arg(long, requires = "bootstrap_node")]
         bootstrap_addr: Option<SocketAddr>,
+
+        /// MagicDNS suffix to write into the node config
+        #[arg(long)]
+        domain: Option<String>,
 
         /// Output path for the newly issued `node.toml`
         #[arg(long)]
@@ -95,15 +102,20 @@ enum Commands {
     },
 
     /// Generate a CA-signed Certificate Revocation List (CRL) to evict node(s) across the mesh.
-    /// Push the base64 output to any node via `POST /api/crl` to gossip-evict globally!
+    /// Apply the resulting file to a node with `hyphactl crl apply`.
+    #[command(group(ArgGroup::new("signer").required(true).args(["ca", "from_node"])))]
     Revoke {
         /// Path to offline `ca.toml`
         #[arg(long)]
-        ca: PathBuf,
+        ca: Option<PathBuf>,
 
-        /// Monotonically increasing CRL sequence number (must exceed previous CRL seq)
-        #[arg(long, default_value_t = 1)]
-        seq: u64,
+        /// Path to an offline `node.toml` containing the root CA key
+        #[arg(long)]
+        from_node: Option<PathBuf>,
+
+        /// Monotonically increasing sequence (default: current Unix timestamp)
+        #[arg(long)]
+        seq: Option<u64>,
 
         /// Hex Node ID(s) to revoke (e.g. `12cf23a7`)
         #[arg(long = "node-id", required = true)]
@@ -309,6 +321,16 @@ impl OfflineCaFile {
     }
 }
 
+fn load_signer(ca: Option<PathBuf>, from_node: Option<PathBuf>) -> Result<[u8; 32]> {
+    if let Some(path) = ca {
+        return OfflineCaFile::load(&path)?.ca_secret();
+    }
+    let path = from_node.context("provide --ca or --from-node")?;
+    NodeConfig::load(&path)?
+        .ca_secret()?
+        .with_context(|| format!("{} does not contain ca_secret_hex", path.display()))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -365,6 +387,7 @@ fn main() -> Result<()> {
             relay,
             bootstrap_node,
             bootstrap_addr,
+            domain,
             out,
         } => {
             let ca_file = OfflineCaFile::load(&ca)?;
@@ -387,7 +410,7 @@ fn main() -> Result<()> {
                 });
             }
 
-            let cfg = NodeConfig::create_signed_peer(
+            let mut cfg = NodeConfig::create_signed_peer(
                 ca_file.network_name,
                 ca_file.cidr,
                 &ca_secret,
@@ -399,6 +422,9 @@ fn main() -> Result<()> {
                 relay,
                 bootstrap_peers,
             )?;
+            if let Some(domain) = domain {
+                cfg.dns_domain = normalize_dns_domain(&domain)?;
+            }
             let cert = cfg.cert()?;
             cfg.save(&out)?;
             println!("Issued offline signed node config:");
@@ -410,12 +436,14 @@ fn main() -> Result<()> {
 
         Commands::Revoke {
             ca,
+            from_node,
             seq,
             node_ids,
             out,
         } => {
-            let ca_file = OfflineCaFile::load(&ca)?;
-            let ca_secret = ca_file.ca_secret()?;
+            let ca_secret = load_signer(ca, from_node)?;
+            let now = now_unix_secs();
+            let seq = seq.unwrap_or(now);
 
             let mut parsed_ids = Vec::new();
             for hex_id in node_ids {
@@ -427,21 +455,28 @@ fn main() -> Result<()> {
             let mut crl = RevocationList {
                 seq,
                 revoked_ids: parsed_ids.clone(),
-                updated_at: now_unix_secs(),
+                updated_at: now,
                 ca_signature: Vec::new(),
             };
             sign_crl(&ca_secret, &mut crl);
             let b64 = STANDARD.encode(bincode::serialize(&crl)?);
 
+            let revoked = parsed_ids
+                .iter()
+                .map(|id| format!("{id:08x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("Signed CRL (seq={seq}, revoked={revoked})");
             if let Some(path) = out {
                 std::fs::write(&path, &b64)?;
-                println!("Wrote signed CRL (seq={seq}) to {}", path.display());
+                println!("Wrote signed CRL to {}", path.display());
+                println!("Apply with `hyphactl crl apply <file>`.");
+            } else {
+                println!("\n{b64}\n");
+                println!(
+                    "Save the base64 payload to a file, then run `hyphactl crl apply <file>`."
+                );
             }
-            println!("Signed CRL (seq={seq}, revoked={parsed_ids:?}):");
-            println!("\n{b64}\n");
-            println!(
-                "Apply to a trusted daemon with the optional --api-listen enabled:\n  curl -X POST http://<management-address>/api/crl -H 'Content-Type: application/json' -d '{{\"crl_b64\":\"{b64}\"}}'"
-            );
         }
 
         Commands::Acl { action } => match action {
@@ -452,18 +487,7 @@ fn main() -> Result<()> {
                 seq,
                 out,
             } => {
-                let ca_secret = if let Some(ca_path) = ca {
-                    OfflineCaFile::load(&ca_path)?.ca_secret()?
-                } else if let Some(node_path) = from_node {
-                    NodeConfig::load(&node_path)?.ca_secret()?.ok_or_else(|| {
-                        anyhow!("{} does not contain ca_secret_hex", node_path.display())
-                    })?
-                } else {
-                    return Err(anyhow!(
-                        "specify either --ca <ca.toml> or --from-node <node.toml>"
-                    ));
-                };
-
+                let ca_secret = load_signer(ca, from_node)?;
                 let text = std::fs::read_to_string(&policy)
                     .with_context(|| format!("failed to read ACL policy {}", policy.display()))?;
                 let parsed: AclPolicyFile =
@@ -529,7 +553,9 @@ fn main() -> Result<()> {
                             Some((n, p)) => (n, p),
                             None => (rest, "443"),
                         };
-                        let port = port_str.parse::<u16>().unwrap_or(443);
+                        let port = port_str
+                            .parse::<u16>()
+                            .with_context(|| format!("invalid port '{port_str}'"))?;
                         (
                             true,
                             Some(node.to_string()),
@@ -539,7 +565,11 @@ fn main() -> Result<()> {
                         )
                     } else {
                         let (host_part, port) = match trimmed_to.rsplit_once(':') {
-                            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(0)),
+                            Some((h, p)) => (
+                                h,
+                                p.parse::<u16>()
+                                    .with_context(|| format!("invalid port '{p}'"))?,
+                            ),
                             None => (trimmed_to, 0),
                         };
                         if let Ok(ip) = host_part.parse::<Ipv4Addr>() {

@@ -28,7 +28,7 @@ pub async fn wait_for_daemon(socket_path: &Path, timeout: Duration) -> Result<Co
     })
 }
 
-/// Sends a single control command to a running `hypha up` daemon.
+/// Sends a single control command to a running `hyphactl up` daemon.
 /// Uses a Unix domain socket on Unix/macOS and a named pipe on Windows.
 pub async fn send_control_request(
     socket_path: &Path,
@@ -55,7 +55,7 @@ async fn request(socket_path: &Path, req: &ControlRequest) -> Result<ControlResp
         .await
         .with_context(|| {
             format!(
-                "failed to connect to hypha daemon at {} (is `hypha up` running?)",
+                "failed to connect to hypha daemon at {} (is `hyphactl up` running?)",
                 socket_path.display()
             )
         })?;

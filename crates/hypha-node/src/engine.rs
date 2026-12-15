@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use hypha_crypto::SessionManager;
 use hypha_nat::{discover_local_endpoints, is_stun_packet, HolePuncher};
 use hypha_protocol::{
@@ -12,7 +13,7 @@ use hypha_protocol::{
     PacketHeader, PeerStatusInfo, PingResult, PunchCoordPayload, RemotePingReqPayload,
     RevocationList, RouteInfo, SignedAclPolicy, SubnetRouteStatusInfo,
 };
-use hypha_router::{parse_ipv4_cidr, MeshRouter};
+use hypha_router::{parse_ipv4_cidr, CrlRejection, MeshRouter};
 use hypha_transport::Transport;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{oneshot, watch, Mutex, RwLock};
@@ -152,8 +153,17 @@ impl HyphaNode {
         }
 
         let mut router = MeshRouter::new(cert.clone(), ca_pub, ed25519_secret, initial_endpoints);
+        let mut config = config;
+        let had_default = config
+            .advertise_routes
+            .iter()
+            .any(|route| route.trim() == "0.0.0.0/0");
+        config.advertise_exit_node |= had_default;
+        config
+            .advertise_routes
+            .retain(|route| route.trim() != "0.0.0.0/0");
         let mut initial_adv = config.advertise_routes.clone();
-        if config.advertise_exit_node && !initial_adv.iter().any(|r| r == "0.0.0.0/0") {
+        if config.advertise_exit_node {
             initial_adv.push("0.0.0.0/0".into());
         }
         if !initial_adv.is_empty() {
@@ -586,11 +596,35 @@ impl HyphaNodeHandle {
     }
 
     pub async fn apply_crl(&self, crl: RevocationList) -> bool {
-        let applied = self.shared.control.write().await.router.ingest_crl(crl);
-        if applied {
-            self.shared.sync_fast_routes().await;
+        self.apply_crl_checked(crl).await.is_ok()
+    }
+
+    async fn apply_crl_checked(&self, crl: RevocationList) -> Result<()> {
+        {
+            let mut ctrl = self.shared.control.write().await;
+            ctrl.router
+                .ingest_crl_checked(crl)
+                .map_err(|error| match error {
+                    CrlRejection::Signature => anyhow!("CRL signature verification failed"),
+                    CrlRejection::Stale { current_seq } => {
+                        anyhow!("stale CRL sequence: must exceed {current_seq}")
+                    }
+                })?;
         }
-        applied
+        self.shared.sync_fast_routes().await;
+        Ok(())
+    }
+
+    pub async fn crl_status(&self) -> ControlResponse {
+        let ctrl = self.shared.control.read().await;
+        let seq = ctrl.router.crl().map_or(0, |crl| crl.seq);
+        let mut revoked_ids: Vec<_> = ctrl
+            .router
+            .revoked_ids()
+            .map(|id| format!("{id:08x}"))
+            .collect();
+        revoked_ids.sort_unstable();
+        ControlResponse::CrlStatus { seq, revoked_ids }
     }
 
     pub async fn apply_acl_policy(&self, signed: SignedAclPolicy) -> Result<bool> {
@@ -691,30 +725,43 @@ impl HyphaNodeHandle {
 
     /// Hot-updates local advertised LAN subnet CIDRs and triggers an immediate Gossip broadcast.
     pub async fn set_advertise_routes(&self, routes: Vec<String>) -> Result<()> {
+        let mut advertised = Vec::new();
+        let mut includes_default = false;
+        for route in routes {
+            let (network, prefix, _) =
+                parse_ipv4_cidr(&route).ok_or_else(|| anyhow!("invalid IPv4 CIDR '{route}'"))?;
+            if prefix == 0 {
+                includes_default = true;
+            } else {
+                advertised.push(format!("{network}/{prefix}"));
+            }
+        }
+        advertised.sort_unstable();
+        advertised.dedup();
         {
             let mut ctrl = self.shared.control.write().await;
-            let mut combined = routes;
-            if ctrl.config.advertise_exit_node && !combined.iter().any(|r| r == "0.0.0.0/0") {
-                combined.push("0.0.0.0/0".into());
-            }
-            let mut advertised: Vec<_> = combined
-                .iter()
-                .filter_map(|route| {
-                    let (network, prefix, _) = parse_ipv4_cidr(route)?;
-                    (prefix != 0).then(|| format!("{network}/{prefix}"))
-                })
-                .collect();
-            advertised.sort();
-            advertised.dedup();
-            ctrl.persist_settings(|saved| saved.advertise_routes = advertised.clone())?;
-            ctrl.config.advertise_routes = advertised;
-            ctrl.router.set_local_advertised_routes(combined);
+            let advertise_exit = includes_default || ctrl.config.advertise_exit_node;
+            update_advertisements(&mut ctrl, advertised, advertise_exit)?;
         }
+        self.publish_advertisements().await;
+        Ok(())
+    }
+
+    pub async fn set_advertise_exit_node(&self, enabled: bool) -> Result<()> {
+        {
+            let mut ctrl = self.shared.control.write().await;
+            let advertised = ctrl.config.advertise_routes.clone();
+            update_advertisements(&mut ctrl, advertised, enabled)?;
+        }
+        self.publish_advertisements().await;
+        Ok(())
+    }
+
+    async fn publish_advertisements(&self) {
         self.shared.sync_fast_routes().await;
         if !self.shared.data.read().await.paused {
             maintenance_gossip_and_punch(&self.shared, &self.transport).await;
         }
-        Ok(())
     }
 
     /// Updates the requested Exit Node. System routing reconciles asynchronously.
@@ -843,6 +890,7 @@ impl HyphaNodeHandle {
                 hypha_protocol::AcceptRoutesMode::TunnelOnly
             }),
             advertised_routes: ctrl.router.local_advertised_routes().to_vec(),
+            advertise_exit_node: ctrl.config.advertise_exit_node,
             subnet_routes,
             api_addr: ctrl.api_bound_addr,
             active_exit_node,
@@ -1097,6 +1145,36 @@ impl HyphaNodeHandle {
     }
 }
 
+fn update_advertisements(
+    ctrl: &mut ControlPlaneState,
+    mut routes: Vec<String>,
+    advertise_exit: bool,
+) -> Result<()> {
+    ctrl.persist_settings(|saved| {
+        saved.advertise_routes.clone_from(&routes);
+        saved.advertise_exit_node = advertise_exit;
+    })?;
+    ctrl.config.advertise_routes.clone_from(&routes);
+    ctrl.config.advertise_exit_node = advertise_exit;
+    if advertise_exit {
+        routes.push("0.0.0.0/0".into());
+    }
+    ctrl.router.set_local_advertised_routes(routes);
+    Ok(())
+}
+
+fn decode_crl_payload(crl_b64: &str) -> Result<RevocationList> {
+    use bincode::Options;
+    let raw = STANDARD
+        .decode(crl_b64.trim())
+        .context("invalid CRL base64")?;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(raw.len() as u64)
+        .deserialize(&raw)
+        .context("invalid serialized CRL")
+}
+
 async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Result<()> {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
@@ -1216,6 +1294,23 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
                 },
             }
         }
+        ControlRequest::SetAdvertiseExitNode { enabled } => {
+            match handle.set_advertise_exit_node(enabled).await {
+                Ok(()) => ControlResponse::Ok { message: format!("advertise_exit_node: {enabled}") },
+                Err(error) => ControlResponse::Error { message: error.to_string() },
+            }
+        }
+        ControlRequest::ApplyCrl { crl_b64 } => {
+            let result = match decode_crl_payload(&crl_b64) {
+                Ok(crl) => handle.apply_crl_checked(crl).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => ControlResponse::Ok { message: "CRL applied".into() },
+                Err(error) => ControlResponse::Error { message: error.to_string() },
+            }
+        }
+        ControlRequest::CrlStatus => handle.crl_status().await,
         ControlRequest::SetExitNode { target } => match handle.set_exit_node(target.clone()).await {
             Ok(()) => ControlResponse::Ok {
                 message: match target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

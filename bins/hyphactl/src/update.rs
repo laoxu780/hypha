@@ -38,7 +38,7 @@ pub(crate) enum UpdateCommands {
         #[arg(short = 'y', long, default_value_t = false)]
         yes: bool,
 
-        /// Reinstall even when the remote version is not newer than the current version
+        /// Reinstall the current release or override the Unraid RAMFS protection
         #[arg(long, default_value_t = false)]
         force: bool,
 
@@ -134,7 +134,7 @@ fn restart_registered_service(
     Ok(())
 }
 
-pub(crate) fn run(
+pub(crate) async fn run(
     action: UpdateCommands,
     config_path: &Path,
     socket_path: Option<&Path>,
@@ -197,7 +197,8 @@ pub(crate) fn run(
                 token,
                 config_path,
                 socket_path,
-            );
+            )
+            .await;
             if let (Err(err), Some(path)) = (&result, &error_file) {
                 let _ = std::fs::write(path, format!("{err:#}"));
             }
@@ -207,7 +208,7 @@ pub(crate) fn run(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_apply(
+async fn run_apply(
     yes: bool,
     force: bool,
     no_restart: bool,
@@ -218,10 +219,20 @@ fn run_apply(
     socket_path: Option<&Path>,
 ) -> Result<()> {
     let layout = current_layout()?;
+    #[cfg(target_os = "linux")]
+    if !force && is_unraid_ramfs_update(&layout, Path::new("/etc")) {
+        bail!("Unraid stores /usr/local/bin in RAMFS. Update from Plugins → Check for Updates to keep the upgrade after reboot. Use --force to override.");
+    }
     cleanup_layout_backups(&layout);
     let cfg = build_config(&layout, manifest_url, pubkey, token);
     let check = check_for_update(&cfg)?;
 
+    ensure!(
+        !hypha_updater::is_newer_version(&check.latest_version, &check.current_version)?,
+        "refusing to downgrade from v{} to v{}",
+        check.current_version,
+        check.latest_version
+    );
     if !check.update_available && !force {
         println!(
             "Hypha v{} is already up to date (latest: v{}).",
@@ -266,20 +277,41 @@ fn run_apply(
     let extracted = download_and_extract(&asset, cfg.token.as_deref(), work.path())?;
     println!("Archive checksum verified and extracted.");
 
-    let active_service = if no_restart {
-        None
+    let (active_service, restart_hint) = if no_restart {
+        (None, Some("Service restart was skipped. Restart the running Hypha daemon manually to load the new version.".to_string()))
     } else {
-        service::active_service_info()
+        match service::active_service_info() {
+            Ok(Some(info)) if info.running => (Some(info), None),
+            Ok(_) if daemon_is_running(config_path, socket_path).await => (
+                None,
+                Some("A daemon is running outside the registered Hypha service. Restart it using the command or service manager that launched it.".into()),
+            ),
+            Ok(_) => (None, None),
+            Err(error) => (
+                None,
+                Some(format!("System service detection failed: {error:#}. Restart the running Hypha daemon manually, then run `hyphactl status`.")),
+            ),
+        }
     };
 
     #[cfg(windows)]
-    if active_service.as_ref().is_some_and(|info| info.running) {
+    if active_service.is_some() {
         println!("Stopping Hypha Windows service before replacing binaries...");
-        service::stop_running_task_for_update()?;
+        if let Err(error) = service::stop_running_task_for_update() {
+            resume_windows_after_failure(&active_service);
+            return Err(error);
+        }
     }
 
     println!("Applying atomic binary swap...");
-    let tx = InstallTransaction::apply(&layout, &extracted)?;
+    let tx = match InstallTransaction::apply(&layout, &extracted) {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            #[cfg(windows)]
+            resume_windows_after_failure(&active_service);
+            return Err(error);
+        }
+    };
 
     let cli_bin = layout.cli_path();
     let hyphad_bin = layout.hyphad_path();
@@ -298,17 +330,10 @@ fn run_apply(
         Ok(())
     }) {
         eprintln!("Post-install verification failed: {err:#}. Rolling back...");
-        tx.rollback().context("rollback failed after version check")?;
+        tx.rollback()
+            .context("rollback failed after version check")?;
         #[cfg(windows)]
-        if let Some(info) = &active_service {
-            let _ = restart_registered_service(
-                &cli_bin,
-                &hyphad_bin,
-                info,
-                config_path,
-                socket_path,
-            );
-        }
+        resume_windows_after_failure(&active_service);
         return Err(err);
     }
 
@@ -320,18 +345,73 @@ fn run_apply(
             eprintln!("Service restart failed: {err:#}. Rolling back to previous version...");
             tx.rollback()
                 .context("rollback failed after service restart error")?;
-            let _ = restart_registered_service(
-                &cli_bin,
-                &hyphad_bin,
-                info,
-                config_path,
-                socket_path,
-            );
+            if let Err(recovery) =
+                restart_registered_service(&cli_bin, &hyphad_bin, info, config_path, socket_path)
+            {
+                eprintln!("Failed to restart the previous Hypha service: {recovery:#}");
+            }
             return Err(err);
         }
     }
 
     tx.commit();
     println!("Hypha successfully updated to v{}!", check.latest_version);
+    if let Some(hint) = restart_hint {
+        eprintln!("Warning: {hint}");
+    }
     Ok(())
+}
+
+async fn daemon_is_running(config_path: &Path, socket_path: Option<&Path>) -> bool {
+    let config = hypha_config::NodeConfig::load(config_path).ok();
+    let socket =
+        hypha_config::resolve_socket_path(socket_path.map(Path::to_path_buf), config.as_ref());
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(600),
+            hypha_client::send_control_request(&socket, &hypha_protocol::ControlRequest::Status),
+        )
+        .await,
+        Ok(Ok(hypha_protocol::ControlResponse::Status { .. }))
+    )
+}
+
+#[cfg(windows)]
+fn resume_windows_after_failure(active_service: &Option<ActiveServiceInfo>) {
+    if active_service.is_some() {
+        if let Err(error) = service::resume_task_after_update_failure() {
+            eprintln!("Failed to resume the previous Hypha Windows service: {error:#}");
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_unraid_ramfs_update(layout: &InstallLayout, etc: &Path) -> bool {
+    matches!(layout, InstallLayout::BinaryDir { dir, .. } if dir == Path::new("/usr/local/bin"))
+        && etc.join("unraid-version").is_file()
+        && etc.join("rc.d/rc.hypha").is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_only_unraid_system_binary_updates() {
+        let etc = tempfile::tempdir().unwrap();
+        let system = InstallLayout::BinaryDir {
+            dir: "/usr/local/bin".into(),
+            include_desktop: false,
+        };
+        let user = InstallLayout::BinaryDir {
+            dir: "/opt/hypha".into(),
+            include_desktop: false,
+        };
+        std::fs::write(etc.path().join("unraid-version"), "7").unwrap();
+        assert!(!is_unraid_ramfs_update(&system, etc.path()));
+        std::fs::create_dir(etc.path().join("rc.d")).unwrap();
+        std::fs::write(etc.path().join("rc.d/rc.hypha"), "").unwrap();
+        assert!(is_unraid_ramfs_update(&system, etc.path()));
+        assert!(!is_unraid_ramfs_update(&user, etc.path()));
+    }
 }

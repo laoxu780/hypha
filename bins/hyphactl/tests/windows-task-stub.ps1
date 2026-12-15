@@ -2,6 +2,9 @@ param([string]$Impl = "$PSScriptRoot/../src/service/windows-task.ps1")
 $ErrorActionPreference = 'Stop'
 $source = [IO.File]::ReadAllText((Resolve-Path $Impl).Path)
 $source = $source.Replace('$request = [Console]::In.ReadToEnd() | ConvertFrom-Json', '$request = $script:Request')
+# Capture the observer's console output through the test pipeline.
+$source = $source.Replace("[Console]::Out.WriteLine('null')", "Write-Output 'null'")
+$source = $source.Replace('[Console]::Out.WriteLine((ConvertTo-Json -InputObject $before -Compress -Depth 5))', 'Write-Output (ConvertTo-Json -InputObject $before -Compress -Depth 5)')
 $source = $source -replace '(?m)^    exit 0$', '    return'
 $production = [scriptblock]::Create($source)
 
@@ -42,6 +45,7 @@ function Make-Task($description, $executable, $arguments, $xml, $security, $runn
 $folder = [pscustomobject]@{}
 $folder | Add-Member ScriptMethod GetTask {
     param($name)
+    Assert ($name -ceq 'HyphaDaemon') 'unexpected task name'
     if ($null -eq $script:Current) { throw [Runtime.InteropServices.COMException]::new('Task not found', -2147024894) }
     return $script:Current
 }
@@ -100,9 +104,9 @@ foreach ($scenario in @('before', 'after', 'start', 'restore', 'uncertain', 'suc
     $script:Failure = if ($scenario -in @('first-start', 'activation-start')) { 'start' } else { $scenario }
     $script:PublishedIdentity = if ($scenario -eq 'activation-start') { 'candidate identity' } else { 'original identity' }
     $script:Current = if ($scenario -ne 'first-start') { Make-Task 'original' $OldExe $OldArgs 'original XML' 'original SDDL' 'original PID' }
-    $script:Request = [pscustomobject]@{ operation = 'observe' }
+    $script:Request = [pscustomobject]@{ taskName = 'HyphaDaemon'; operation = 'observe' }
     $expected = (& $production | ConvertFrom-Json)
-    $script:Request = [pscustomobject]@{ operation = 'replace'; expected = $expected; marker = 'candidate marker'; executable = $candidateExe; arguments = $candidateArgs }
+    $script:Request = [pscustomobject]@{ taskName = 'HyphaDaemon'; operation = 'replace'; expected = $expected; marker = 'candidate marker'; executable = $candidateExe; arguments = $candidateArgs }
     $entries = [Collections.Generic.List[string]]::new()
     $caught = $null
     try { & $production | ForEach-Object { $entries.Add($_) } } catch { $caught = $_ }
@@ -119,13 +123,13 @@ foreach ($scenario in @('before', 'after', 'start', 'restore', 'uncertain', 'suc
         'activation-start' {
             Assert ($entries -contains 'COM restored the original task and running state') 'missing inner rollback result'
             Assert ($Current.Xml -ceq 'original XML' -and $Current.Identity -eq 'candidate identity') 'stub did not start the original task on the published candidate config'
-            $script:Request = [pscustomobject]@{ operation = 'observe' }
+            $script:Request = [pscustomobject]@{ taskName = 'HyphaDaemon'; operation = 'observe' }
             $inner = (& $production | ConvertFrom-Json)
             Assert ($inner.xml -ceq $expected.xml -and $inner.security -ceq $expected.security -and $inner.enabled -eq $expected.enabled -and $inner.instances.Count -eq 1 -and $inner.instances[0] -ne $expected.instances[0]) 'inner rollback must report a new instance of the original task'
             # The Rust activation rollback detects the changed instance. This
             # exercises the COM restore request it issues after restoring node.toml.
             $script:PublishedIdentity = 'original identity'
-            $script:Request = [pscustomobject]@{ operation = 'restore'; expected = $inner; old = $expected }
+            $script:Request = [pscustomobject]@{ taskName = 'HyphaDaemon'; operation = 'restore'; expected = $inner; old = $expected }
             & $production
             Assert ($Current.Xml -ceq $expected.xml -and $Current.Security -ceq $expected.security -and $Current.Enabled -eq $expected.enabled -and $Current.Running -ne $inner.instances[0] -and $Current.Identity -eq 'original identity') 'outer restoration did not restart the original task with the original identity'
         }
@@ -144,3 +148,14 @@ foreach ($scenario in @('before', 'after', 'start', 'restore', 'uncertain', 'suc
     if ($scenario -ne 'success') { Assert ($null -ne $caught) 'stub failure did not propagate' }
     Write-Output "Passed Windows task script stub: $scenario"
 }
+
+$script:Stops = 0
+$script:Failure = $null
+$script:Current = Make-Task 'original' $OldExe $OldArgs 'original XML' 'original SDDL' 'original PID'
+$script:Request = [pscustomobject]@{ taskName = 'HyphaDaemon'; operation = 'stop_for_update' }
+& $production
+Assert ($Stops -eq 1 -and $null -eq $Current.Running) 'update did not stop the registered daemon'
+$script:Request = [pscustomobject]@{ taskName = 'HyphaDaemon'; operation = 'resume_after_update_failure' }
+& $production
+Assert ($null -ne $Current.Running -and $Current.Xml -eq 'original XML') 'failed update did not resume the original daemon'
+Write-Output 'Passed Windows task script stub: update and recovery'

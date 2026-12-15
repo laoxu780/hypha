@@ -124,6 +124,12 @@ impl PartialOrd for DijkstraState {
     }
 }
 
+#[derive(Debug)]
+pub enum CrlRejection {
+    Signature,
+    Stale { current_seq: u64 },
+}
+
 /// Decentralized link-state mesh router (tinc-style Gossip + Dijkstra shortest-path routing).
 pub struct MeshRouter {
     local_cert: NodeCert,
@@ -672,13 +678,23 @@ impl MeshRouter {
 
     /// Verifies and applies a CA-signed CRL, immediately evicting revoked nodes from the mesh.
     pub fn ingest_crl(&mut self, crl: RevocationList) -> bool {
-        if verify_crl(&self.ca_pub, &crl).is_err() {
-            tracing::warn!("rejected unverified CRL");
-            return false;
+        match self.ingest_crl_checked(crl) {
+            Ok(()) => true,
+            Err(CrlRejection::Signature) => {
+                tracing::warn!("rejected unverified CRL");
+                false
+            }
+            Err(CrlRejection::Stale { .. }) => false,
         }
+    }
+
+    pub fn ingest_crl_checked(&mut self, crl: RevocationList) -> Result<(), CrlRejection> {
+        verify_crl(&self.ca_pub, &crl).map_err(|_| CrlRejection::Signature)?;
         if let Some(existing) = &self.crl {
             if crl.seq <= existing.seq {
-                return false;
+                return Err(CrlRejection::Stale {
+                    current_seq: existing.seq,
+                });
             }
         }
         let mut evicted = false;
@@ -707,7 +723,7 @@ impl MeshRouter {
             tracing::info!("evicted revoked peer(s) from mesh routing table");
             self.recompute_routes();
         }
-        true
+        Ok(())
     }
 
     pub fn is_revoked(&self, id: NodeId) -> bool {
@@ -716,6 +732,10 @@ impl MeshRouter {
 
     pub fn crl(&self) -> Option<&RevocationList> {
         self.crl.as_ref()
+    }
+
+    pub fn revoked_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.revoked_ids.iter().copied()
     }
 
     /// Verifies and merges incoming Gossip peer advertisements, CRLs, and Subnet advertisements.

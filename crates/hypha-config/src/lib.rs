@@ -311,6 +311,14 @@ impl NodeConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_config(path, true)
+    }
+
+    pub fn save_new(&self, path: &Path) -> Result<()> {
+        self.save_config(path, false)
+    }
+
+    fn save_config(&self, path: &Path, replace: bool) -> Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -321,19 +329,26 @@ impl NodeConfig {
             format!("failed to create temporary config in {}", parent.display())
         })?;
         #[cfg(unix)]
-        if let Ok(existing) = std::fs::metadata(path) {
-            use std::os::unix::fs::{chown, MetadataExt};
-            let temporary = temp.as_file().metadata()?;
-            if temporary.uid() != existing.uid() || temporary.gid() != existing.gid() {
-                chown(temp.path(), Some(existing.uid()), Some(existing.gid())).with_context(
-                    || format!("failed to preserve ownership of {}", path.display()),
-                )?;
+        if replace {
+            if let Ok(existing) = std::fs::metadata(path) {
+                use std::os::unix::fs::{chown, MetadataExt};
+                let temporary = temp.as_file().metadata()?;
+                if temporary.uid() != existing.uid() || temporary.gid() != existing.gid() {
+                    chown(temp.path(), Some(existing.uid()), Some(existing.gid())).with_context(
+                        || format!("failed to preserve ownership of {}", path.display()),
+                    )?;
+                }
             }
         }
         temp.write_all(text.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist(path)
-            .with_context(|| format!("failed to replace config at {}", path.display()))?;
+        if replace {
+            temp.persist(path)
+                .with_context(|| format!("failed to replace config at {}", path.display()))?;
+        } else {
+            temp.persist_noclobber(path)
+                .with_context(|| format!("failed to create new config at {}", path.display()))?;
+        }
         Ok(())
     }
 

@@ -63,6 +63,42 @@ def test_arguments(root):
     print("status: dispatched to hyphactl")
 
 
+def test_save_preserves_advanced_settings(root):
+    php = os.environ.get("HYPHA_TEST_PHP", "php")
+    source = (HERE / "include/action.php").read_text()
+    source = source.replace("'/boot/config/plugins/hypha'", "__DIR__")
+    source = source.replace("'/etc/rc.d/rc.hypha'", "__DIR__ . '/rc.stub'")
+    handler = root / "action.php"
+    handler.write_text(source)
+    (root / "rc.stub").write_text("#!/bin/sh\nexit 0\n")
+    (root / "rc.stub").chmod(0o700)
+    config = root / "hypha.cfg"
+    config.write_text('DNS_LISTEN="127.0.0.1:5353"\nTCP_FALLBACK="198.51.100.1:443"\n')
+    runner = r"""
+        $_SERVER['REQUEST_METHOD'] = 'POST';
+        $_POST = json_decode($argv[2], true);
+        $_REQUEST = ['action' => 'save'];
+        require $argv[1];
+    """
+
+    def save(fields):
+        result = subprocess.run(
+            [php, "-r", runner, str(handler), json.dumps(fields)],
+            capture_output=True, text=True, check=True, timeout=6,
+        )
+        assert json.loads(result.stdout)["ok"], result.stdout
+        return config.read_text()
+
+    saved = save({"ACCEPT_ROUTES": "1"})
+    assert 'DNS_LISTEN="127.0.0.1:5353"' in saved, saved
+    assert 'TCP_FALLBACK="198.51.100.1:443"' in saved, saved
+    saved = save({"DNS_LISTEN": "", "TCP_FALLBACK": " 198.51.100.2:443 "})
+    assert 'DNS_LISTEN=""' in saved, saved
+    assert 'TCP_FALLBACK="198.51.100.2:443"' in saved, saved
+    print("save: omitted advanced fields preserved and explicit edits applied")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="hypha-unraid-") as directory:
         test_arguments(Path(directory))
+        test_save_preserves_advanced_settings(Path(directory))

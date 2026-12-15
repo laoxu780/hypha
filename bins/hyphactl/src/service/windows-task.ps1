@@ -4,7 +4,7 @@ $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $scheduler = New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
-$name = 'HyphaDaemon'
+$name = $request.taskName
 
 function Read-Task {
     try { return $folder.GetTask($name) } catch {
@@ -66,6 +66,16 @@ function Restore-Task($old, $current) {
 
 $previous = Read-Task
 $before = Describe $previous
+if ($request.operation -eq 'stop_for_update') {
+    if ($null -eq $previous) { throw 'Hypha task disappeared before update' }
+    Stop-Task $previous
+    exit 0
+}
+if ($request.operation -eq 'resume_after_update_failure') {
+    if ($null -eq $previous) { throw 'Hypha task disappeared during update' }
+    if ($previous.GetInstances(0).Count -eq 0) { $null = $previous.Run($null) }
+    exit 0
+}
 if ($request.operation -eq 'observe') {
     if ($null -eq $before) {
         [Console]::Out.WriteLine('null')

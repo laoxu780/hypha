@@ -374,25 +374,40 @@ pub(crate) struct ActiveServiceInfo {
 }
 
 /// Inspects whether a Hypha system service is currently registered and extracts its CLI arguments.
-pub(crate) fn active_service_info() -> Option<ActiveServiceInfo> {
-    let reg = platform::manager().observe().ok()?;
-    let def = reg.definition.as_ref()?;
+pub(crate) fn active_service_info() -> Result<Option<ActiveServiceInfo>> {
+    let reg = manager()
+        .observe()
+        .context("failed to inspect the Hypha system service")?;
+    let Some(def) = reg.definition.as_ref() else {
+        return Ok(None);
+    };
     let config_path = argument(&def.command, "--config").map(PathBuf::from);
     let socket_path = argument(&def.command, "--socket").map(PathBuf::from);
-    let api_listen = argument(&def.command, "--api-listen").and_then(|v| v.parse().ok());
-    let dns_listen = argument(&def.command, "--dns-listen").and_then(|v| v.parse().ok());
-    Some(ActiveServiceInfo {
+    let api_listen = argument(&def.command, "--api-listen")
+        .map(str::parse)
+        .transpose()
+        .context("invalid --api-listen in the Hypha service definition")?;
+    let dns_listen = argument(&def.command, "--dns-listen")
+        .map(str::parse)
+        .transpose()
+        .context("invalid --dns-listen in the Hypha service definition")?;
+    Ok(Some(ActiveServiceInfo {
         config_path,
         socket_path,
         api_listen,
         dns_listen,
         running: !reg.instances.is_empty(),
-    })
+    }))
 }
 
 #[cfg(windows)]
 pub(crate) fn stop_running_task_for_update() -> Result<()> {
     platform::stop_task_for_update()
+}
+
+#[cfg(windows)]
+pub(crate) fn resume_task_after_update_failure() -> Result<()> {
+    platform::resume_task_after_update_failure()
 }
 
 pub(crate) fn apply(manager: &impl ServiceManager, change: &ServiceChange) -> Result<()> {
