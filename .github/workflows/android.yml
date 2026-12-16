@@ -26,7 +26,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
       HYPHA_ANDROID_ABI: arm64-v8a
     steps:
       - uses: actions/checkout@v4
@@ -38,8 +37,24 @@ jobs:
       - name: Install Rust and Android toolchains
         run: |
           rustup target add --toolchain stable aarch64-linux-android
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          sdk_root=${ANDROID_HOME:-/usr/local/lib/android/sdk}
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdk_root="$RUNNER_TEMP/hypha-android-sdk"
+            archive="$RUNNER_TEMP/android-command-line-tools.zip"
+            curl --fail --silent --show-error --location --retry 3 \
+              https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip -o "$archive"
+            echo "004febf4fc1c08a429c3a8bb9811ce5b48c69652  $archive" | sha1sum -c -
+            unzip -q "$archive" -d "$RUNNER_TEMP/hypha-android-cli"
+            mkdir -p "$sdk_root/cmdline-tools"
+            mv "$RUNNER_TEMP/hypha-android-cli/cmdline-tools" "$sdk_root/cmdline-tools/latest"
+            sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null || true
+          "$sdkmanager" --sdk_root="$sdk_root" 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk_root/ndk/27.2.12479018" >> "$GITHUB_ENV"
           cargo +stable install cargo-ndk --locked --version 4.1.2
       - name: Check the isolated bridge
         run: cargo +stable test --locked --manifest-path crates/hypha-android/Cargo.toml
