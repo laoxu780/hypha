@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hypha Android 端技术架构与核心数据流</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background, transparent);
+    color: var(--foreground, #0f172a);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .arch-root {
+    --a-card: var(--card, #ffffff);
+    --a-muted-bg: var(--muted, #f1f5f9);
+    --a-text: var(--foreground, #0f172a);
+    --a-muted: var(--muted-foreground, #64748b);
+    --a-border: var(--border, #e2e8f0);
+    --a-brand: #0d9488;
+    --a-brand-soft: rgba(13, 148, 136, 0.12);
+    --a-blue: #2563eb;
+    --a-blue-soft: rgba(37, 99, 235, 0.11);
+    --a-purple: #7c3aed;
+    --a-purple-soft: rgba(124, 58, 237, 0.11);
+    --a-amber: #d97706;
+    --a-amber-soft: rgba(217, 119, 6, 0.12);
+    --a-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-size: 13px;
+  }
+
+  .flow-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 8px 10px; border-radius: var(--radius, 10px);
+    background: var(--a-muted-bg); border: 1px solid var(--a-border);
+  }
+  .flow-label { font-size: 12px; font-weight: 600; color: var(--a-muted); margin-right: 4px; }
+  .flow-btn {
+    border: 1px solid var(--a-border); background: var(--a-card); color: var(--a-text);
+    padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .flow-btn:hover { background: var(--accent, #e2e8f0); color: var(--accent-foreground, #0f172a); }
+  .flow-btn.active { background: var(--a-brand); color: #ffffff; border-color: var(--a-brand); }
+
+  .layer-stack {
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .layer {
+    background: var(--a-card); border: 1px solid var(--a-border); border-radius: var(--radius, 11px);
+    padding: 13px 15px; transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .layer.highlight {
+    border-color: var(--a-brand);
+    box-shadow: 0 0 0 2px rgba(13, 148, 136, 0.15);
+  }
+  .layer-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .layer-title { font-weight: 700; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
+  .tag {
+    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; white-space: nowrap;
+  }
+  .t-kotlin { background: var(--a-blue-soft); color: var(--a-blue); }
+  .t-android { background: var(--a-purple-soft); color: var(--a-purple); }
+  .t-ffi { background: var(--a-amber-soft); color: var(--a-amber); }
+  .t-rust { background: var(--a-brand-soft); color: var(--a-brand); }
+
+  .boxes {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 8px;
+  }
+  .mod {
+    background: var(--a-muted-bg); border: 1px solid var(--a-border); border-radius: 8px;
+    padding: 9px 10px; display: flex; flex-direction: column; gap: 3px;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .mod.hot {
+    border-color: var(--a-brand);
+    background: var(--a-brand-soft);
+  }
+  .mod-name { font-weight: 600; font-size: 12.5px; }
+  .mod-sub { font-size: 11.5px; color: var(--a-muted); line-height: 1.4; }
+  .mono { font-family: var(--a-mono); font-size: 11px; }
+
+  .arrow-row {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    font-size: 11.5px; color: var(--a-muted); padding: 0 8px;
+  }
+  .arrow-pill {
+    background: var(--a-muted-bg); border: 1px solid var(--a-border);
+    padding: 2px 10px; border-radius: 99px; font-family: var(--a-mono); font-size: 11px;
+  }
+
+  .flow-detail {
+    background: var(--a-card); border: 1px solid var(--a-brand); border-radius: var(--radius, 11px);
+    padding: 13px 15px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .flow-steps {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px;
+  }
+  .step {
+    background: var(--a-muted-bg); border-radius: 8px; padding: 9px 11px;
+    border-left: 3px solid var(--a-brand);
+  }
+  .step-num { font-size: 11px; font-weight: 700; color: var(--a-brand); margin-bottom: 2px; }
+  .step-text { font-size: 12px; line-height: 1.45; }
+
+  .ci-strip {
+    background: var(--a-muted-bg); border: 1px solid var(--a-border); border-radius: var(--radius, 10px);
+    padding: 11px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .ci-chain { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--a-mono); font-size: 11px; }
+  .ci-node { background: var(--a-card); border: 1px solid var(--a-border); padding: 3px 8px; border-radius: 6px; }
+</style>
+</head>
+<body>
+
+<div class="arch-root">
+  <div class="flow-bar">
+    <span class="flow-label">点击高亮核心链路：</span>
+    <button class="flow-btn active" data-flow="tun">1. 启动与 TUN 接管</button>
+    <button class="flow-btn" data-flow="handover">2. Wi-Fi ↔ 5G 切网自愈</button>
+    <button class="flow-btn" data-flow="exit">3. Exit / 子网热切换</button>
+    <button class="flow-btn" data-flow="dns">4. 扫码入网与 MagicDNS</button>
+  </div>
+
+  <div id="flow-panel" class="flow-detail"></div>
+
+  <div class="layer-stack">
+    <!-- Layer 1: UI -->
+    <div class="layer" id="L-ui">
+      <div class="layer-head">
+        <div class="layer-title">表现层 · 原生 Android UI（独立目录 <span class="mono">mobile/android/</span>）</div>
+        <span class="tag t-kotlin">Kotlin · Jetpack Compose · Material 3</span>
+      </div>
+      <div class="boxes">
+        <div class="mod" data-mod="ui-tabs">
+          <div class="mod-name">3-Tab 单手主界面</div>
+          <div class="mod-sub">设备（含版本号/复制 Chip）、路由与出口、设置与分应用代理</div>
+        </div>
+        <div class="mod" data-mod="ui-qr">
+          <div class="mod-name">CameraX 扫码入网</div>
+          <div class="mod-sub">扫描桌面/Unraid 邀请码二维码（hypha2_），一键授权 VPN</div>
+        </div>
+        <div class="mod" data-mod="ui-tile">
+          <div class="mod-name">快捷磁贴 & 通知栏</div>
+          <div class="mod-sub">Quick Settings Tile 一键开关、前台通知实时显示状态与速率</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="arrow-row">
+      <span>↕</span>
+      <span class="arrow-pill">Local Binder / StateFlow（免 IPC Socket 权限折腾）</span>
+    </div>
+
+    <!-- Layer 2: Android Service -->
+    <div class="layer" id="L-service">
+      <div class="layer-head">
+        <div class="layer-title">Android 系统服务层 · <span class="mono">HyphaVpnService</span></div>
+        <span class="tag t-android">VpnService · ForegroundService · NetworkCallback</span>
+      </div>
+      <div class="boxes">
+        <div class="mod" data-mod="vpn-builder">
+          <div class="mod-name">VpnService.Builder & TUN fd</div>
+          <div class="mod-sub">申请虚拟 IP / MTU / 路由，addDisallowedApplication 自身防回环</div>
+        </div>
+        <div class="mod" data-mod="net-cb">
+          <div class="mod-name">ConnectivityManager 监听</div>
+          <div class="mod-sub">捕获 Wi-Fi ↔ 5G 切网与默认网络变更，即时通知引擎重绑</div>
+        </div>
+        <div class="mod" data-mod="split-app">
+          <div class="mod-name">分应用代理 & 电池白名单</div>
+          <div class="mod-sub">原生支持按 App 绕过 VPN，检测休眠策略防后台杀进程</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="arrow-row">
+      <span>↕</span>
+      <span class="arrow-pill">UniFFI 自动生成 Kotlin ↔ Rust 绑定（libhypha_android.so）</span>
+    </div>
+
+    <!-- Layer 3: FFI Bridge -->
+    <div class="layer" id="L-ffi">
+      <div class="layer-head">
+        <div class="layer-title">薄桥接层 · <span class="mono">crates/hypha-android</span>（仅 ~400 行胶水）</div>
+        <span class="tag t-ffi">cdylib · UniFFI · 零业务重复</span>
+      </div>
+      <div class="boxes">
+        <div class="mod" data-mod="ffi-life">
+          <div class="mod-name">生命周期与热替换 TUN</div>
+          <div class="mod-sub">start(config, tun_fd) / swap_tun(new_fd) / stop()，复用 Tokio 运行时</div>
+        </div>
+        <div class="mod" data-mod="ffi-cb">
+          <div class="mod-name">AndroidRouteBackend 回调</div>
+          <div class="mod-sub">替代 Linux netlink：Exit/子网变化时回调 Kotlin 重建 VpnService</div>
+        </div>
+        <div class="mod" data-mod="ffi-ctrl">
+          <div class="mod-name">控制与状态查询</div>
+          <div class="mod-sub">直接复用 ControlRequest/Response：status / mesh / ping / set_exit / join</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="arrow-row">
+      <span>↕</span>
+      <span class="arrow-pill">直接调用 Workspace 纯 Rust Crates（复用率 > 90%）</span>
+    </div>
+
+    <!-- Layer 4: Core Rust -->
+    <div class="layer" id="L-core">
+      <div class="layer-head">
+        <div class="layer-title">核心引擎层 · 100% 纯 Rust（零 C / OpenSSL 依赖，无痛交叉编译）</div>
+        <span class="tag t-rust">aarch64-linux-android · armv7 · x86_64</span>
+      </div>
+      <div class="boxes">
+        <div class="mod" data-mod="core-dp">
+          <div class="mod-name">hypha-node 数据面 & tun-rs</div>
+          <div class="mod-sub">tun-rs::from_raw_fd 接管 fd，数据面/控制面锁分离，支持热换 fd</div>
+        </div>
+        <div class="mod" data-mod="core-proto">
+          <div class="mod-name">hypha-crypto / router / protocol</div>
+          <div class="mod-sub">Noise IK 加密、Gossip 路由、ACL/CRL、NodeInfo (android/arm64)</div>
+        </div>
+        <div class="mod" data-mod="core-nat">
+          <div class="mod-name">hypha-nat / transport / dns</div>
+          <div class="mod-sub">STUN 打洞、UDP+TCP 回退、内置 MagicDNS（响应虚拟 DNS IP:53）</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="ci-strip">
+    <div><strong>零本地环境构建链路（GitHub Actions 全自动出 APK）：</strong></div>
+    <div class="ci-chain">
+      <span class="ci-node">cargo-ndk (arm64-v8a)</span>
+      <span>→</span>
+      <span class="ci-node">uniffi-bindgen (Kotlin)</span>
+      <span>→</span>
+      <span class="ci-node">./gradlew assembleRelease</span>
+      <span>→</span>
+      <span class="ci-node">hypha-android-arm64.apk</span>
+    </div>
+  </div>
+</div>
+
+<script>
+const FLOWS = {
+  tun: {
+    title: "链路 1：免 Root 启动与 TUN 接管（彻底杜绝流量死循环）",
+    layers: ["L-service", "L-ffi", "L-core"],
+    mods: ["vpn-builder", "ffi-life", "core-dp"],
+    steps: [
+      "用户点击主开关，Kotlin 调 VpnService.Builder 配置 100.64.x.x/10、MTU 1280 与初始子网路由。",
+      "调用 addDisallowedApplication(packageName) 把 Hypha 自身排除出 VPN，底层 UDP/TCP 密文绝不会回环。",
+      "builder.establish() 返回 ParcelFileDescriptor，将其 RawFd 经 UniFFI 传入 hypha-android。",
+      "hypha-node 通过 tun-rs::from_raw_fd 接管该 fd，直接启动数据面转发与 Gossip 组网。"
+    ]
+  },
+  handover: {
+    title: "链路 2：Wi-Fi ↔ 5G 切网毫秒级自愈",
+    layers: ["L-service", "L-ffi", "L-core"],
+    mods: ["net-cb", "ffi-ctrl", "core-nat"],
+    steps: [
+      "ConnectivityManager.NetworkCallback 捕获底层网络切换（如走出家门 Wi-Fi 掉线切 5G）。",
+      "HyphaVpnService 回调 UniFFI 接口 notify_network_changed()，无需重启 VpnService 或销毁 TUN。",
+      "hypha-transport 重绑底层 UDP Socket，hypha-nat 立刻发一轮 STUN 探测新公网映射。",
+      "通过中继节点快速协调打洞，保留既有 Noise 会话或 1-RTT 恢复直连，聊天/SSH 不断线。"
+    ]
+  },
+  exit: {
+    title: "链路 3：全局出口（Exit Node）与远端子网热切换",
+    layers: ["L-ui", "L-service", "L-ffi", "L-core"],
+    mods: ["ui-tabs", "vpn-builder", "ffi-cb", "core-dp"],
+    steps: [
+      "用户在「路由与出口」点选 routeros 出口或打开接收远端子网，调用 ControlRequest::SetExitNode。",
+      "AndroidRouteBackend 替代桌面端 netlink，向 Kotlin 回调期望的路由集合（含 0.0.0.0/0 与远端 CIDR）。",
+      "Kotlin 用新路由重建 VpnService.Builder 并 establish() 拿到新 tun_fd，随后关闭旧 fd。",
+      "Rust 数据面通过 swap_tun(new_fd) 原子切换读写句柄，不中断任何对端加密隧道。"
+    ]
+  },
+  dns: {
+    title: "链路 4：扫码秒入网 & 内置 MagicDNS 解析",
+    layers: ["L-ui", "L-service", "L-core"],
+    mods: ["ui-qr", "vpn-builder", "core-proto", "core-nat"],
+    steps: [
+      "CameraX 扫描桌面端或 Unraid 生成的邀请二维码，Rust 离线校验签名并自动完成入网生成 node.toml。",
+      "VpnService.Builder 配置 addDnsServer(\"100.100.100.100\") 与 addSearchDomain(\"hypha\")。",
+      "手机访问 unraid.hypha 时，DNS 请求经 TUN 进入 hypha-node 虚拟 DNS 处理器，直接返回 100.64.0.200。",
+      "非 *.hypha 公网域名自动透传至系统上游 DNS，同时本机上报 NodeInfo (android/arm64) 给全网。"
+    ]
+  }
+};
+
+function selectFlow(key) {
+  const f = FLOWS[key];
+  document.querySelectorAll(".flow-btn").forEach(b => b.classList.toggle("active", b.dataset.flow === key));
+  document.querySelectorAll(".layer").forEach(l => l.classList.toggle("highlight", f.layers.includes(l.id)));
+  document.querySelectorAll(".mod").forEach(m => m.classList.toggle("hot", f.mods.includes(m.dataset.mod)));
+
+  document.getElementById("flow-panel").innerHTML = `
+    <div style="font-weight:700;font-size:13.5px;color:var(--a-brand)">${f.title}</div>
+    <div class="flow-steps">
+      ${f.steps.map((txt, i) => `
+        <div class="step">
+          <div class="step-num">STEP ${i + 1}</div>
+          <div class="step-text">${txt}</div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+document.querySelectorAll(".flow-btn").forEach(b => b.addEventListener("click", () => selectFlow(b.dataset.flow)));
+selectFlow("tun");
+</script>
+</body>
+</html>

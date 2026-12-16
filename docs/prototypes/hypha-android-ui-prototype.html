@@ -1,0 +1,755 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hypha Android 移动端交互原型</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background, transparent);
+    color: var(--foreground, #0f172a);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Roboto", "PingFang SC", sans-serif);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .proto-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 14px; padding: 8px 10px; border-radius: var(--radius, 10px);
+    background: var(--muted, #f1f5f9); border: 1px solid var(--border, #e2e8f0);
+    font-size: 12px; color: var(--muted-foreground, #475569);
+  }
+  .proto-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .proto-label { font-weight: 600; margin-right: 2px; }
+  .proto-btn {
+    border: 1px solid var(--border, #cbd5e1); background: var(--card, #ffffff); color: var(--foreground, #0f172a);
+    padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .proto-btn:hover { background: var(--accent, #e2e8f0); color: var(--accent-foreground, #0f172a); }
+  .proto-btn.active { background: #0d9488; color: #ffffff; border-color: #0d9488; }
+
+  .stage {
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; align-items: flex-start;
+  }
+
+  /* Android Phone Frame */
+  .phone {
+    --m-bg: #f6f8fa;
+    --m-card: #ffffff;
+    --m-subtle: #eef3f7;
+    --m-text: #0f172a;
+    --m-muted: #64748b;
+    --m-quiet: #94a3b8;
+    --m-border: #e2e8f0;
+    --m-border-strong: #cbd5e1;
+    --m-brand: #0d9488;
+    --m-brand-soft: rgba(13, 148, 136, 0.12);
+    --m-brand-text: #0f766e;
+    --m-ok: #10b981;
+    --m-ok-soft: rgba(16, 185, 129, 0.13);
+    --m-ok-text: #047857;
+    --m-purple: #7c3aed;
+    --m-purple-soft: rgba(124, 58, 237, 0.12);
+    --m-purple-text: #6d28d9;
+    --m-amber: #d97706;
+    --m-amber-soft: rgba(245, 158, 11, 0.15);
+    --m-amber-text: #b45309;
+    --m-danger: #dc2626;
+    --m-danger-soft: rgba(239, 68, 68, 0.12);
+    --m-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+
+    width: 372px;
+    border-radius: 34px;
+    border: 8px solid #1e293b;
+    background: var(--m-bg);
+    color: var(--m-text);
+    box-shadow: 0 18px 42px rgba(15, 23, 42, 0.18);
+    overflow: hidden;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    font-size: 13px;
+  }
+  .phone[data-theme="dark"] {
+    --m-bg: #0e1318;
+    --m-card: #161f28;
+    --m-subtle: #1e2936;
+    --m-text: #f1f5f9;
+    --m-muted: #94a3b8;
+    --m-quiet: #64748b;
+    --m-border: #253140;
+    --m-border-strong: #334155;
+    --m-brand: #14b8a6;
+    --m-brand-soft: rgba(20, 184, 166, 0.17);
+    --m-brand-text: #5eead4;
+    --m-ok: #34d399;
+    --m-ok-soft: rgba(16, 185, 129, 0.17);
+    --m-ok-text: #6ee7b7;
+    --m-purple: #a78bfa;
+    --m-purple-soft: rgba(167, 139, 250, 0.17);
+    --m-purple-text: #c4b5fd;
+    --m-amber: #fbbf24;
+    --m-amber-soft: rgba(245, 158, 11, 0.2);
+    --m-amber-text: #fcd34d;
+    --m-danger: #f87171;
+    --m-danger-soft: rgba(239, 68, 68, 0.18);
+    border-color: #0b0f14;
+  }
+
+  .status-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 20px 6px; font-size: 11.5px; font-weight: 600;
+    color: var(--m-text);
+  }
+  .status-icons { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: 0.85; }
+  .vpn-key {
+    font-size: 10px; padding: 1px 5px; border-radius: 4px;
+    background: var(--m-brand-soft); color: var(--m-brand-text); font-weight: 700;
+  }
+
+  .screen-body {
+    flex: 1;
+    padding: 8px 14px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-height: 585px;
+    max-height: 615px;
+    overflow-y: auto;
+  }
+
+  .app-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 2px 2px 4px;
+  }
+  .app-brand { display: flex; align-items: center; gap: 8px; }
+  .logo {
+    width: 28px; height: 28px; border-radius: 8px; background: var(--m-brand); color: #fff;
+    display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 14px;
+  }
+  .app-title { font-size: 17px; font-weight: 700; line-height: 1.1; }
+  .app-sub { font-size: 11px; color: var(--m-muted); font-family: var(--m-mono); }
+
+  .hero-card {
+    background: var(--m-card); border: 1px solid var(--m-border); border-radius: 16px;
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .hero-card.exit-active { border-color: var(--m-purple); }
+  .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .status-line { display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 15px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+
+  /* Large thumb switch */
+  .big-switch {
+    width: 50px; height: 28px; border-radius: 99px; background: var(--m-border-strong);
+    border: none; padding: 0; position: relative; cursor: pointer; flex-shrink: 0;
+  }
+  .big-switch.on { background: var(--m-brand); }
+  .big-switch::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px;
+    border-radius: 50%; background: #fff; transition: transform 0.15s;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+  }
+  .big-switch.on::after { transform: translateX(22px); }
+
+  .sm-switch {
+    width: 38px; height: 22px; border-radius: 99px; background: var(--m-border-strong);
+    border: none; padding: 0; position: relative; cursor: pointer; flex-shrink: 0;
+  }
+  .sm-switch.on { background: var(--m-brand); }
+  .sm-switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px;
+    border-radius: 50%; background: #fff; transition: transform 0.15s;
+  }
+  .sm-switch.on::after { transform: translateX(16px); }
+
+  .chip-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-family: var(--m-mono); font-size: 11.5px;
+    padding: 3px 8px; border-radius: 7px;
+    background: var(--m-subtle); border: 1px solid var(--m-border); color: var(--m-text);
+    cursor: pointer;
+  }
+  .chip.copied { border-color: var(--m-ok); background: var(--m-ok-soft); color: var(--m-ok-text); }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 2px 7px; border-radius: 99px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  }
+  .b-ok { background: var(--m-ok-soft); color: var(--m-ok-text); }
+  .b-brand { background: var(--m-brand-soft); color: var(--m-brand-text); }
+  .b-purple { background: var(--m-purple-soft); color: var(--m-purple-text); }
+  .b-amber { background: var(--m-amber-soft); color: var(--m-amber-text); }
+  .b-muted { background: var(--m-subtle); color: var(--m-muted); border: 1px solid var(--m-border); font-family: var(--m-mono); font-weight: 500; }
+  .b-legacy { border: 1px dashed var(--m-border-strong); color: var(--m-quiet); font-weight: 500; }
+
+  .hero-foot {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; color: var(--m-muted); padding-top: 8px; border-top: 1px solid var(--m-border);
+    font-family: var(--m-mono);
+  }
+
+  .filter-scroll { display: flex; gap: 5px; overflow-x: auto; padding-bottom: 2px; }
+  .pill {
+    border: 1px solid var(--m-border); background: var(--m-card); color: var(--m-muted);
+    padding: 5px 10px; border-radius: 99px; font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+  }
+  .pill.active { background: var(--m-brand-soft); color: var(--m-brand-text); border-color: transparent; font-weight: 600; }
+  .pill.warn.active { background: var(--m-amber-soft); color: var(--m-amber-text); }
+
+  .card {
+    background: var(--m-card); border: 1px solid var(--m-border); border-radius: 14px; overflow: hidden;
+  }
+  .card-pad { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .sec-title { font-size: 12px; font-weight: 700; color: var(--m-muted); padding: 2px 4px; }
+
+  .peer-row {
+    padding: 11px 13px; border-top: 1px solid var(--m-border); cursor: pointer;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .peer-row:first-child { border-top: none; }
+  .peer-row:active { background: var(--m-subtle); }
+  .peer-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .peer-name-g { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .peer-name { font-weight: 650; font-size: 13.5px; }
+
+  .m-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 14px; border-top: 1px solid var(--m-border);
+  }
+  .m-row:first-child { border-top: none; }
+  .m-row-k { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+  .m-row-t { font-weight: 600; font-size: 13px; }
+  .m-row-s { font-size: 11.5px; color: var(--m-muted); }
+
+  .m-btn {
+    border: 1px solid var(--m-border-strong); background: var(--m-card); color: var(--m-text);
+    padding: 9px 14px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer;
+    width: 100%; text-align: center;
+  }
+  .m-btn.primary { background: var(--m-brand); color: #fff; border-color: transparent; }
+  .m-btn.sm { width: auto; padding: 5px 10px; font-size: 11.5px; border-radius: 8px; }
+
+  /* Bottom Navigation (Material 3) */
+  .bottom-nav {
+    display: grid; grid-template-columns: repeat(3, 1fr);
+    background: var(--m-card); border-top: 1px solid var(--m-border);
+    padding: 7px 8px 12px;
+  }
+  .bnav-item {
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+    cursor: pointer; color: var(--m-muted); font-size: 11px; font-weight: 500;
+  }
+  .bnav-icon {
+    padding: 3px 16px; border-radius: 99px; font-size: 14px; line-height: 1.3;
+  }
+  .bnav-item.active { color: var(--m-brand-text); font-weight: 700; }
+  .bnav-item.active .bnav-icon { background: var(--m-brand-soft); }
+
+  /* Bottom Sheet Modal inside Phone */
+  .sheet-backdrop {
+    position: absolute; inset: 0; background: rgba(0,0,0,0.45);
+    display: flex; align-items: flex-end; z-index: 20;
+  }
+  .sheet {
+    width: 100%; background: var(--m-card); border-radius: 20px 20px 0 0;
+    padding: 12px 16px 18px; display: flex; flex-direction: column; gap: 10px;
+    border-top: 1px solid var(--m-border);
+  }
+  .sheet-handle { width: 36px; height: 4px; border-radius: 99px; background: var(--m-border-strong); margin: 0 auto 2px; }
+
+  /* QR Scanner Simulation */
+  .qr-cam {
+    height: 210px; border-radius: 16px; background: radial-gradient(circle at center, #1e293b 0%, #090d12 100%);
+    position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; color: #e2e8f0; overflow: hidden; border: 1px solid var(--m-border-strong);
+  }
+  .qr-box {
+    width: 116px; height: 116px; border: 2px solid #14b8a6; border-radius: 14px;
+    box-shadow: 0 0 0 999px rgba(0,0,0,0.38); position: relative;
+  }
+  .qr-line {
+    position: absolute; left: 8px; right: 8px; top: 50%; height: 2px; background: #5eead4;
+    box-shadow: 0 0 8px #14b8a6;
+  }
+
+  /* Android Shade / QS Tile Simulation */
+  .shade {
+    background: #12151a; color: #f1f5f9; padding: 14px; border-radius: 18px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .qs-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .qs-tile {
+    border-radius: 16px; padding: 11px 12px; display: flex; flex-direction: column; gap: 3px;
+    cursor: pointer; background: #232830; color: #cbd5e1;
+  }
+  .qs-tile.on { background: #0d9488; color: #ffffff; }
+  .notif-card {
+    background: #1e242c; border-radius: 16px; padding: 12px 13px;
+    display: flex; flex-direction: column; gap: 7px; border: 1px solid #2d3643;
+  }
+  .notif-actions { display: flex; gap: 14px; padding-top: 4px; font-size: 12px; font-weight: 600; color: #5eead4; }
+
+  /* Side Annotation Panel */
+  .notes-panel {
+    flex: 1; min-width: 240px; max-width: 360px;
+    background: var(--card, #ffffff); border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius, 12px); padding: 14px 16px;
+    display: flex; flex-direction: column; gap: 10px; font-size: 12.5px;
+  }
+  .notes-panel h3 { margin: 0; font-size: 14px; }
+  .note-item { padding-top: 8px; border-top: 1px solid var(--border, #e2e8f0); line-height: 1.5; color: var(--muted-foreground, #475569); }
+  .note-item strong { color: var(--foreground, #0f172a); }
+
+  .m-toast {
+    position: absolute; bottom: 72px; left: 50%; transform: translateX(-50%);
+    background: #0f172a; color: #fff; padding: 6px 12px; border-radius: 99px;
+    font-size: 11.5px; white-space: nowrap; z-index: 30; opacity: 0; pointer-events: none;
+    transition: opacity 0.16s;
+  }
+  .m-toast.show { opacity: 0.96; }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+  <div class="proto-group">
+    <span class="proto-label">场景切换：</span>
+    <button class="proto-btn active" data-scene="main">主应用（3 Tab）</button>
+    <button class="proto-btn" data-scene="onboard">扫码入网</button>
+    <button class="proto-btn" data-scene="shade">下拉通知栏 & 快捷磁贴</button>
+  </div>
+  <div class="proto-group">
+    <span class="proto-label">主题：</span>
+    <button class="proto-btn active" data-theme="light">浅色</button>
+    <button class="proto-btn" data-theme="dark">深色</button>
+  </div>
+</div>
+
+<div class="stage">
+  <div id="phone-mount"></div>
+  <div class="notes-panel">
+    <h3>Android 端核心 UX 设计要点</h3>
+    <div class="note-item"><strong>1. 单手优先 3-Tab 结构</strong><br>舍弃桌面端宽屏拓扑矩阵与 ACL 编辑器，收敛为「设备 / 路由与出口 / 设置」，所有核心操作都在拇指热区内。</div>
+    <div class="note-item"><strong>2. 扫码一秒入网</strong><br>点击上方「扫码入网」体验：直接调用 CameraX 扫描桌面端/Unraid 邀请码二维码，离线验签后拉起系统 VPN 授权即连。</div>
+    <div class="note-item"><strong>3. 设备卡片 + 底部抽屉（Bottom Sheet）</strong><br>列表中直接展示全员版本号（旧版琥珀标示）与 IP/MagicDNS 单手复制 Chip；点任意设备弹出底部抽屉查看平台、流量并一键 Ping。</div>
+    <div class="note-item"><strong>4. Android 专属实用能力</strong><br>下拉快捷磁贴（QS Tile）免开 App 秒切开关；设置页内置「分应用绕过 VPN」与「电池优化白名单检测」，解决移动端痛点。</div>
+  </div>
+</div>
+
+<script>
+const LATEST = "0.2.3";
+const PEERS = [
+  { id: 1, name: "routeros", ip: "100.64.0.4", dns: "routeros.hypha", version: "0.2.1", platform: "RouterOS · amd64", roles: ["Exit", "1 子网"], direct: true, rtt: 14, rx: "180 MB", tx: "42 MB" },
+  { id: 2, name: "unraid", ip: "100.64.0.200", dns: "unraid.hypha", version: "0.2.3", platform: "Linux · x86_64 (Unraid)", roles: [], direct: true, rtt: 16, rx: "420 MB", tx: "12 MB" },
+  { id: 3, name: "ecs", ip: "100.64.0.1", dns: "ecs.hypha", version: "0.2.3", platform: "Linux · x86_64", roles: ["Relay"], direct: true, rtt: 22, rx: "65 MB", tx: "19 MB" },
+  { id: 4, name: "mac", ip: "100.64.0.2", dns: "mac.hypha", version: "0.2.2", platform: "macOS · arm64", roles: [], direct: false, rtt: 35, rx: "14 MB", tx: "8 MB" },
+  { id: 5, name: "win", ip: "100.64.0.3", dns: "win.hypha", version: null, platform: null, roles: [], direct: false, rtt: 38, rx: "2 MB", tx: "1 MB" }
+];
+
+let s = {
+  scene: "main", // main | onboard | shade
+  theme: "light",
+  tab: "devices", // devices | routes | settings
+  connected: true,
+  exitNode: null, // null | "routeros"
+  acceptRoutes: true,
+  filter: "all",
+  sheetPeer: null,
+  pingMsg: "",
+  copied: "",
+  scanned: false,
+  alwaysOn: true,
+  bypassChina: true,
+  logsOpen: false
+};
+
+function toast(msg) {
+  const el = document.getElementById("m-toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(window.__mt);
+  window.__mt = setTimeout(() => el.classList.remove("show"), 1500);
+}
+
+function copy(e, val) {
+  e.stopPropagation();
+  s.copied = val;
+  if (navigator.clipboard) navigator.clipboard.writeText(val).catch(() => {});
+  render();
+  toast("已复制 " + val);
+  setTimeout(() => { if (s.copied === val) { s.copied = ""; render(); } }, 1300);
+}
+
+function verBadge(p) {
+  if (!p.version) return `<span class="badge b-legacy">未上报</span>`;
+  if (p.version !== LATEST) return `<span class="badge b-amber">v${p.version} · 旧版</span>`;
+  return `<span class="badge b-muted">v${p.version}</span>`;
+}
+
+function renderDevicesTab() {
+  const outdated = PEERS.filter(p => !p.version || p.version !== LATEST).length;
+  const list = PEERS.filter(p => {
+    if (s.filter === "direct" && !p.direct) return false;
+    if (s.filter === "relay" && p.direct) return false;
+    if (s.filter === "outdated" && p.version === LATEST) return false;
+    return true;
+  });
+
+  return `
+    <div class="app-bar">
+      <div class="app-brand">
+        <div class="logo">H</div>
+        <div>
+          <div class="app-title">Hypha</div>
+          <div class="app-sub">main · 100.64.0.0/10</div>
+        </div>
+      </div>
+      <span class="badge b-muted">v${LATEST}</span>
+    </div>
+
+    <div class="hero-card ${s.connected && s.exitNode ? "exit-active" : ""}">
+      <div class="hero-top">
+        <div>
+          <div class="status-line">
+            <span class="dot" style="background:${!s.connected ? "var(--m-quiet)" : s.exitNode ? "var(--m-purple)" : "var(--m-ok)"}"></span>
+            <span>${!s.connected ? "已断开" : s.exitNode ? "全局出口 · " + s.exitNode : "已连接"}</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--m-muted);margin-top:2px">
+            ${s.connected ? "5 台对端在线 · Wi-Fi (自动切网保护)" : "点击右侧开关启动 VPN"}
+          </div>
+        </div>
+        <button class="big-switch ${s.connected ? "on" : ""}" onclick="s.connected=!s.connected;render();toast(s.connected?'VPN 已连接':'VPN 已暂停')"></button>
+      </div>
+      <div class="chip-row">
+        <span class="chip ${s.copied === "100.64.0.6" ? "copied" : ""}" onclick="copy(event,'100.64.0.6')">100.64.0.6 ❐</span>
+        <span class="chip ${s.copied === "pixel.hypha" ? "copied" : ""}" onclick="copy(event,'pixel.hypha')">pixel.hypha ❐</span>
+      </div>
+      <div class="hero-foot">
+        <span>↓ 24.5 KB/s  ↑ 6.1 KB/s</span>
+        <span>Android · arm64</span>
+      </div>
+    </div>
+
+    <div class="filter-scroll">
+      <button class="pill ${s.filter === "all" ? "active" : ""}" onclick="s.filter='all';render()">全部 5</button>
+      <button class="pill ${s.filter === "direct" ? "active" : ""}" onclick="s.filter='direct';render()">直连 3</button>
+      <button class="pill ${s.filter === "relay" ? "active" : ""}" onclick="s.filter='relay';render()">中继 2</button>
+      <button class="pill warn ${s.filter === "outdated" ? "active" : ""}" onclick="s.filter='outdated';render()">旧版本 ${outdated}</button>
+    </div>
+
+    <div class="card">
+      ${list.map(p => `
+        <div class="peer-row" onclick="s.sheetPeer=${p.id};s.pingMsg='';render()">
+          <div class="peer-head">
+            <div class="peer-name-g">
+              <span class="dot" style="background:${p.direct ? "var(--m-ok)" : "var(--m-purple)"}"></span>
+              <span class="peer-name">${p.name}</span>
+              ${p.roles.map(r => `<span class="badge ${r === "1 子网" ? "b-brand" : "b-purple"}">${r}</span>`).join("")}
+              ${verBadge(p)}
+            </div>
+            <span class="badge ${p.direct ? "b-ok" : "b-purple"}">${p.rtt} ms</span>
+          </div>
+          <div class="chip-row">
+            <span class="chip ${s.copied === p.ip ? "copied" : ""}" onclick="copy(event,'${p.ip}')">${p.ip} ❐</span>
+            <span class="chip ${s.copied === p.dns ? "copied" : ""}" onclick="copy(event,'${p.dns}')">${p.dns} ❐</span>
+          </div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+function renderRoutesTab() {
+  return `
+    <div class="app-bar">
+      <div class="app-title">路由与出口</div>
+      <span class="badge ${s.exitNode ? "b-purple" : "b-brand"}">${s.exitNode ? "出口：" + s.exitNode : "直接上网"}</span>
+    </div>
+
+    <div class="sec-title">全局出口节点（Exit Node）</div>
+    <div class="card">
+      <div class="m-row" style="cursor:pointer" onclick="s.exitNode=null;render();toast('已切换为直接上网')">
+        <div class="m-row-k">
+          <span class="m-row-t">直接上网（关闭出口）</span>
+          <span class="m-row-s">仅 Mesh 网段流量走加密隧道</span>
+        </div>
+        <span style="color:${!s.exitNode ? "var(--m-brand)" : "var(--m-quiet)"};font-size:17px">${!s.exitNode ? "◉" : "○"}</span>
+      </div>
+      <div class="m-row" style="cursor:pointer" onclick="s.exitNode='routeros';render();toast('全局出口已热切换至 routeros')">
+        <div class="m-row-k">
+          <span class="m-row-t">routeros <span class="badge b-ok">直连 · 14 ms</span></span>
+          <span class="m-row-s mono">100.64.0.4 · RouterOS · v0.2.1</span>
+        </div>
+        <span style="color:${s.exitNode === "routeros" ? "var(--m-purple)" : "var(--m-quiet)"};font-size:17px">${s.exitNode === "routeros" ? "◉" : "○"}</span>
+      </div>
+    </div>
+
+    <div class="sec-title">远端子网路由</div>
+    <div class="card">
+      <div class="m-row">
+        <div class="m-row-k">
+          <span class="m-row-t">接收远端子网</span>
+          <span class="m-row-s">自动热更新 VpnService 路由表</span>
+        </div>
+        <button class="sm-switch ${s.acceptRoutes ? "on" : ""}" onclick="s.acceptRoutes=!s.acceptRoutes;render()"></button>
+      </div>
+      ${s.acceptRoutes ? `
+        <div class="m-row" style="cursor:pointer" onclick="copy(event,'192.168.16.0/24')">
+          <div class="m-row-k">
+            <span class="m-row-t mono">192.168.16.0/24</span>
+            <span class="m-row-s">经由 routeros (100.64.0.4)</span>
+          </div>
+          <span class="badge b-ok">直连 · 14 ms</span>
+        </div>
+      ` : ""}
+    </div>
+
+    <div style="font-size:11.5px;color:var(--m-muted);padding:2px 4px;line-height:1.5">
+      提示：移动端默认关闭「通告本机为出口/子网」以节省电量；切换出口或子网会无感热替换 TUN，不断开已有对端连接。
+    </div>
+  `;
+}
+
+function renderSettingsTab() {
+  return `
+    <div class="app-bar">
+      <div class="app-title">设置</div>
+      <span class="badge b-muted">v${LATEST}</span>
+    </div>
+
+    <div class="sec-title">网络与保活</div>
+    <div class="card">
+      <div class="m-row">
+        <div class="m-row-k">
+          <span class="m-row-t">分应用绕过 VPN</span>
+          <span class="m-row-s">已排除 3 个局域网/网银应用</span>
+        </div>
+        <span style="color:var(--m-quiet)">›</span>
+      </div>
+      <div class="m-row">
+        <div class="m-row-k">
+          <span class="m-row-t">始终开启的 VPN（Always-on）</span>
+          <span class="m-row-s">系统重启后自动重连</span>
+        </div>
+        <button class="sm-switch ${s.alwaysOn ? "on" : ""}" onclick="s.alwaysOn=!s.alwaysOn;render()"></button>
+      </div>
+      <div class="m-row" style="cursor:pointer" onclick="toast('已加入系统电池优化白名单')">
+        <div class="m-row-k">
+          <span class="m-row-t">后台电池优化</span>
+          <span class="m-row-s">防止息屏被系统杀后台</span>
+        </div>
+        <span class="badge b-ok">已放行</span>
+      </div>
+    </div>
+
+    <div class="sec-title">更新与诊断</div>
+    <div class="card">
+      <div class="m-row" style="cursor:pointer" onclick="toast('当前 v${LATEST} 已是最新版本')">
+        <div class="m-row-k">
+          <span class="m-row-t">检查版本更新</span>
+          <span class="m-row-s">当前 v${LATEST} · 稳定版</span>
+        </div>
+        <button class="m-btn sm">检查</button>
+      </div>
+      <div class="m-row" style="cursor:pointer" onclick="s.logsOpen=!s.logsOpen;render()">
+        <div class="m-row-k">
+          <span class="m-row-t">运行日志</span>
+          <span class="m-row-s">默认折叠，排障时展开</span>
+        </div>
+        <span style="color:var(--m-quiet)">${s.logsOpen ? "⌃" : "⌄"}</span>
+      </div>
+      ${s.logsOpen ? `
+        <div style="background:#0d1117;color:#c9d1d9;font-family:var(--m-mono);font-size:10.5px;padding:10px 12px;white-space:pre;overflow-x:auto;border-top:1px solid var(--m-border)">23:14:02 INFO vpn_service: tun fd=48 ready
+23:14:03 INFO nat: wifi->5g handover ok (118ms)
+23:14:05 INFO gossip: peer routeros v0.2.1</div>
+      ` : ""}
+      <div class="m-row" style="cursor:pointer" onclick="toast('已分享脱敏诊断包')">
+        <div class="m-row-k">
+          <span class="m-row-t">导出脱敏诊断包</span>
+          <span class="m-row-s">自动去除私钥与邀请码</span>
+        </div>
+        <span style="color:var(--m-quiet)">↗</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="m-row" style="cursor:pointer" onclick="s.scene='onboard';s.scanned=false;render()">
+        <span class="m-row-t" style="color:var(--m-danger)">切换或退出当前网络</span>
+        <span style="color:var(--m-quiet)">›</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderOnboard() {
+  return `
+    <div class="screen-body" style="justify-content:center;gap:14px">
+      <div style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:6px">
+        <div class="logo" style="width:46px;height:46px;border-radius:14px;font-size:22px">H</div>
+        <div style="font-size:19px;font-weight:700">加入 Hypha 网络</div>
+        <div style="font-size:12px;color:var(--m-muted)">扫描桌面端或 Unraid 生成的邀请二维码，免配置入网</div>
+      </div>
+
+      ${!s.scanned ? `
+        <div class="qr-cam">
+          <div class="qr-box"><div class="qr-line"></div></div>
+          <div style="font-size:11.5px;opacity:0.85">将邀请二维码放入框内自动识别</div>
+        </div>
+        <button class="m-btn primary" onclick="s.scanned=true;render()">模拟扫码成功（点击体验）</button>
+        <button class="m-btn" onclick="s.scanned=true;render()">手动粘贴邀请码（hypha2_…）</button>
+      ` : `
+        <div class="card card-pad">
+          <div style="display:flex;align-items:center;justify-content:space-between">
+            <strong>邀请码验签通过</strong>
+            <span class="badge b-ok">✓ 签名有效</span>
+          </div>
+          <div class="m-row" style="padding:8px 0"><span class="m-row-s">目标网络</span><strong>main</strong></div>
+          <div class="m-row" style="padding:8px 0"><span class="m-row-s">分配设备名</span><strong>pixel</strong></div>
+          <div class="m-row" style="padding:8px 0"><span class="m-row-s">分配虚拟 IP</span><strong class="mono">100.64.0.6</strong></div>
+        </div>
+        <button class="m-btn primary" onclick="s.scene='main';s.tab='devices';s.connected=true;render();toast('已授权 VpnService 并成功加入 main')">授权系统 VPN 并加入网络</button>
+        <button class="m-btn" onclick="s.scanned=false;render()">重新扫码</button>
+      `}
+    </div>
+  `;
+}
+
+function renderShade() {
+  return `
+    <div class="screen-body" style="background:#090c10;color:#f1f5f9">
+      <div style="font-size:11.5px;color:#94a3b8;text-align:center;margin-bottom:2px">Android 系统下拉快捷面板预览</div>
+      <div class="shade">
+        <div class="qs-grid">
+          <div class="qs-tile on">
+            <span style="font-weight:700;font-size:12.5px">Wi-Fi</span>
+            <span style="font-size:11px;opacity:0.85">Home-5G</span>
+          </div>
+          <div class="qs-tile ${s.connected ? "on" : ""}" onclick="s.connected=!s.connected;render()">
+            <span style="font-weight:700;font-size:12.5px">Hypha VPN</span>
+            <span style="font-size:11px;opacity:0.85">${s.connected ? "main · 5 在线" : "已暂停（点击开启）"}</span>
+          </div>
+          <div class="qs-tile">
+            <span style="font-weight:700;font-size:12.5px">蓝牙</span>
+            <span style="font-size:11px;opacity:0.75">已开启</span>
+          </div>
+          <div class="qs-tile">
+            <span style="font-weight:700;font-size:12.5px">移动数据</span>
+            <span style="font-size:11px;opacity:0.75">5G</span>
+          </div>
+        </div>
+
+        <div class="notif-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:#94a3b8">
+            <span><strong style="color:#5eead4">Hypha</strong> · 前台 VPN 服务</span>
+            <span>现在</span>
+          </div>
+          <div style="font-weight:650;font-size:13px">
+            ${s.connected ? "已连接 main · 5 台对端在线" : "连接已暂停"}
+          </div>
+          <div style="font-size:11.5px;color:#94a3b8;font-family:var(--m-mono)">
+            100.64.0.6 · ↓ 24.5 KB/s  ↑ 6.1 KB/s
+          </div>
+          <div class="notif-actions">
+            <span style="cursor:pointer" onclick="s.connected=!s.connected;render()">${s.connected ? "暂停连接" : "恢复连接"}</span>
+            <span style="cursor:pointer" onclick="toast('已复制 100.64.0.6')">复制本机 IP</span>
+            <span style="cursor:pointer" onclick="s.scene='main';render()">打开应用</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSheet() {
+  if (!s.sheetPeer) return "";
+  const p = PEERS.find(x => x.id === s.sheetPeer);
+  return `
+    <div class="sheet-backdrop" onclick="s.sheetPeer=null;render()">
+      <div class="sheet" onclick="event.stopPropagation()">
+        <div class="sheet-handle"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <div style="display:flex;align-items:center;gap:7px">
+            <strong style="font-size:16px">${p.name}</strong>
+            ${verBadge(p)}
+          </div>
+          <span class="badge ${p.direct ? "b-ok" : "b-purple"}">${p.direct ? "直连" : "中继"} · ${p.rtt} ms</span>
+        </div>
+        <div class="chip-row">
+          <span class="chip" onclick="copy(event,'${p.ip}')">${p.ip} ❐</span>
+          <span class="chip" onclick="copy(event,'${p.dns}')">${p.dns} ❐</span>
+        </div>
+        <div class="card">
+          <div class="m-row" style="padding:9px 12px"><span class="m-row-s">系统平台</span><span class="mono" style="font-size:11.5px">${p.platform || "早期协议节点"}</span></div>
+          <div class="m-row" style="padding:9px 12px"><span class="m-row-s">累计流量</span><span class="mono" style="font-size:11.5px">↓ ${p.rx} / ↑ ${p.tx}</span></div>
+        </div>
+        ${s.pingMsg ? `<div style="background:var(--m-subtle);padding:8px 10px;border-radius:8px;font-family:var(--m-mono);font-size:11px">${s.pingMsg}</div>` : ""}
+        <button class="m-btn primary" onclick="s.pingMsg='PING ${p.name} (${p.ip}): 4/4 已回复 · 平均 ${p.rtt} ms';render()">执行 Ping 探测</button>
+      </div>
+    </div>
+  `;
+}
+
+function render() {
+  let content = "";
+  let nav = "";
+  if (s.scene === "onboard") {
+    content = renderOnboard();
+  } else if (s.scene === "shade") {
+    content = renderShade();
+  } else {
+    const body = s.tab === "devices" ? renderDevicesTab() : s.tab === "routes" ? renderRoutesTab() : renderSettingsTab();
+    content = `<div class="screen-body">${body}</div>`;
+    nav = `
+      <div class="bottom-nav">
+        <div class="bnav-item ${s.tab === "devices" ? "active" : ""}" onclick="s.tab='devices';render()">
+          <span class="bnav-icon">⬡</span><span>设备</span>
+        </div>
+        <div class="bnav-item ${s.tab === "routes" ? "active" : ""}" onclick="s.tab='routes';render()">
+          <span class="bnav-icon">⇄</span><span>路由与出口</span>
+        </div>
+        <div class="bnav-item ${s.tab === "settings" ? "active" : ""}" onclick="s.tab='settings';render()">
+          <span class="bnav-icon">⚙</span><span>设置</span>
+        </div>
+      </div>
+    `;
+  }
+
+  document.getElementById("phone-mount").innerHTML = `
+    <div class="phone" data-theme="${s.theme}">
+      <div class="status-bar" style="${s.scene === "shade" ? "background:#090c10;color:#f1f5f9" : ""}">
+        <span>23:16</span>
+        <div class="status-icons">
+          ${s.connected ? `<span class="vpn-key">VPN</span>` : ""}
+          <span>5G</span>
+          <span>92%</span>
+        </div>
+      </div>
+      ${content}
+      ${nav}
+      ${renderSheet()}
+      <div id="m-toast" class="m-toast"></div>
+    </div>
+  `;
+}
+
+document.querySelectorAll("[data-scene]").forEach(b => b.addEventListener("click", () => {
+  s.scene = b.dataset.scene;
+  s.sheetPeer = null;
+  document.querySelectorAll("[data-scene]").forEach(x => x.classList.toggle("active", x === b));
+  render();
+}));
+document.querySelectorAll("[data-theme]").forEach(b => b.addEventListener("click", () => {
+  s.theme = b.dataset.theme;
+  document.querySelectorAll("[data-theme]").forEach(x => x.classList.toggle("active", x === b));
+  render();
+}));
+
+render();
+</script>
+</body>
+</html>

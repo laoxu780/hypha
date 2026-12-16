@@ -1,0 +1,669 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hypha 桌面端与 CLI — 节点版本号展示原型</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background, transparent);
+    color: var(--foreground, #0f172a);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .proto-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 12px; padding: 8px 10px; border-radius: var(--radius, 10px);
+    background: var(--muted, #f1f5f9); border: 1px solid var(--border, #e2e8f0);
+    font-size: 12px; color: var(--muted-foreground, #475569);
+  }
+  .proto-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .proto-label { font-weight: 600; opacity: 0.85; margin-right: 2px; }
+  .proto-btn {
+    border: 1px solid var(--border, #cbd5e1); background: var(--card, #ffffff); color: var(--foreground, #0f172a);
+    padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .proto-btn:hover { background: var(--accent, #e2e8f0); color: var(--accent-foreground, #0f172a); }
+  .proto-btn.active { background: #0d9488; color: #ffffff; border-color: #0d9488; }
+
+  /* Hypha App Window Mockup */
+  .app-shell {
+    --bg: #f8fafc;
+    --sidebar: #eef3f7;
+    --card: #ffffff;
+    --subtle: #f4f7fa;
+    --text: #0f172a;
+    --muted: #64748b;
+    --quiet: #94a3b8;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --brand: #0d9488;
+    --brand-soft: rgba(13, 148, 136, 0.11);
+    --brand-text: #0f766e;
+    --ok: #10b981;
+    --ok-soft: rgba(16, 185, 129, 0.12);
+    --ok-text: #047857;
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.11);
+    --purple-text: #6d28d9;
+    --amber: #d97706;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --amber-text: #b45309;
+    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, monospace);
+
+    border-radius: var(--radius, 12px);
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    color: var(--text);
+    overflow: hidden;
+    display: flex;
+    min-height: 540px;
+    font-size: 13px;
+  }
+  .app-shell[data-theme="dark"] {
+    --bg: #0f1419;
+    --sidebar: #141b22;
+    --card: #18212b;
+    --subtle: #1e2936;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --quiet: #64748b;
+    --border: #263241;
+    --border-strong: #334155;
+    --brand: #14b8a6;
+    --brand-soft: rgba(20, 184, 166, 0.16);
+    --brand-text: #5eead4;
+    --ok: #34d399;
+    --ok-soft: rgba(16, 185, 129, 0.16);
+    --ok-text: #6ee7b7;
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.16);
+    --purple-text: #c4b5fd;
+    --amber: #fbbf24;
+    --amber-soft: rgba(245, 158, 11, 0.18);
+    --amber-text: #fcd34d;
+  }
+
+  .sidebar {
+    width: 208px;
+    flex-shrink: 0;
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    padding: 14px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .traffic { display: flex; gap: 7px; margin-bottom: 4px; }
+  .tl { width: 11px; height: 11px; border-radius: 50%; background: var(--border-strong); }
+  .brand-row { display: flex; align-items: center; gap: 9px; }
+  .brand-logo {
+    width: 30px; height: 30px; border-radius: 8px; background: var(--brand); color: #fff;
+    display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px;
+  }
+  .brand-name { font-weight: 700; font-size: 14px; line-height: 1.15; }
+  .brand-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .nav-list { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+  .nav-item {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 8px; font-size: 12.5px; color: var(--muted); cursor: pointer;
+  }
+  .nav-item.active {
+    background: var(--card); color: var(--text); font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+  }
+  .nav-pill {
+    font-size: 11px; padding: 1px 7px; border-radius: 99px;
+    background: var(--subtle); color: var(--muted); font-family: var(--mono);
+  }
+  .sidebar-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .sb-head { display: flex; align-items: center; justify-content: space-between; }
+  .sb-node { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .sb-rates {
+    background: var(--subtle); border-radius: 7px; padding: 6px 8px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .sb-rate-row { display: flex; justify-content: space-between; }
+  .sb-foot {
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 11px; color: var(--quiet);
+  }
+
+  .main {
+    flex: 1; min-width: 0; padding: 22px 24px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .h1 { font-size: 19px; font-weight: 700; margin: 0 0 3px; }
+  .sub { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .alert-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 99px;
+    background: var(--amber-soft); color: var(--amber-text); font-size: 11.5px; font-weight: 600;
+    cursor: pointer; border: 1px solid rgba(245, 158, 11, 0.28);
+  }
+  .alert-chip:hover { filter: brightness(0.96); }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 11px;
+    padding: 13px 15px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .self-grid {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .self-col { display: flex; flex-direction: column; gap: 4px; }
+  .k-label { font-size: 11.5px; color: var(--muted); }
+  .self-meta {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    font-size: 12px; color: var(--muted); padding-top: 8px; border-top: 1px solid var(--border);
+  }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-family: var(--mono); font-size: 11.5px;
+    padding: 2px 7px; border-radius: 5px;
+    background: var(--subtle); border: 1px solid var(--border); color: var(--muted);
+    cursor: pointer; transition: border-color 0.12s, background 0.12s;
+  }
+  .chip:hover { border-color: var(--brand); background: var(--brand-soft); color: var(--brand-text); }
+  .chip.copied { border-color: var(--ok); background: var(--ok-soft); color: var(--ok-text); }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .b-ok { background: var(--ok-soft); color: var(--ok-text); }
+  .b-purple { background: var(--purple-soft); color: var(--purple-text); }
+  .b-brand { background: var(--brand-soft); color: var(--brand-text); }
+  .b-amber { background: var(--amber-soft); color: var(--amber-text); }
+  .b-muted { background: var(--subtle); color: var(--muted); border: 1px solid var(--border); font-family: var(--mono); font-weight: 500; }
+  .b-legacy { background: transparent; color: var(--quiet); border: 1px dashed var(--border-strong); font-weight: 500; }
+
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .filter-bar { display: flex; gap: 4px; flex-wrap: wrap; }
+  .f-pill {
+    border: none; background: transparent; color: var(--muted);
+    padding: 5px 9px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .f-pill:hover { background: var(--subtle); color: var(--text); }
+  .f-pill.active { background: var(--brand-soft); color: var(--brand-text); font-weight: 600; }
+  .f-pill.warn.active { background: var(--amber-soft); color: var(--amber-text); }
+  .search-input {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    border-radius: 7px; padding: 5px 9px; font-size: 12px; width: 158px; outline: none;
+  }
+  .search-input:focus { border-color: var(--brand); }
+
+  .peer-list {
+    background: var(--card); border: 1px solid var(--border); border-radius: 11px; overflow: hidden;
+  }
+  .peer-item { border-top: 1px solid var(--border); }
+  .peer-item:first-child { border-top: none; }
+  .peer-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 11px 14px; cursor: pointer; transition: background 0.1s;
+  }
+  .peer-row:hover { background: var(--subtle); }
+  .peer-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1; }
+  .peer-dot { margin-top: 6px; }
+  .peer-info { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; }
+  .peer-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .peer-name { font-weight: 600; font-size: 13.5px; }
+  .peer-chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .peer-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .btn-sm {
+    border: 1px solid var(--border-strong); background: var(--card); color: var(--text);
+    padding: 4px 10px; border-radius: 7px; font-size: 12px; cursor: pointer;
+  }
+  .btn-sm:hover { background: var(--subtle); }
+  .chev { color: var(--quiet); font-size: 12px; width: 14px; text-align: center; }
+
+  .peer-detail {
+    background: var(--subtle); border-top: 1px solid var(--border);
+    padding: 10px 14px 12px 32px; display: flex; flex-direction: column; gap: 8px;
+    font-size: 12px;
+  }
+  .detail-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 8px 14px;
+  }
+  .d-cell { display: flex; flex-direction: column; gap: 2px; }
+  .d-k { font-size: 11px; color: var(--quiet); }
+  .d-v { color: var(--text); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .mono { font-family: var(--mono); }
+
+  /* CLI & Popover Preview Container */
+  .cli-box {
+    background: #0d1117; color: #e6edf3; border-radius: var(--radius, 12px);
+    padding: 16px 18px; font-family: var(--mono); font-size: 12px; line-height: 1.65;
+    overflow-x: auto; border: 1px solid #30363d;
+  }
+  .cli-dim { color: #8b949e; }
+  .cli-ok { color: #3fb950; }
+  .cli-warn { color: #d29922; }
+  .cli-purple { color: #bc8cff; }
+  .cli-cyan { color: #58a6ff; }
+
+  .popover-wrap {
+    display: flex; justify-content: center; padding: 12px 0;
+  }
+  .popover {
+    width: 332px; border-radius: 12px; background: var(--card); border: 1px solid var(--border-strong);
+    box-shadow: 0 12px 30px rgba(0,0,0,0.16); padding: 12px; display: flex; flex-direction: column; gap: 9px;
+    color: var(--text); font-size: 12.5px;
+  }
+  .pop-peer {
+    padding: 6px 0; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .pop-peer:first-child { border-top: none; }
+  .pop-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+
+  .toast {
+    position: fixed; bottom: 12px; right: 12px; background: #0f172a; color: #fff;
+    padding: 7px 12px; border-radius: 8px; font-size: 12px; opacity: 0; pointer-events: none;
+    transition: opacity 0.18s;
+  }
+  .toast.show { opacity: 0.95; }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+  <div class="proto-group">
+    <span class="proto-label">预览视图：</span>
+    <button class="proto-btn active" data-view="desktop">桌面端设备页</button>
+    <button class="proto-btn" data-view="popover">托盘 Popover</button>
+    <button class="proto-btn" data-view="cli">CLI hyphactl status</button>
+  </div>
+  <div class="proto-group">
+    <span class="proto-label">行内版本密度：</span>
+    <button class="proto-btn active" data-density="all">全显示版本号</button>
+    <button class="proto-btn" data-density="outdated">仅标示旧版本</button>
+  </div>
+  <div class="proto-group">
+    <span class="proto-label">主题：</span>
+    <button class="proto-btn active" data-theme="light">浅色</button>
+    <button class="proto-btn" data-theme="dark">深色</button>
+  </div>
+</div>
+
+<div id="stage"></div>
+<div id="toast" class="toast"></div>
+
+<script>
+const LATEST = "0.2.3";
+const PEERS = [
+  {
+    id: 1, name: "ecs", ip: "100.64.0.1", dns: "ecs.hypha",
+    roles: [{ t: "Relay", c: "b-purple" }],
+    version: "0.2.3", platform: "Linux · x86_64",
+    online: true, direct: true, rtt: 18, nat: "公网直达",
+    endpoint: "47.100.12.88:51820", rx: "142 MB (1.2 KB/s)", tx: "98 MB (840 B/s)", subnets: []
+  },
+  {
+    id: 2, name: "routeros", ip: "100.64.0.4", dns: "routeros.hypha",
+    roles: [{ t: "Exit", c: "b-purple" }, { t: "1 子网", c: "b-brand" }],
+    version: "0.2.1", platform: "Linux · amd64 (RouterOS)",
+    online: true, direct: true, rtt: 11, nat: "锥型 NAT",
+    endpoint: "192.168.16.1:51820", rx: "1.8 GB (24.5 KB/s)", tx: "620 MB (6.1 KB/s)", subnets: ["192.168.16.0/24"]
+  },
+  {
+    id: 3, name: "unraid", ip: "100.64.0.200", dns: "unraid.hypha",
+    roles: [],
+    version: "0.2.3", platform: "Linux · x86_64 (Unraid)",
+    online: true, direct: true, rtt: 11, nat: "局域网直连",
+    endpoint: "192.168.16.200:51820", rx: "4.2 GB (0 B/s)", tx: "12.6 GB (0 B/s)", subnets: []
+  },
+  {
+    id: 4, name: "macbook", ip: "100.64.0.5", dns: "macbook.hypha",
+    roles: [],
+    version: "0.2.2", platform: "macOS · arm64",
+    online: true, direct: false, rtt: 28, nat: "对称 NAT · 经 ecs 中继",
+    endpoint: null, rx: "28 MB (0 B/s)", tx: "19 MB (0 B/s)", subnets: []
+  },
+  {
+    id: 5, name: "win", ip: "100.64.0.3", dns: "win.hypha",
+    roles: [],
+    version: null, platform: null,
+    online: true, direct: false, rtt: 28, nat: "经 ecs 中继",
+    endpoint: null, rx: "5.4 MB (0 B/s)", tx: "2.1 MB (0 B/s)", subnets: []
+  }
+];
+
+let state = {
+  view: "desktop",
+  theme: "light",
+  density: "all", // all | outdated
+  filter: "all",
+  search: "",
+  expanded: 2, // default expand routeros so user immediately sees version detail
+  copied: ""
+};
+
+function isOutdated(p) {
+  return p.version && p.version !== LATEST;
+}
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => t.classList.remove("show"), 1600);
+}
+
+function copyText(e, txt) {
+  e.stopPropagation();
+  state.copied = txt;
+  if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+  showToast("已复制 " + txt);
+  render();
+  setTimeout(() => { if (state.copied === txt) { state.copied = ""; render(); } }, 1500);
+}
+
+function versionPill(p) {
+  if (!p.version) {
+    return state.density === "all"
+      ? `<span class="badge b-legacy" title="该节点尚未升级到支持版本上报的协议">旧协议 · 未上报</span>`
+      : `<span class="badge b-legacy">未上报</span>`;
+  }
+  if (isOutdated(p)) {
+    return `<span class="badge b-amber" title="落后全网最新 v${LATEST}">v${p.version} · 旧版</span>`;
+  }
+  if (state.density === "outdated") return "";
+  return `<span class="badge b-muted">v${p.version}</span>`;
+}
+
+function renderDesktop() {
+  const outdatedCount = PEERS.filter(p => isOutdated(p) || !p.version).length;
+  const filtered = PEERS.filter(p => {
+    if (state.filter === "direct" && !p.direct) return false;
+    if (state.filter === "relay" && p.direct) return false;
+    if (state.filter === "exit" && !p.roles.some(r => r.t === "Exit")) return false;
+    if (state.filter === "outdated" && !(isOutdated(p) || !p.version)) return false;
+    if (state.search) {
+      const q = state.search.toLowerCase();
+      if (!p.name.includes(q) && !p.ip.includes(q) && !(p.version || "").includes(q)) return false;
+    }
+    return true;
+  });
+
+  const rowsHtml = filtered.map(p => {
+    const exp = state.expanded === p.id;
+    const dotColor = p.direct ? "var(--ok)" : "var(--purple)";
+    const linkBadge = p.direct
+      ? `<span class="badge b-ok">直连 · ${p.rtt} ms</span>`
+      : `<span class="badge b-purple">中继 · ${p.rtt} ms</span>`;
+
+    const verDetail = !p.version
+      ? `<span class="badge b-legacy">未上报（早期版本，兼容互通）</span>`
+      : isOutdated(p)
+        ? `<span class="mono" style="font-weight:600">v${p.version}</span> <span class="badge b-amber">落后最新 v${LATEST}</span>`
+        : `<span class="mono" style="font-weight:600">v${p.version}</span> <span class="badge b-ok">已是最新</span>`;
+
+    return `
+      <div class="peer-item">
+        <div class="peer-row" onclick="toggleExpand(${p.id})">
+          <div class="peer-left">
+            <span class="dot peer-dot" style="background:${dotColor}"></span>
+            <div class="peer-info">
+              <div class="peer-title-row">
+                <span class="peer-name">${p.name}</span>
+                ${p.roles.map(r => `<span class="badge ${r.c}">${r.t}</span>`).join("")}
+                ${versionPill(p)}
+              </div>
+              <div class="peer-chips">
+                <span class="chip ${state.copied === p.ip ? "copied" : ""}" onclick="copyText(event, '${p.ip}')">${p.ip} ${state.copied === p.ip ? "✓" : "❐"}</span>
+                <span class="chip ${state.copied === p.dns ? "copied" : ""}" onclick="copyText(event, '${p.dns}')">${p.dns} ${state.copied === p.dns ? "✓" : "❐"}</span>
+              </div>
+            </div>
+          </div>
+          <div class="peer-right">
+            ${linkBadge}
+            <button class="btn-sm" onclick="event.stopPropagation(); showToast('正在 Ping ${p.name} (${p.ip})…')">Ping</button>
+            <span class="chev">${exp ? "⌃" : "⌄"}</span>
+          </div>
+        </div>
+        ${exp ? `
+          <div class="peer-detail">
+            <div class="detail-grid">
+              <div class="d-cell">
+                <span class="d-k">软件版本</span>
+                <div class="d-v">${verDetail}</div>
+              </div>
+              <div class="d-cell">
+                <span class="d-k">系统平台</span>
+                <div class="d-v mono">${p.platform || "未上报"}</div>
+              </div>
+              <div class="d-cell">
+                <span class="d-k">NAT 与链路</span>
+                <div class="d-v">${p.nat}</div>
+              </div>
+              <div class="d-cell">
+                <span class="d-k">流量统计</span>
+                <div class="d-v mono" style="font-size:11.5px">↓ ${p.rx} · ↑ ${p.tx}</div>
+              </div>
+            </div>
+            ${p.endpoint || p.subnets.length ? `
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding-top:4px;border-top:1px solid var(--border)">
+                ${p.endpoint ? `<span class="d-k">直连端点：</span><span class="chip" onclick="copyText(event,'${p.endpoint}')">${p.endpoint} ❐</span>` : ""}
+                ${p.subnets.map(s => `<span class="d-k" style="margin-left:6px">通告子网：</span><span class="chip" onclick="copyText(event,'${s}')">${s} ❐</span>`).join("")}
+              </div>
+            ` : ""}
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }).join("");
+
+  return `
+    <div class="app-shell" data-theme="${state.theme}">
+      <div class="sidebar">
+        <div>
+          <div class="traffic"><span class="tl"></span><span class="tl"></span><span class="tl"></span></div>
+          <div class="brand-row" style="margin-top:10px">
+            <div class="brand-logo">H</div>
+            <div>
+              <div class="brand-name">Hypha</div>
+              <div class="brand-sub">main · 100.64.0.0/10</div>
+            </div>
+          </div>
+        </div>
+        <div class="nav-list">
+          <div class="nav-item active"><span>设备</span><span class="nav-pill">6/6</span></div>
+          <div class="nav-item"><span>路由与出口</span></div>
+          <div class="nav-item"><span>拓扑与诊断</span></div>
+          <div class="nav-item"><span>系统设置</span></div>
+        </div>
+        <div class="sidebar-card">
+          <div class="sb-head">
+            <div class="sb-node"><span class="dot" style="background:var(--ok)"></span>mac</div>
+            <span class="badge b-ok">已连接</span>
+          </div>
+          <div class="sb-rates">
+            <div class="sb-rate-row"><span>↓ 下载</span><span>24.5 KB/s</span></div>
+            <div class="sb-rate-row"><span>↑ 上传</span><span>6.1 KB/s</span></div>
+          </div>
+          <button class="btn-sm" style="width:100%">⏸ 暂停连接</button>
+        </div>
+        <div class="sb-foot">
+          <span>v${LATEST}</span>
+          <span class="chip" onclick="copyText(event,'100.64.0.2')">100.64.0.2 ❐</span>
+        </div>
+      </div>
+
+      <div class="main">
+        <div class="page-head">
+          <div>
+            <h1 class="h1">设备</h1>
+            <div class="sub">
+              <span>6 台设备在线 · 3 直连 · 2 中继</span>
+              <span class="alert-chip" onclick="setFilter('outdated')">↑ ${outdatedCount} 台节点非最新版</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="self-grid">
+            <div class="self-col">
+              <span class="k-label">本机 MagicDNS</span>
+              <span class="chip" onclick="copyText(event,'mac.hypha')">mac.hypha ❐</span>
+            </div>
+            <div class="self-col">
+              <span class="k-label">本机虚拟 IP</span>
+              <span class="chip" onclick="copyText(event,'100.64.0.2')">100.64.0.2 ❐</span>
+            </div>
+            <div class="self-col">
+              <span class="k-label">本机版本与平台</span>
+              <div style="display:flex;gap:5px;align-items:center">
+                <span class="badge b-ok mono">v${LATEST}</span>
+                <span class="badge b-muted">macOS · arm64</span>
+              </div>
+            </div>
+          </div>
+          <div class="self-meta">
+            <span>NAT：锥型</span>
+            <span>已运行 2 小时 15 分钟</span>
+            <span>外网：<span class="chip" onclick="copyText(event,'192.168.16.150:55889')">192.168.16.150:55889 ❐</span></span>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="filter-bar">
+            <button class="f-pill ${state.filter === "all" ? "active" : ""}" onclick="setFilter('all')">全部 5</button>
+            <button class="f-pill ${state.filter === "direct" ? "active" : ""}" onclick="setFilter('direct')">直连 3</button>
+            <button class="f-pill ${state.filter === "relay" ? "active" : ""}" onclick="setFilter('relay')">中继 2</button>
+            <button class="f-pill ${state.filter === "exit" ? "active" : ""}" onclick="setFilter('exit')">出口 1</button>
+            <button class="f-pill warn ${state.filter === "outdated" ? "active" : ""}" onclick="setFilter('outdated')">旧版本 ${outdatedCount}</button>
+          </div>
+          <input class="search-input" placeholder="搜索名称 / IP / 版本" value="${state.search}" oninput="onSearch(this.value)">
+        </div>
+
+        <div class="peer-list">
+          ${rowsHtml || `<div style="padding:20px;text-align:center;color:var(--muted)">没有符合条件的设备。</div>`}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPopover() {
+  return `
+    <div class="app-shell" data-theme="${state.theme}" style="min-height:auto;background:transparent;border:none;display:block">
+      <div class="popover-wrap">
+        <div class="popover">
+          <div class="pop-row">
+            <div style="display:flex;align-items:center;gap:8px">
+              <div class="brand-logo" style="width:28px;height:28px;font-size:13px">H</div>
+              <div>
+                <div style="font-weight:700">Hypha · main</div>
+                <div style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:5px">
+                  <span class="dot" style="background:var(--ok)"></span>已连接 · 5 台对端在线
+                </div>
+              </div>
+            </div>
+            <span class="badge b-ok">开启</span>
+          </div>
+
+          <div style="background:var(--subtle);border-radius:9px;padding:8px 10px;display:flex;flex-direction:column;gap:5px">
+            <div class="pop-row">
+              <span style="font-weight:600">本机 · mac <span class="mono" style="font-weight:500;font-size:11px;color:var(--muted)">v${LATEST}</span></span>
+              <span class="mono" style="font-size:11px;color:var(--muted)">↓ 24.5 KB/s ↑ 6.1 KB/s</span>
+            </div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <span class="chip" onclick="copyText(event,'100.64.0.2')">100.64.0.2 ❐</span>
+              <span class="chip" onclick="copyText(event,'mac.hypha')">mac.hypha ❐</span>
+            </div>
+          </div>
+
+          <div>
+            <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px">在线对端 · 5（托盘保持精简，仅对落后版本提示小标签）</div>
+            ${PEERS.map(p => `
+              <div class="pop-peer">
+                <div class="pop-row">
+                  <div style="display:flex;align-items:center;gap:5px;min-width:0">
+                    <span style="font-weight:600">${p.name}</span>
+                    ${isOutdated(p) ? `<span class="badge b-amber" style="padding:1px 6px;font-size:10.5px">v${p.version}</span>` : (state.density === "all" && p.version ? `<span class="mono" style="font-size:10.5px;color:var(--quiet)">v${p.version}</span>` : "")}
+                  </div>
+                  <span style="font-size:11.5px;color:var(--muted)">${p.direct ? "直连" : "中继"} · ${p.rtt} ms</span>
+                </div>
+                <div style="display:flex;gap:5px;flex-wrap:wrap">
+                  <span class="chip" onclick="copyText(event,'${p.ip}')">${p.ip} ❐</span>
+                  <span class="chip" onclick="copyText(event,'${p.dns}')">${p.dns} ❐</span>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+
+          <div class="pop-row" style="border-top:1px solid var(--border);padding-top:8px">
+            <button class="btn-sm" style="background:var(--brand);color:#fff;border-color:transparent">打开主界面</button>
+            <button class="btn-sm">诊断</button>
+            <span style="font-size:12px;color:var(--muted);cursor:pointer">退出托盘</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderCli() {
+  return `
+    <div class="cli-box">
+      <div class="cli-dim">$ hyphactl status</div>
+      <div>Network:   <span class="cli-cyan">main</span>  (100.64.0.0/10)</div>
+      <div>Self:      mac · 100.64.0.2 · mac.hypha · <span class="cli-ok">v0.2.3</span> (darwin/arm64)</div>
+      <div>Status:    <span class="cli-ok">Connected</span> · 5 peers online (<span class="cli-warn">2 outdated</span>, 1 legacy)</div>
+      <br>
+      <div class="cli-dim">NODE       VIRTUAL IP     VERSION   PLATFORM        LINK               RTT</div>
+      <div class="cli-dim">────────── ────────────── ───────── ─────────────── ────────────────── ──────</div>
+      <div>ecs        100.64.0.1     <span class="cli-ok">v0.2.3</span>    linux/amd64     <span class="cli-ok">Direct</span> (Relay)     18 ms</div>
+      <div>routeros   100.64.0.4     <span class="cli-warn">v0.2.1 *</span>  linux/amd64     <span class="cli-ok">Direct</span> (Exit)      11 ms</div>
+      <div>unraid     100.64.0.200   <span class="cli-ok">v0.2.3</span>    linux/amd64     <span class="cli-ok">Direct</span>             11 ms</div>
+      <div>macbook    100.64.0.5     <span class="cli-warn">v0.2.2 *</span>  darwin/arm64    <span class="cli-purple">Relay</span> via ecs      28 ms</div>
+      <div>win        100.64.0.3     <span class="cli-dim">-</span>         <span class="cli-dim">-</span>               <span class="cli-purple">Relay</span> via ecs      28 ms</div>
+      <br>
+      <div class="cli-dim">* 版本低于全网最新 v0.2.3；"-" 表示旧协议节点尚未上报版本号（不影响组网互通）</div>
+    </div>
+  `;
+}
+
+function toggleExpand(id) { state.expanded = state.expanded === id ? null : id; render(); }
+function setFilter(f) { state.filter = f; render(); }
+function onSearch(v) { state.search = v; render(); }
+
+function render() {
+  const stage = document.getElementById("stage");
+  if (state.view === "desktop") stage.innerHTML = renderDesktop();
+  else if (state.view === "popover") stage.innerHTML = renderPopover();
+  else stage.innerHTML = renderCli();
+}
+
+document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => {
+  state.view = b.dataset.view;
+  document.querySelectorAll("[data-view]").forEach(x => x.classList.toggle("active", x === b));
+  render();
+}));
+document.querySelectorAll("[data-density]").forEach(b => b.addEventListener("click", () => {
+  state.density = b.dataset.density;
+  document.querySelectorAll("[data-density]").forEach(x => x.classList.toggle("active", x === b));
+  render();
+}));
+document.querySelectorAll("[data-theme]").forEach(b => b.addEventListener("click", () => {
+  state.theme = b.dataset.theme;
+  document.querySelectorAll("[data-theme]").forEach(x => x.classList.toggle("active", x === b));
+  render();
+}));
+
+render();
+</script>
+</body>
+</html>
