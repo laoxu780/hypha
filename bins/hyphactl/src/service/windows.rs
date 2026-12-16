@@ -3,6 +3,8 @@ use super::*;
 
 const TASK_NAME: &str = "HyphaDaemon";
 const TASK_SCRIPT: &str = include_str!("windows-task.ps1");
+#[cfg(windows)]
+const NRPT_SNAPSHOT_SCRIPT: &str = include_str!("windows-nrpt-snapshot.ps1");
 
 fn quote_argument(arg: &str) -> String {
     let mut quoted = String::from("\"");
@@ -286,17 +288,7 @@ pub(super) struct NrptRule {
 
 #[cfg(windows)]
 pub(super) fn nrpt_rules() -> Result<Vec<NrptRule>> {
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
-$rules = @(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'Hypha MagicDNS' } | ForEach-Object { @{ namespaces = @($_.Namespace); servers = @($_.NameServers) } })
-if ($rules.Count -eq 0) {
-    [Console]::Out.WriteLine('[]')
-} else {
-    [Console]::Out.WriteLine((ConvertTo-Json -InputObject $rules -Compress))
-}
-"#;
-    let result = require_success(&mut powershell_script(script)?)
+    let result = require_success(&mut powershell_script(NRPT_SNAPSHOT_SCRIPT)?)
         .context("could not query Windows MagicDNS rules")?;
     serde_json::from_slice(&result.stdout)
         .context("Windows returned no valid JSON for the MagicDNS rules")
@@ -356,6 +348,33 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nrpt_snapshot_serializes_windows_values_as_strings() {
+        let fixture = r#"
+function Get-DnsClientNrptRule {
+    $namespace = [pscustomobject]@{ Value = '.hypha' }
+    $namespace | Add-Member ScriptMethod ToString { return $this.Value } -Force
+    [pscustomobject]@{
+        Comment = 'Hypha MagicDNS'
+        Namespace = @($namespace, '.lab.hypha')
+        NameServers = @([ipaddress]'10.66.0.3', [ipaddress]'fd00::3')
+    }
+    [pscustomobject]@{
+        Comment = 'Other policy'
+        Namespace = @('.example.org')
+        NameServers = @('192.0.2.53')
+    }
+}
+"#;
+        let script = format!("{fixture}\n{NRPT_SNAPSHOT_SCRIPT}");
+        let output = require_success(&mut powershell_script(&script).unwrap()).unwrap();
+        let rules: Vec<NrptRule> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].namespaces, [".hypha", ".lab.hypha"]);
+        assert_eq!(rules[0].servers, ["10.66.0.3", "fd00::3"]);
     }
 
     #[test]

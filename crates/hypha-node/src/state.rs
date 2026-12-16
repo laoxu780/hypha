@@ -14,6 +14,7 @@ use tokio::sync::{oneshot, watch, Mutex, RwLock};
 use crate::acl::{AclEngine, PeerAclIdentity};
 use crate::config::{now_unix_secs, NodeConfig};
 use crate::nat_status::NatStatus;
+use crate::node_info::NodeInfoState;
 use crate::onboarding::PendingInvite;
 use crate::os_route::{DesiredOsRoutes, SplitDefaults, SystemExitRoutes};
 
@@ -129,6 +130,7 @@ pub use hypha_protocol::TrafficSample;
 /// blocking other peers!
 pub(crate) struct DataPlaneState {
     pub(crate) local_id: NodeId,
+    pub(crate) local_ip: Ipv4Addr,
     pub(crate) local_ed25519_secret: [u8; 32],
     pub(crate) paused: bool,
     pub(crate) tun_mtu: u16,
@@ -137,6 +139,8 @@ pub(crate) struct DataPlaneState {
     exit_route: Option<FastRouteEntry>,
     exit_scope: SplitDefaults,
     system_exit: SystemExitRoutes,
+    pub(crate) installed_subnets: Vec<(Ipv4Addr, u8)>,
+    pub(crate) delegated_exit: bool,
     confirmed_exit: Option<NodeId>,
     exit_peers: Vec<NodeId>,
     pub(crate) id_to_route: HashMap<NodeId, FastRouteEntry>,
@@ -145,9 +149,15 @@ pub(crate) struct DataPlaneState {
 }
 
 impl DataPlaneState {
-    pub(crate) fn new(local_id: NodeId, local_ed25519_secret: [u8; 32], tun_mtu: u16) -> Self {
+    pub(crate) fn new(
+        local_id: NodeId,
+        local_ip: Ipv4Addr,
+        local_ed25519_secret: [u8; 32],
+        tun_mtu: u16,
+    ) -> Self {
         Self {
             local_id,
+            local_ip,
             local_ed25519_secret,
             paused: false,
             tun_mtu,
@@ -156,6 +166,8 @@ impl DataPlaneState {
             exit_route: None,
             exit_scope: SplitDefaults::default(),
             system_exit: SystemExitRoutes::default(),
+            installed_subnets: Vec::new(),
+            delegated_exit: false,
             confirmed_exit: None,
             exit_peers: Vec::new(),
             id_to_route: HashMap::new(),
@@ -193,6 +205,15 @@ impl DataPlaneState {
     }
 
     fn update_exit_route(&mut self, mode: ExitRouting, desired: &DesiredOsRoutes) {
+        let mode = if mode == ExitRouting::System
+            && desired.manual
+            && !self.system_exit.cleaning
+            && self.system_exit.splits == SplitDefaults::default()
+        {
+            ExitRouting::TunnelOnly
+        } else {
+            mode
+        };
         match mode {
             ExitRouting::System => {
                 self.exit_scope = self.system_exit.splits;
@@ -206,7 +227,7 @@ impl DataPlaneState {
             }
             ExitRouting::TunnelOnly => {
                 self.exit_scope = SplitDefaults::ALL;
-                self.exit_route = desired.exit;
+                self.exit_route = desired.tunnel_exit;
             }
             ExitRouting::Unavailable(_) => self.exit_route = None,
         }
@@ -251,7 +272,7 @@ impl DataPlaneState {
         )
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
     pub(crate) fn apply_system_exit(
         &mut self,
         desired: &DesiredOsRoutes,
@@ -323,11 +344,13 @@ pub(crate) struct ControlPlaneState {
     pub(crate) pending_remote_pings:
         HashMap<u64, oneshot::Sender<std::result::Result<Vec<PingResult>, String>>>,
     pub(crate) nat: NatStatus,
+    pub(crate) node_info: NodeInfoState,
     pub(crate) paused: bool,
     pub(crate) accept_routes: bool,
     pub(crate) exit_node: Option<String>,
     pub(crate) api_bound_addr: Option<SocketAddr>,
     pub(crate) tunnel_ready: bool,
+    pub(crate) tun_name: Option<String>,
     pub(crate) dns_bound_addr: Option<SocketAddr>,
     pub(crate) dns_error: Option<String>,
     pub(crate) traffic_history: VecDeque<TrafficSample>,
@@ -346,6 +369,12 @@ pub(crate) struct ControlPlaneState {
 }
 
 impl ControlPlaneState {
+    pub(crate) fn prune_node_info(&mut self) {
+        let router = &self.router;
+        self.node_info
+            .retain(|id| router.lookup_peer_cert(id).is_some() && !router.is_revoked(id));
+    }
+
     pub(crate) fn persist_settings(
         &self,
         update: impl FnOnce(&mut NodeConfig),
@@ -360,6 +389,13 @@ impl ControlPlaneState {
             config.save(path)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn subnet_enabled(&self, network: Ipv4Addr, prefix: u8) -> bool {
+        !self.config.disabled_subnet_routes.iter().any(|cidr| {
+            hypha_router::parse_ipv4_cidr(cidr)
+                .is_some_and(|(candidate, len, _)| candidate == network && len == prefix)
+        })
     }
 
     pub(crate) fn readiness(&self) -> NodeReadiness {
@@ -400,6 +436,7 @@ pub(crate) struct SharedNode {
     pub(crate) route_publish: Arc<Mutex<()>>,
     pub(crate) os_routes: watch::Sender<DesiredOsRoutes>,
     pub(crate) exit_routing: ExitRouting,
+    pub(crate) virtual_dns: Option<Arc<crate::virtual_dns::VirtualDns>>,
 }
 
 impl SharedNode {
@@ -418,6 +455,7 @@ impl SharedNode {
     /// evicting revoked sessions and syncing OS routes.
     pub(crate) async fn sync_fast_routes(&self) {
         let _publish = self.route_publish.lock().await;
+        self.control.write().await.prune_node_info();
         let (
             ip_to_route,
             subnet_routes,
@@ -428,6 +466,7 @@ impl SharedNode {
             revoked_ids,
             exit_peers,
             desired,
+            manage_system_routes,
         ) = {
             let ctrl = self.control.read().await;
             let mut ip_map = HashMap::new();
@@ -471,13 +510,18 @@ impl SharedNode {
             let mut os_desired = Vec::new();
             if ctrl.accept_routes && !is_paused {
                 for sub in ctrl.router.subnet_routes() {
+                    if !ctrl.subnet_enabled(sub.network, sub.prefix) {
+                        continue;
+                    }
                     if let Some(&gw_entry) = id_map.get(&sub.gateway_id) {
                         fast_subnets.push(FastSubnetRoute {
                             network_u32: u32::from(sub.network),
                             mask: sub.mask,
                             route: gw_entry,
                         });
-                        os_desired.push((sub.network, sub.prefix));
+                        if ctrl.config.manage_system_routes {
+                            os_desired.push((sub.network, sub.prefix));
+                        }
                     }
                 }
             }
@@ -492,7 +536,7 @@ impl SharedNode {
 
             // Collect physical bypass IPv4 addresses for all direct/bootstrap peers when Exit Node is active
             let mut bypass_ips = Vec::new();
-            if let Some(exit) = resolved_exit {
+            if let Some(exit) = resolved_exit.filter(|_| ctrl.config.manage_system_routes) {
                 if let IpAddr::V4(v4) = exit.next_addr.ip() {
                     bypass_ips.push(v4);
                 }
@@ -531,9 +575,15 @@ impl SharedNode {
                 revoked,
                 exit_peers,
                 DesiredOsRoutes::new(os_desired, resolved_exit, bypass_ips),
+                ctrl.config.manage_system_routes,
             )
         };
 
+        let desired = if manage_system_routes {
+            desired
+        } else {
+            DesiredOsRoutes::manual(desired.tunnel_exit)
+        };
         self.acl.update_peers(acl_peers);
         for &id in &revoked_ids {
             self.sessions.reset_session(id);
@@ -564,7 +614,7 @@ impl SharedNode {
 
     /// Called by the blocking installer after each /1 change. Even an obsolete attempt
     /// changes which traffic reaches the TUN, but only the current request may be ready.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) fn publish_system_exit(&self, applied: &DesiredOsRoutes, routes: SystemExitRoutes) {
         let mut dp = self.data.blocking_write();
         let desired = self.os_routes.borrow();
@@ -576,7 +626,16 @@ impl SharedNode {
         ctrl: &ControlPlaneState,
     ) -> (Option<String>, ExitNodeStatus) {
         let dp = self.data.read().await;
-        let (mut active, mut status) = dp.exit_status(self.exit_routing, ctrl.exit_node.is_some());
+        let mode = if self.exit_routing == ExitRouting::System
+            && !ctrl.config.manage_system_routes
+            && !dp.system_exit.cleaning
+            && dp.system_exit.splits == SplitDefaults::default()
+        {
+            ExitRouting::TunnelOnly
+        } else {
+            self.exit_routing
+        };
+        let (mut active, mut status) = dp.exit_status(mode, ctrl.exit_node.is_some());
         if active.is_some_and(|id| {
             ctrl.paused
                 || ctrl.router.is_revoked(id)
@@ -596,7 +655,20 @@ impl SharedNode {
                 ExitNodeState::TunnelOnly => ExitNodeState::Off,
                 state => state,
             };
-            if self.exit_routing == ExitRouting::TunnelOnly {
+            if mode == ExitRouting::TunnelOnly {
+                active = None;
+            }
+        }
+        if self.virtual_dns.is_some()
+            && ctrl.config.manage_system_routes
+            && status.state == ExitNodeState::TunnelOnly
+        {
+            status.state = if dp.delegated_exit {
+                ExitNodeState::Active
+            } else {
+                ExitNodeState::Waiting
+            };
+            if !dp.delegated_exit {
                 active = None;
             }
         }

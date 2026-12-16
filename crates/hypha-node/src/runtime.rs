@@ -7,7 +7,9 @@ use clap::Args;
 use hypha_config::{default_config_dir, resolve_socket_path, NodeConfig};
 use hypha_transport::{TcpFallbackTransport, Transport};
 
-use crate::{HyphaNode, NodeOptions, RealTunDevice, TunDevice};
+#[cfg(not(target_os = "android"))]
+use crate::RealTunDevice;
+use crate::{HyphaNode, NodeOptions, TunDevice};
 
 /// Shared options for foreground and system-service nodes.
 #[derive(Args)]
@@ -42,6 +44,9 @@ pub struct RunArgs {
     /// Install routes to remote LAN subnets.
     #[arg(long)]
     accept_routes: bool,
+    /// Override whether the daemon maintains system routes automatically.
+    #[arg(long, value_name = "true|false")]
+    manage_system_routes: Option<bool>,
     /// Advertise this node as an Exit Node.
     #[arg(long)]
     advertise_exit_node: bool,
@@ -76,6 +81,9 @@ pub async fn run_node(
         config.advertise_routes = args.advertise_routes;
     }
     config.accept_routes |= args.accept_routes;
+    if let Some(enabled) = args.manage_system_routes {
+        config.manage_system_routes = enabled;
+    }
     config.advertise_exit_node |= args.advertise_exit_node;
     config.upnp_enabled &= !args.no_upnp;
     if let Some(exit) = args.exit_node {
@@ -107,9 +115,13 @@ pub async fn run_node(
     let tun: Option<Arc<dyn TunDevice>> = if args.no_tun {
         None
     } else {
+        #[cfg(target_os = "android")]
+        anyhow::bail!("Android requires a VpnService-provided TUN descriptor");
+        #[cfg(not(target_os = "android"))]
         let dev = RealTunDevice::create(cert.virtual_ip, cert.cidr_prefix, config.mtu).context(
             "could not create TUN interface; check system privileges and driver availability",
         )?;
+        #[cfg(not(target_os = "android"))]
         Some(Arc::new(dev))
     };
     let options = NodeOptions {

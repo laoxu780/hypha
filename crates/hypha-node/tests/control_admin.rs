@@ -76,6 +76,41 @@ async fn local_management_round_trips_acl_and_persists_crl_and_advertisements() 
         ControlResponse::AclDetail { seq: Some(7), mode: Some(AclMode::Audit), policy: Some(policy), stats }
         if policy == signed.policy && stats.seq == Some(7) && stats.rule_count == 1));
 
+    assert!(matches!(
+        request(ControlRequest::SetManageSystemRoutes { enabled: false }).await,
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        request(ControlRequest::SetSubnetRouteEnabled {
+            cidr: "10.20.30.40/24".into(),
+            enabled: false
+        })
+        .await,
+        ControlResponse::Ok { .. }
+    ));
+    let saved = NodeConfig::load(&config_path).unwrap();
+    assert!(!saved.manage_system_routes);
+    assert_eq!(saved.disabled_subnet_routes, ["10.20.30.0/24"]);
+    assert!(matches!(
+        request(ControlRequest::Status).await,
+        ControlResponse::Status {
+            manage_system_routes: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        request(ControlRequest::SetSubnetRouteEnabled {
+            cidr: "10.20.30.0/24".into(),
+            enabled: true
+        })
+        .await,
+        ControlResponse::Ok { .. }
+    ));
+    assert!(NodeConfig::load(&config_path)
+        .unwrap()
+        .disabled_subnet_routes
+        .is_empty());
+
     let before = std::fs::read(&config_path).unwrap();
     let reply = request(ControlRequest::SetAdvertiseRoutes {
         routes: vec!["10.0.0.1/24".into(), "2001:db8::/64".into()],

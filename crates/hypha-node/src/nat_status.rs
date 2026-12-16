@@ -36,6 +36,13 @@ pub(crate) struct NatStatus {
 }
 
 impl NatStatus {
+    pub(crate) fn reset_local(&mut self) {
+        self.local_v4.clear();
+        self.samples.clear();
+        self.pings.clear();
+        self.stun_requests.clear();
+    }
+
     pub(crate) fn set_local_endpoints(&mut self, bound: SocketAddr, discovered: &[SocketAddr]) {
         let mut local = if bound.ip().is_unspecified() {
             discovered

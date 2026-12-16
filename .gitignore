@@ -4,3 +4,4 @@
 *.swp
 .DS_Store
 .hypha-test/
+/crates/hypha-android/target

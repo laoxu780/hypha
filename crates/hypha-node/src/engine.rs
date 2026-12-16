@@ -37,8 +37,9 @@ use crate::dns::MiniDnsServer;
 use crate::ipc::{ControlListener, ControlStream};
 use crate::matrix::MatrixCache;
 use crate::nat_status::{handle_nat_report, NatStatus};
+use crate::node_info::{handle_node_info, NodeInfoState};
 use crate::onboarding::build_invite_token;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use crate::os_route::OsRouteInstaller;
 use crate::os_route::{supports_system_routes, DesiredOsRoutes};
 use crate::rpc::{
@@ -60,6 +61,7 @@ pub struct NodeOptions {
     pub dns_listen: Option<SocketAddr>,
     pub api_listen: Option<SocketAddr>,
     pub config_path: Option<PathBuf>,
+    pub virtual_dns: Option<Vec<IpAddr>>,
 }
 
 impl Default for NodeOptions {
@@ -74,6 +76,7 @@ impl Default for NodeOptions {
             dns_listen: None,
             api_listen: None,
             config_path: None,
+            virtual_dns: None,
         }
     }
 }
@@ -91,6 +94,7 @@ impl NodeOptions {
             dns_listen: None,
             api_listen: None,
             config_path: None,
+            virtual_dns: None,
         }
     }
 }
@@ -100,11 +104,11 @@ impl NodeOptions {
 /// - Cold-path `ControlPlaneState` (`controlplane.rs` + `rpc.rs`): Gossip, Dijkstra, CRL, NAT, RemotePing
 /// - Local IPC (`ipc.rs`), MagicDNS (`dns.rs`), and an optional legacy HTTP API (`api.rs`)
 pub struct HyphaNode {
-    shared: SharedNode,
+    pub(crate) shared: SharedNode,
     transport: Arc<dyn Transport>,
     tun: Option<Arc<dyn TunDevice>>,
     options: NodeOptions,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     os_routes: Option<OsRouteInstaller>,
 }
 
@@ -116,6 +120,8 @@ pub struct HyphaNodeHandle {
     stopped: watch::Sender<Option<bool>>,
     pub(crate) matrix: Arc<Mutex<Option<Arc<MatrixCache>>>>,
     stale_link_timeout: Duration,
+    tun: watch::Sender<Option<Arc<dyn TunDevice>>>,
+    network_change: Arc<Mutex<()>>,
 }
 
 impl HyphaNode {
@@ -197,7 +203,7 @@ impl HyphaNode {
         }
         let puncher = HolePuncher::new(options.punch_cooldown);
 
-        let mut dp = DataPlaneState::new(cert.node_id, ed25519_secret, config.mtu);
+        let mut dp = DataPlaneState::new(cert.node_id, cert.virtual_ip, ed25519_secret, config.mtu);
         for (&peer_id, adv) in router.peers() {
             dp.peer_x25519_pubs.insert(peer_id, adv.cert.x25519_pub);
             dp.peer_ed25519_pubs.insert(peer_id, adv.cert.ed25519_pub);
@@ -206,28 +212,34 @@ impl HyphaNode {
         let accept_routes = config.accept_routes;
         let exit_node = config.exit_node.clone();
         let tun_if_name = tun.as_ref().and_then(|t| t.if_name());
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let tun_if_index = tun.as_ref().and_then(|t| t.if_index());
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        let os_routes = tun.as_ref().filter(|tun| tun.is_system()).and_then(|_| {
+            OsRouteInstaller::new(tun_if_name.clone()?, tun_if_index, cert.virtual_ip)
+        });
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        let system_ready = os_routes.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let system_ready = false;
         let exit_routing = match tun.as_deref() {
             None => ExitRouting::Unavailable("no TUN device"),
-            Some(tun) if !tun.is_system() && tun_if_name.is_none() && tun_if_index.is_none() => {
-                ExitRouting::TunnelOnly
-            }
+            Some(tun) if !tun.is_system() => ExitRouting::TunnelOnly,
             Some(_) if !supports_system_routes() => {
                 if accept_routes {
                     tracing::warn!(
                         "automatic subnet route installation is unavailable on this platform"
                     );
                 }
-                ExitRouting::Unavailable("this platform cannot safely withdraw Hypha system routes")
+                ExitRouting::TunnelOnly
             }
-            Some(_) if tun_if_name.is_none() => {
+            Some(_) if !system_ready => {
                 ExitRouting::Unavailable("could not identify the system TUN")
             }
             Some(_) => ExitRouting::System,
         };
-        #[cfg(target_os = "linux")]
-        let os_routes = tun_if_name.and_then(|name| OsRouteInstaller::new(name, cert.virtual_ip));
 
+        let node_info = NodeInfoState::new(router.local_id());
         let ctrl = ControlPlaneState {
             config,
             config_path: options.config_path.clone(),
@@ -241,11 +253,13 @@ impl HyphaNode {
             remote_ping_seq: 0,
             pending_remote_pings: HashMap::new(),
             nat,
+            node_info,
             paused: false,
             accept_routes,
             exit_node,
             api_bound_addr: None,
             tunnel_ready: tun.is_some(),
+            tun_name: tun_if_name,
             dns_bound_addr: None,
             dns_error: None,
             traffic_history: VecDeque::with_capacity(64),
@@ -270,6 +284,11 @@ impl HyphaNode {
             route_publish: Arc::new(Mutex::new(())),
             os_routes: watch::channel(DesiredOsRoutes::default()).0,
             exit_routing,
+            virtual_dns: options
+                .virtual_dns
+                .clone()
+                .map(crate::virtual_dns::VirtualDns::new)
+                .map(Arc::new),
         };
 
         Ok(Self {
@@ -277,7 +296,7 @@ impl HyphaNode {
             transport,
             tun,
             options,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             os_routes,
         })
     }
@@ -292,6 +311,8 @@ impl HyphaNode {
             stopped: watch::channel(None).0,
             matrix: Arc::new(Mutex::new(None)),
             stale_link_timeout: self.options.stale_link_timeout,
+            tun: watch::channel(self.tun.clone()).0,
+            network_change: Arc::new(Mutex::new(())),
         };
 
         // Bind listeners before spawning tasks so a failed startup leaves no background work.
@@ -373,7 +394,7 @@ impl HyphaNode {
         }
 
         self.shared.sync_fast_routes().await;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let route_worker = self.os_routes.map(|installer| {
             tokio::spawn(installer.run(
                 self.shared.os_routes.subscribe(),
@@ -386,7 +407,7 @@ impl HyphaNode {
         {
             let shared = self.shared.clone();
             let transport = self.transport.clone();
-            let tun = self.tun.clone();
+            let tun = handle.tun.subscribe();
             let mut rx = shutdown_rx.clone();
             tasks.spawn(async move {
                 let mut buf = vec![0u8; 65535];
@@ -398,7 +419,16 @@ impl HyphaNode {
                             }
                         }
                         res = transport.recv_from(&mut buf) => {
-                            let Ok((n, from)) = res else { break };
+                            let (n, from) = match res {
+                                Ok(packet) => packet,
+                                Err(hypha_transport::TransportError::Closed) => break,
+                                Err(error) => {
+                                    tracing::debug!(%error, "transport receive failed");
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                }
+                            };
+                            let tun = tun.borrow().clone();
                             dispatch_incoming_datagram(&shared, &transport, &tun, &buf[..n], from).await;
                         }
                     }
@@ -407,22 +437,39 @@ impl HyphaNode {
         }
 
         // 2. TUN egress hot-path loop
-        if let Some(tun) = self.tun.clone() {
+        if self.tun.is_some() {
+            let mut tun_rx = handle.tun.subscribe();
             let shared = self.shared.clone();
             let transport = self.transport.clone();
             let mut rx = shutdown_rx.clone();
             tasks.spawn(async move {
                 let mut buf = vec![0u8; 65535];
                 loop {
+                    let tun = tun_rx.borrow_and_update().clone();
                     tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
-                                break;
+                        biased;
+                        _ = rx.changed() => break,
+                        _ = tun_rx.changed() => continue,
+                        res = async {
+                            match &tun {
+                                Some(tun) => tun.recv(&mut buf).await,
+                                None => std::future::pending().await,
                             }
-                        }
-                        res = tun.recv(&mut buf) => {
-                            let Ok(n) = res else { break };
-                            handle_outbound_tun_packet(&shared, &transport, &buf[..n]).await;
+                        } => {
+                            let Some(tun) = tun else { continue; };
+                            match res {
+                                Ok(n) => {
+                                    if let Some(dns) = &shared.virtual_dns {
+                                        if dns.intercept(&shared, &tun, &buf[..n]) { continue; }
+                                    }
+                                    handle_outbound_tun_packet(&shared, &transport, tun.as_ref(), &buf[..n]).await;
+                                }
+                                Err(error) if !tun.is_system() => {
+                                    tracing::debug!(%error, "waiting for application TUN replacement");
+                                    tokio::select! { _ = rx.changed() => break, _ = tun_rx.changed() => continue }
+                                }
+                                Err(_) => break,
+                            }
                         }
                     }
                 }
@@ -474,7 +521,8 @@ impl HyphaNode {
         }
 
         // Keep the TUN alive until system routes have been removed.
-        let tun = self.tun;
+        let tun = self.tun.filter(|tun| tun.is_system());
+        let tun_sender = handle.tun.clone();
         let transport = self.transport;
         let mut supervisor_shutdown = shutdown_rx.clone();
         let completion = handle.stopped.clone();
@@ -490,9 +538,10 @@ impl HyphaNode {
             };
             shutdown.send_replace(true);
             tasks.shutdown().await;
+            tun_sender.send_replace(None);
             transport.request_shutdown();
             transport.wait_shutdown().await;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             if let Some(worker) = route_worker {
                 match worker.await {
                     Ok(Ok(())) => {}
@@ -553,7 +602,7 @@ async fn dispatch_incoming_datagram(
         MsgType::HandshakeResp => handle_handshake_resp(shared, transport, packet, from).await,
         MsgType::Gossip => handle_gossip(shared, packet).await,
         MsgType::Ping => handle_ping(shared, transport, packet, from).await,
-        MsgType::Pong => handle_pong(shared, packet, from).await,
+        MsgType::Pong => handle_pong(shared, transport, packet, from).await,
         MsgType::PunchCoord => {
             if let Ok(coord) = bincode::deserialize::<PunchCoordPayload>(&packet.payload) {
                 handle_punch_coord(shared, transport, packet.header.src_id, coord).await;
@@ -566,6 +615,7 @@ async fn dispatch_incoming_datagram(
         MsgType::AclSync => handle_acl_sync(shared, transport, packet).await,
         MsgType::SessionReset => handle_session_reset(shared, transport, packet, from).await,
         MsgType::NatReport => handle_nat_report(shared, transport, packet, from).await,
+        MsgType::NodeInfo => handle_node_info(shared, transport, packet, from).await,
         MsgType::JoinRequest | MsgType::JoinResponse => {}
     }
 }
@@ -743,6 +793,37 @@ impl HyphaNodeHandle {
         Ok(())
     }
 
+    pub async fn set_manage_system_routes(&self, enabled: bool) -> Result<()> {
+        {
+            let mut ctrl = self.shared.control.write().await;
+            ctrl.persist_settings(|saved| saved.manage_system_routes = enabled)?;
+            ctrl.config.manage_system_routes = enabled;
+        }
+        self.shared.sync_fast_routes().await;
+        Ok(())
+    }
+
+    pub async fn set_subnet_route_enabled(&self, cidr: &str, enabled: bool) -> Result<()> {
+        let (network, prefix, _) = hypha_router::parse_ipv4_cidr(cidr.trim())
+            .filter(|(_, prefix, _)| *prefix > 0)
+            .with_context(|| format!("invalid IPv4 subnet: {cidr}"))?;
+        {
+            let mut ctrl = self.shared.control.write().await;
+            let mut disabled = ctrl.config.disabled_subnet_routes.clone();
+            disabled.retain(|cidr| {
+                !hypha_router::parse_ipv4_cidr(cidr)
+                    .is_some_and(|(net, len, _)| net == network && len == prefix)
+            });
+            if !enabled {
+                disabled.push(format!("{network}/{prefix}"));
+            }
+            ctrl.persist_settings(|saved| saved.disabled_subnet_routes = disabled.clone())?;
+            ctrl.config.disabled_subnet_routes = disabled;
+        }
+        self.shared.sync_fast_routes().await;
+        Ok(())
+    }
+
     /// Hot-updates local advertised LAN subnet CIDRs and triggers an immediate Gossip broadcast.
     pub async fn set_advertise_routes(&self, routes: Vec<String>) -> Result<()> {
         let mut advertised = Vec::new();
@@ -840,7 +921,10 @@ impl HyphaNodeHandle {
                 .map(|t| t.elapsed().as_secs())
                 .unwrap_or(u64::MAX);
 
+            let (software_version, platform) = ctrl.node_info.metadata(peer_id);
             peers.push(PeerStatusInfo {
+                software_version,
+                platform,
                 node_id: peer_id,
                 name: adv.cert.name.clone(),
                 virtual_ip: adv.cert.virtual_ip,
@@ -859,6 +943,7 @@ impl HyphaNodeHandle {
         }
         peers.sort_by(|a, b| a.virtual_ip.cmp(&b.virtual_ip));
 
+        let installed = self.shared.data.read().await.installed_subnets.clone();
         let subnet_routes = ctrl
             .router
             .subnet_routes()
@@ -868,6 +953,13 @@ impl HyphaNodeHandle {
                 let gw_route = ctrl.router.lookup_route(sub.gateway_id)?;
                 Some(SubnetRouteStatusInfo {
                     cidr: sub.cidr.clone(),
+                    enabled: ctrl.subnet_enabled(sub.network, sub.prefix),
+                    local_lan_conflict: hypha_nat::local_lan_overlaps_cidr(
+                        sub.network,
+                        sub.prefix,
+                        Some(local_cert.virtual_ip),
+                    ),
+                    os_route_installed: installed.contains(&(sub.network, sub.prefix)),
                     gateway_name: gw_cert.name.clone(),
                     gateway_ip: gw_cert.virtual_ip,
                     direct: gw_route.next_hop.is_direct(),
@@ -887,7 +979,10 @@ impl HyphaNodeHandle {
             .map(|id| ctrl.router.peer_name(id))
             .collect();
 
+        let (software_version, platform) = ctrl.node_info.metadata(local_cert.node_id);
         ControlResponse::Status {
+            software_version,
+            platform,
             daemon_version: Some(env!("CARGO_PKG_VERSION").into()),
             network_name: ctrl.config.network_name.clone(),
             self_id: local_cert.node_id,
@@ -901,11 +996,16 @@ impl HyphaNodeHandle {
             peers,
             paused: ctrl.paused,
             accept_routes: ctrl.accept_routes,
+            manage_system_routes: ctrl.config.manage_system_routes,
+            tun_name: ctrl.tun_name.clone(),
             accept_routes_mode: Some(if !ctrl.accept_routes {
                 hypha_protocol::AcceptRoutesMode::Off
             } else if ctrl.paused || !ctrl.readiness().tunnel_ready {
                 hypha_protocol::AcceptRoutesMode::Unavailable
-            } else if self.shared.exit_routing == ExitRouting::System {
+            } else if (self.shared.exit_routing == ExitRouting::System
+                || self.shared.virtual_dns.is_some())
+                && ctrl.config.manage_system_routes
+            {
                 hypha_protocol::AcceptRoutesMode::System
             } else {
                 hypha_protocol::AcceptRoutesMode::TunnelOnly
@@ -1102,12 +1202,12 @@ impl HyphaNodeHandle {
             (local_id, from_id, dst_id)
         };
 
-        if from_id == dst_id {
-            return Err(anyhow!("source and destination nodes are identical"));
-        }
-
         if from_id == local_id {
             return execute_ping_by_id(&self.shared, &self.transport, dst_id, count).await;
+        }
+
+        if from_id == dst_id {
+            return Err(anyhow!("source and destination nodes are identical"));
         }
 
         let (wire, next_addr, req_id, rx) = {
@@ -1153,6 +1253,49 @@ impl HyphaNodeHandle {
                 ))
             }
         }
+    }
+
+    /// Replace an application-owned TUN without touching the node's Noise sessions.
+    pub async fn swap_tun(&self, new_tun: Arc<dyn TunDevice>) -> Result<()> {
+        anyhow::ensure!(
+            !new_tun.is_system() && self.shared.exit_routing == ExitRouting::TunnelOnly,
+            "only application-owned TUNs can be replaced"
+        );
+        anyhow::ensure!(!*self.shutdown_tx.borrow(), "node is stopping");
+        self.shared.data.write().await.tun_mtu = new_tun.mtu();
+        {
+            let mut control = self.shared.control.write().await;
+            control.tun_name = new_tun.if_name();
+            control.tunnel_ready = true;
+        }
+        self.tun.send_replace(Some(new_tun));
+        Ok(())
+    }
+
+    /// Rebind the underlay and advertise fresh endpoints after a network handover.
+    pub async fn notify_network_changed(&self, upstream_dns: Vec<IpAddr>) -> Result<()> {
+        let _change = self.network_change.lock().await;
+        if let Some(dns) = &self.shared.virtual_dns {
+            dns.set_upstreams(upstream_dns);
+        }
+        self.transport.rebind().await?;
+        {
+            let mut ctrl = self.shared.control.write().await;
+            ctrl.nat.reset_local();
+            ctrl.puncher.reset_network();
+            ctrl.udp_missed_probes.clear();
+            ctrl.upnp_external_addr = None;
+            let endpoints = ctrl.config.public_endpoints.clone();
+            ctrl.router.set_local_endpoints(endpoints);
+        }
+        if !self.shared.data.read().await.paused {
+            refresh_local_interfaces(&self.shared, &self.transport).await;
+            send_stun_probes(&self.shared, &self.transport).await;
+            maintenance_ping_and_prune(&self.shared, &self.transport, self.stale_link_timeout)
+                .await;
+            maintenance_gossip_and_punch(&self.shared, &self.transport).await;
+        }
+        Ok(())
     }
 
     pub async fn route_to(&self, dst_id: NodeId) -> Option<hypha_router::ComputedRoute> {
@@ -1218,7 +1361,18 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
         }
     };
 
-    let resp = match req {
+    let resp = handle.control(req).await;
+    let mut out = serde_json::to_string(&resp)?;
+    out.push('\n');
+    write_half.write_all(out.as_bytes()).await?;
+    write_half.flush().await?;
+    Ok(())
+}
+
+impl HyphaNodeHandle {
+    pub async fn control(&self, req: ControlRequest) -> ControlResponse {
+        let handle = self;
+        match req {
         ControlRequest::Status => handle.status().await,
         ControlRequest::Routes => handle.routes().await,
         ControlRequest::Ping { target, count } => match handle.ping_peer(&target, count).await {
@@ -1305,6 +1459,18 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
                 },
             }
         }
+        ControlRequest::SetManageSystemRoutes { enabled } => {
+            match handle.set_manage_system_routes(enabled).await {
+                Ok(()) => ControlResponse::Ok { message: format!("Automatic system routes requested: {enabled}") },
+                Err(error) => ControlResponse::Error { message: error.to_string() },
+            }
+        }
+        ControlRequest::SetSubnetRouteEnabled { cidr, enabled } => {
+            match handle.set_subnet_route_enabled(&cidr, enabled).await {
+                Ok(()) => ControlResponse::Ok { message: format!("Remote subnet {cidr} enabled: {enabled}") },
+                Err(error) => ControlResponse::Error { message: error.to_string() },
+            }
+        }
         ControlRequest::SetAdvertiseRoutes { routes } => {
             match handle.set_advertise_routes(routes).await {
                 Ok(()) => ControlResponse::Ok {
@@ -1383,11 +1549,6 @@ async fn serve_ipc_client(stream: ControlStream, handle: HyphaNodeHandle) -> Res
                 conntrack_entries: st.conntrack_entries,
             }
         }
-    };
-
-    let mut out = serde_json::to_string(&resp)?;
-    out.push('\n');
-    write_half.write_all(out.as_bytes()).await?;
-    write_half.flush().await?;
-    Ok(())
+    }
+    }
 }

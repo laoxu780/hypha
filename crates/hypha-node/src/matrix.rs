@@ -72,13 +72,8 @@ impl MatrixCache {
                             .map_or_else(|| format!("node-{id:08x}"), |name| (*name).to_owned())
                     })
                     .collect();
-                let reason = diagnose_pair_reason(
-                    online,
-                    direct,
-                    &path,
-                    from.nat_type,
-                    to.nat_type,
-                );
+                let reason =
+                    diagnose_pair_reason(online, direct, &path, from.nat_type, to.nat_type);
                 matrix.push(MatrixCell {
                     from_id: from.id,
                     to_id: to.id,
@@ -263,7 +258,10 @@ impl HyphaNodeHandle {
                     .unwrap_or(u64::MAX)
             };
 
+            let (software_version, platform) = ctrl.node_info.metadata(node_id);
             nodes.push(MeshNodeView {
+                software_version,
+                platform,
                 id: node_id,
                 id_hex: format!("{node_id:08x}"),
                 name: cert.name.clone(),

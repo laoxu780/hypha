@@ -1,0 +1,126 @@
+name: Android
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/android.yml'
+      - 'mobile/android/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
+      HYPHA_ANDROID_ABI: arm64-v8a
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Rust and Android toolchains
+        run: |
+          rustup target add --toolchain stable aarch64-linux-android
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          cargo +stable install cargo-ndk --locked --version 4.1.2
+      - name: Check the isolated bridge
+        run: cargo +stable test --locked --manifest-path crates/hypha-android/Cargo.toml
+      - name: Test and assemble the debug APK
+        working-directory: mobile/android
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+      - name: Upload the debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: hypha-android-arm64-debug
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Prepare the release signing key
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          HYPHA_ANDROID_KEYSTORE_B64: ${{ secrets.HYPHA_ANDROID_KEYSTORE_B64 }}
+          HYPHA_ANDROID_STORE_PASSWORD: ${{ secrets.HYPHA_ANDROID_STORE_PASSWORD }}
+          HYPHA_ANDROID_KEY_ALIAS: ${{ secrets.HYPHA_ANDROID_KEY_ALIAS }}
+          HYPHA_ANDROID_KEY_PASSWORD: ${{ secrets.HYPHA_ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$HYPHA_ANDROID_KEYSTORE_B64" ]]; then
+            : "${HYPHA_ANDROID_STORE_PASSWORD:?Missing Android keystore password}"
+            : "${HYPHA_ANDROID_KEY_ALIAS:?Missing Android key alias}"
+            : "${HYPHA_ANDROID_KEY_PASSWORD:?Missing Android key password}"
+            umask 077
+            printf '%s' "$HYPHA_ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/hypha-android.jks"
+          fi
+      - name: Build the tagged APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: mobile/android
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          HYPHA_ANDROID_STORE_PASSWORD: ${{ secrets.HYPHA_ANDROID_STORE_PASSWORD }}
+          HYPHA_ANDROID_KEY_ALIAS: ${{ secrets.HYPHA_ANDROID_KEY_ALIAS }}
+          HYPHA_ANDROID_KEY_PASSWORD: ${{ secrets.HYPHA_ANDROID_KEY_PASSWORD }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' ../../Cargo.toml | head -n 1)
+          test "$GITHUB_REF_NAME" = "v$version"
+          mkdir -p "$RUNNER_TEMP/android-release"
+          if [[ -f "$RUNNER_TEMP/hypha-android.jks" ]]; then
+            export HYPHA_ANDROID_KEYSTORE="$RUNNER_TEMP/hypha-android.jks"
+            ./gradlew --no-daemon assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/android-release/hypha-android-arm64.apk"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$RUNNER_TEMP/android-release/hypha-android-arm64.apk"
+          else
+            ./gradlew --no-daemon assembleRelease
+            cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/android-release/hypha-android-arm64-unsigned.apk"
+          fi
+      - name: Upload the tagged APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: hypha-android-arm64-release
+          path: ${{ runner.temp }}/android-release/*.apk
+          if-no-files-found: error
+      - name: Remove the temporary signing key
+        if: always() && startsWith(github.ref, 'refs/tags/v')
+        run: rm -f "$RUNNER_TEMP/hypha-android.jks"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hypha-android-arm64-release
+          path: android-release
+      - name: Attach the signed APK to the matching GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          asset=android-release/hypha-android-arm64.apk
+          if [[ ! -f "$asset" ]]; then exit 0; fi
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Signed APK is available in workflow artifacts. Publishing the GitHub Release will also run this workflow."
+            exit 0
+          fi
+          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber

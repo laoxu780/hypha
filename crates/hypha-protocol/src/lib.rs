@@ -4,6 +4,7 @@ pub mod error;
 pub mod gossip;
 pub mod identity;
 pub mod packet;
+pub mod version;
 
 pub use acl::*;
 pub use control::*;

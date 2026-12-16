@@ -27,7 +27,7 @@ jobs:
         timeout-minutes: 5
         run: cargo +stable run --manifest-path bins/hypha-desktop/Cargo.toml --locked --example tray_smoke
       - if: runner.os == 'Linux'
-        run: python3 packaging/unraid/test_rc.py
+        run: python3 packaging/unraid/test_rc.py --require-php
       - if: runner.os == 'Windows'
         shell: pwsh
         run: ./bins/hyphactl/tests/windows-task-stub.ps1

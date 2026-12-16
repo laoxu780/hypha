@@ -42,6 +42,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             cx.set_activation_policy(ActivationPolicy::Accessory);
@@ -50,4 +51,28 @@ fn main() -> Result<()> {
             app_state::start(cx, paths, runtime, args.open);
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::AssetSource;
+    use gpui_component::{IconName, IconNamed};
+    use gpui_kit_assets::Assets;
+
+    #[test]
+    fn windows_caption_icons_are_bundled() {
+        for icon in [
+            IconName::WindowMinimize,
+            IconName::WindowMaximize,
+            IconName::WindowRestore,
+            IconName::WindowClose,
+        ] {
+            let path = icon.path();
+            let svg = Assets
+                .load(path.as_str())
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing {path}"));
+            assert!(!svg.is_empty(), "empty icon: {path}");
+        }
+    }
 }

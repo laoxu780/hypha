@@ -17,7 +17,7 @@ function hypha_reply($data) {
 
 function hypha_load_cfg($cfgFile) {
     $defaults = [
-        'SERVICE' => 'enable', 'ADVERTISE_ROUTES' => '', 'ACCEPT_ROUTES' => '0',
+        'SERVICE' => 'enable', 'ADVERTISE_ROUTES' => '', 'ACCEPT_ROUTES' => '0', 'MANAGE_SYSTEM_ROUTES' => '1',
         'ENABLE_MASQUERADE' => '1', 'API_LISTEN' => '', 'DNS_LISTEN' => '',
         'TCP_FALLBACK' => '', 'ADVERTISE_EXIT_NODE' => '0', 'EXIT_NODE' => '',
     ];
@@ -88,9 +88,13 @@ function hypha_validate($cfg) {
             throw new RuntimeException($key . ' 必须为有效的 IP:端口');
         }
     }
-    if ($cfg['EXIT_NODE'] !== '' && !preg_match('/^[a-z0-9_.-]{1,255}$/iD', $cfg['EXIT_NODE'])) {
+    if ($cfg['EXIT_NODE'] !== '' && !preg_match('/^[a-z0-9_][a-z0-9_.-]{0,254}$/iD', $cfg['EXIT_NODE'])) {
         throw new RuntimeException('出口节点名称或 IP 无效');
     }
+}
+
+function hypha_validate_node_name($name) {
+    if (!preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iD', $name)) throw new RuntimeException('节点名称须为 DNS 标签。');
 }
 
 function hypha_apply_live($cli, $cfg, $status, $old) {
@@ -98,20 +102,21 @@ function hypha_apply_live($cli, $cfg, $status, $old) {
         ['--advertise-routes', $cfg['ADVERTISE_ROUTES'], implode(',', array_filter($status['advertised_routes'] ?? [], fn($route) => $route !== '0.0.0.0/0'))],
         ['--accept-routes', $cfg['ACCEPT_ROUTES'] === '1' ? 'true' : 'false', !empty($status['accept_routes']) ? 'true' : 'false'],
         ['--advertise-exit-node', $cfg['ADVERTISE_EXIT_NODE'] === '1' ? 'true' : 'false', !empty($status['advertise_exit_node']) ? 'true' : 'false'],
+        ['--manage-system-routes', $cfg['MANAGE_SYSTEM_ROUTES'] === '1' ? 'true' : 'false', ($status['manage_system_routes'] ?? true) ? 'true' : 'false'],
         ['--exit-node', $cfg['EXIT_NODE'] === '' ? 'off' : $cfg['EXIT_NODE'], $status['requested_exit_node'] ?? 'off'],
     ];
     $applied = [];
     try {
-        $keys = ['ADVERTISE_ROUTES', 'ACCEPT_ROUTES', 'ADVERTISE_EXIT_NODE', 'EXIT_NODE'];
+        $keys = ['ADVERTISE_ROUTES', 'ACCEPT_ROUTES', 'ADVERTISE_EXIT_NODE', 'MANAGE_SYSTEM_ROUTES', 'EXIT_NODE'];
         foreach ($changes as $index => [$flag, $next, $previous]) {
             if ($cfg[$keys[$index]] === $old[$keys[$index]]) continue;
-            hypha_require(hypha_exec(array_merge($cli, ['set', $flag, $next])), '无法热应用 ' . $flag);
+            hypha_require(hypha_exec(array_merge($cli, ['set', $flag . '=' . $next])), '无法热应用 ' . $flag);
             $applied[] = [$flag, $previous];
         }
     } catch (Throwable $error) {
         $failed = [];
         foreach (array_reverse($applied) as [$flag, $previous]) {
-            if (!hypha_exec(array_merge($cli, ['set', $flag, $previous]))['ok']) $failed[] = $flag;
+            if (!hypha_exec(array_merge($cli, ['set', $flag . '=' . $previous]))['ok']) $failed[] = $flag;
         }
         if ($failed) throw new RuntimeException($error->getMessage() . '；回滚失败 ' . implode(', ', $failed));
         throw $error;
@@ -124,8 +129,8 @@ function hypha_switch_identity($cli, $token, $name, $fallback, $rcScript, $nodeT
     unlink($stage);
     try {
         $args = array_merge($cli, ['--config', $stage, 'join', $token]);
-        if ($name !== '') array_push($args, '--name', $name);
-        if ($fallback !== '') array_push($args, '--tcp-fallback', $fallback);
+        if ($name !== '') $args[] = '--name=' . $name;
+        if ($fallback !== '') $args[] = '--tcp-fallback=' . $fallback;
         hypha_require(hypha_exec($args), '无法加入网络');
         $original = is_file($nodeToml) ? file_get_contents($nodeToml) : null;
         if ($original === false) throw new RuntimeException('无法读取原有身份');
@@ -148,11 +153,17 @@ function hypha_switch_identity($cli, $token, $name, $fallback, $rcScript, $nodeT
 try {
     $action = (string)($_POST['action'] ?? $_GET['action'] ?? 'status');
     $cli = [$hyphactlBin, '--config', $nodeToml, '--socket', $sockFile];
-    if ($action !== 'status' && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') throw new RuntimeException('POST required');
-    if ($action !== 'status') {
+    $readOnly = in_array($action, ['status', 'logs', 'update', 'ping'], true);
+    if (!in_array($action, ['status', 'logs'], true) && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') throw new RuntimeException('POST required');
+    if (!$readOnly) {
         if (!is_dir($pluginDir) && !mkdir($pluginDir, 0755, true)) throw new RuntimeException('无法创建配置目录');
         $lock = fopen($pluginDir . '/web-action.lock', 'c');
         if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) throw new RuntimeException('另一项操作仍在执行');
+    }
+    if ($action === 'logs') {
+        $logs = is_file($logFile) ? hypha_exec(['tail', '-c', '262144', $logFile])['text'] : '';
+        hypha_reply(['ok' => true, 'logs' => $logs]);
+        exit;
     }
     $status = null;
     $pid = is_file($pidFile) ? (int)file_get_contents($pidFile) : 0;
@@ -167,10 +178,10 @@ try {
     if ($action === 'status') {
         $acl = $running ? (hypha_exec(array_merge($cli, ['acl', 'status', '--json']), true)['data']['AclStatus'] ?? null) : null;
         $identity = $hasConfig ? hypha_exec(array_merge($cli, ['whoami', '--json']), true)['data'] : null;
-        $logs = is_file($logFile) ? hypha_exec(['tail', '-n', '100', $logFile])['text'] : '';
+        $mesh = $running ? (hypha_exec(array_merge($cli, ['mesh', '--json']), true)['data']['MeshSnapshot'] ?? null) : null;
         $version = is_executable($hyphactlBin) ? hypha_exec([$hyphactlBin, '--version'])['text'] : '';
         hypha_reply(['ok' => true, 'running' => $running, 'daemon_unreachable' => $processRunning && !$running,
-            'has_config' => $hasConfig, 'cfg' => $cfg, 'status' => $status, 'logs' => $logs, 'version' => $version,
+            'has_config' => $hasConfig, 'cfg' => $cfg, 'status' => $status, 'mesh' => $mesh, 'version' => $version,
             'can_invite' => $running && !empty($identity['has_ca_key']), 'acl' => $acl]);
         exit;
     }
@@ -181,7 +192,7 @@ try {
                 if (array_key_exists($key, $_POST)) $next[$key] = trim((string)$_POST[$key]);
             }
             $next['SERVICE'] = $next['SERVICE'] === 'disable' ? 'disable' : 'enable';
-            foreach (['ACCEPT_ROUTES', 'ADVERTISE_EXIT_NODE', 'ENABLE_MASQUERADE'] as $key) $next[$key] = $next[$key] === '1' ? '1' : '0';
+            foreach (['ACCEPT_ROUTES', 'ADVERTISE_EXIT_NODE', 'ENABLE_MASQUERADE', 'MANAGE_SYSTEM_ROUTES'] as $key) $next[$key] = $next[$key] === '1' ? '1' : '0';
             hypha_validate($next);
             if ($next === $cfg) { hypha_reply(['ok' => true, 'output' => '配置没有变更', 'cfg' => $cfg]); exit; }
             $restart = hypha_pending_restart($cfg, $next);
@@ -193,8 +204,11 @@ try {
             hypha_save_cfg($cfgFile, $next);
             try {
                 if ($restart && $hasConfig) {
-                    $command = $next['SERVICE'] === 'disable' ? 'stop' : 'restart';
-                    hypha_require(hypha_exec([$rcScript, $command]), '服务未能应用配置');
+                    $serviceActive = $running || $processRunning;
+                    $disabling = $cfg['SERVICE'] !== $next['SERVICE'] && $next['SERVICE'] === 'disable';
+                    if ($serviceActive || $next['SERVICE'] === 'enable') {
+                        hypha_require(hypha_exec([$rcScript, $disabling ? 'stop' : 'restart']), '服务未能应用配置');
+                    }
                 } elseif ($running) {
                     // Apply fencing/NAT before announcing newly reachable routes.
                     if ($cfg['ADVERTISE_ROUTES'] !== $next['ADVERTISE_ROUTES'] || $cfg['ADVERTISE_EXIT_NODE'] !== $next['ADVERTISE_EXIT_NODE'] || $cfg['ENABLE_MASQUERADE'] !== $next['ENABLE_MASQUERADE']) {
@@ -204,7 +218,7 @@ try {
                 }
             } catch (Throwable $error) {
                 hypha_save_cfg($cfgFile, $cfg);
-                if ($restart && $hasConfig) hypha_exec([$rcScript, $running ? 'restart' : 'stop']);
+                if ($restart && $hasConfig) hypha_exec([$rcScript, ($running || $processRunning) ? 'restart' : 'stop']);
                 elseif ($running && ($cfg['ADVERTISE_ROUTES'] !== $next['ADVERTISE_ROUTES'] || $cfg['ADVERTISE_EXIT_NODE'] !== $next['ADVERTISE_EXIT_NODE'] || $cfg['ENABLE_MASQUERADE'] !== $next['ENABLE_MASQUERADE'])) hypha_exec([$rcScript, 'reload-nat']);
                 throw $error;
             }
@@ -220,8 +234,30 @@ try {
             if ($hasConfig && ($_POST['confirm_switch'] ?? '') !== '1') throw new RuntimeException('请确认切换网络');
             if (!preg_match('/\bhypha[12]_[A-Za-z0-9_-]+/', (string)($_POST['token'] ?? ''), $match)) throw new RuntimeException('请粘贴有效的 Hypha 邀请码');
             $name = trim((string)($_POST['node_name'] ?? ''));
+            if ($name !== '') hypha_validate_node_name($name);
             $message = hypha_switch_identity([$hyphactlBin, '--socket', $sockFile], $match[0], $name, $cfg['TCP_FALLBACK'], $rcScript, $nodeToml, $running);
             hypha_reply(['ok' => true, 'output' => $message]);
+            break;
+        case 'init':
+            if ($hasConfig) throw new RuntimeException('已有网络身份，请使用切换网络。');
+            $name = trim((string)($_POST['node_name'] ?? ''));
+            $network = trim((string)($_POST['network_name'] ?? ''));
+            $cidr = trim((string)($_POST['network_cidr'] ?? ''));
+            hypha_validate_node_name($name);
+            if ($network === '' || strlen($network) > 64 || preg_match('/[\x00-\x1f\x7f]/', $network)) throw new RuntimeException('网络名称无效。');
+            hypha_require(hypha_exec(array_merge($cli, ['init', '--name=' . $name, '--network=' . $network, '--cidr=' . $cidr])), '无法初始化网络');
+            $started = hypha_exec([$rcScript, 'start']);
+            hypha_reply(['ok' => true, 'output' => $started['ok'] ? '新网络已创建' : '新网络身份已保存，服务启动失败。请查看运行日志。']);
+            break;
+        case 'set_subnet':
+            if (!$running) throw new RuntimeException('请先启动 Hypha 服务。');
+            $cidr = (string)($_POST['cidr'] ?? '');
+            $enable = (string)($_POST['enabled'] ?? '');
+            if (!in_array($enable, ['0', '1'], true) || !in_array($cidr, array_column($status['subnet_routes'] ?? [], 'cidr'), true)) {
+                throw new RuntimeException('远端子网已变化，请刷新状态。');
+            }
+            hypha_require(hypha_exec(array_merge($cli, ['set', ($enable === '1' ? '--enable-subnet=' : '--disable-subnet=') . $cidr])), '无法更新远端子网');
+            hypha_reply(['ok' => true, 'output' => '远端子网设置已应用']);
             break;
         case 'ping':
             $target = trim((string)($_POST['target'] ?? ''));
@@ -232,12 +268,15 @@ try {
             break;
         case 'invite':
             $name = trim((string)($_POST['name'] ?? ''));
-            $result = hypha_require(hypha_exec(array_merge($cli, ['invite', '--name', $name, '--json']), true), '无法签发邀请码');
+            hypha_validate_node_name($name);
+            $result = hypha_require(hypha_exec(array_merge($cli, ['invite', '--name=' . $name, '--json']), true), '无法签发邀请码');
             hypha_reply(['ok' => true, 'invite' => $result['data']['Invite'] ?? null]);
             break;
         case 'update':
             $result = hypha_require(hypha_exec(['/usr/sbin/runuser', '-u', 'nobody', '--', $hyphactlBin, 'update', 'check', '--channel', 'stable', '--json'], true), '无法检查签名更新');
-            hypha_reply(['ok' => true, 'update' => $result['data']]);
+            $update = $result['data'];
+            hypha_reply(['ok' => true, 'update' => $update,
+                'output' => ($update['eligibility']['status'] ?? '') === 'current' ? '当前已是最新版本' : '']);
             break;
         default:
             throw new RuntimeException('未知操作');

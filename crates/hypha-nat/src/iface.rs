@@ -88,7 +88,7 @@ pub fn discover_local_endpoints(
     out
 }
 
-/// Returns true if any active physical IPv4 interface on this host falls inside `network/prefix`.
+/// Returns true if an active local IPv4 LAN overlaps `network/prefix`.
 /// Used by `--accept-routes` to avoid installing an OS route that would hijack the local LAN!
 pub fn local_lan_overlaps_cidr(
     network: Ipv4Addr,
@@ -99,7 +99,6 @@ pub fn local_lan_overlaps_cidr(
         return false;
     }
     let mask = !0u32 << (32 - prefix);
-    let net_u32 = u32::from(network) & mask;
     let Ok(ifaces) = getifaddrs() else {
         return false;
     };
@@ -118,7 +117,11 @@ pub fn local_lan_overlaps_cidr(
             {
                 continue;
             }
-            if (u32::from(v4) & mask) == net_u32 {
+            let local_mask = match iface.address.netmask() {
+                Some(IpAddr::V4(netmask)) => u32::from(netmask),
+                _ => u32::MAX,
+            };
+            if subnet_overlaps(network, mask, v4, local_mask) {
                 return true;
             }
         }
@@ -126,9 +129,33 @@ pub fn local_lan_overlaps_cidr(
     false
 }
 
+fn subnet_overlaps(remote: Ipv4Addr, remote_mask: u32, local: Ipv4Addr, local_mask: u32) -> bool {
+    let shared = remote_mask & local_mask;
+    u32::from(remote) & shared == u32::from(local) & shared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_remote_subnet_inside_local_network_without_local_address_in_it() {
+        let local = "192.168.12.2".parse().unwrap();
+        let remote_mask = 0xffff_ff00;
+        let local_mask = 0xffff_fc00;
+        assert!(subnet_overlaps(
+            "192.168.14.0".parse().unwrap(),
+            remote_mask,
+            local,
+            local_mask
+        ));
+        assert!(!subnet_overlaps(
+            "192.168.16.0".parse().unwrap(),
+            remote_mask,
+            local,
+            local_mask
+        ));
+    }
 
     #[test]
     fn ip_classifiers_work() {

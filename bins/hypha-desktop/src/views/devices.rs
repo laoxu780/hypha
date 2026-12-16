@@ -5,7 +5,10 @@ use gpui_component::{
     menu::{DropdownMenu, PopupMenuItem},
     Sizable,
 };
-use hypha_protocol::MeshNodeView;
+use hypha_protocol::{
+    version::{mesh_latest_version, NodeVersionState, Version},
+    MeshNodeView,
+};
 
 use super::{main_window::MainWindow, widgets::*};
 use crate::{desktop::State, theme::Palette};
@@ -18,6 +21,7 @@ pub enum DeviceFilter {
     Relay,
     Exit,
     Offline,
+    Outdated,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -29,27 +33,53 @@ pub enum DeviceSort {
 }
 
 impl DeviceFilter {
-    const ALL: [(Self, &'static str); 5] = [
+    const ALL: [(Self, &'static str); 6] = [
         (Self::All, "全部"),
         (Self::Direct, "直连"),
         (Self::Relay, "中继"),
         (Self::Exit, "出口"),
         (Self::Offline, "离线"),
+        (Self::Outdated, "旧版本"),
     ];
 
-    fn matches(self, node: &MeshNodeView, search: &str) -> bool {
+    fn matches(self, node: &MeshNodeView, search: &str, latest: Option<&Version>) -> bool {
         let matches = match self {
             Self::All => true,
             Self::Direct => node.online && node.direct,
             Self::Relay => node.online && !node.direct,
             Self::Exit => node.is_exit_node,
             Self::Offline => !node.online,
+            Self::Outdated => {
+                NodeVersionState::classify(node.software_version.as_deref(), latest).needs_update()
+            }
         };
         matches
             && (search.is_empty()
                 || node.name.to_lowercase().contains(search)
                 || node.virtual_ip.to_string().contains(search)
-                || node.id_hex.contains(search))
+                || node.id_hex.contains(search)
+                || node.software_version.as_ref().is_some_and(|version| {
+                    format!("v{version}").to_ascii_lowercase().contains(search)
+                }))
+    }
+}
+
+fn version_badge(label: String, state: NodeVersionState, p: Palette) -> Div {
+    let chip = mono(label)
+        .rounded(px(12.))
+        .px(px(6.))
+        .py(px(1.))
+        .whitespace_nowrap();
+    match state {
+        NodeVersionState::Outdated => chip.bg(p.warning_soft).text_color(p.warning_text),
+        NodeVersionState::LegacyUnknown => {
+            chip.border_1().border_color(p.border).text_color(p.quiet)
+        }
+        _ => chip
+            .bg(p.subtle)
+            .border_1()
+            .border_color(p.border)
+            .text_color(p.muted),
     }
 }
 
@@ -104,6 +134,8 @@ impl MainWindow {
                         endpoints: peer.direct_addr.into_iter().collect(),
                         capabilities: Vec::new(),
                         nat_type: peer.nat_type,
+                        software_version: peer.software_version.clone(),
+                        platform: peer.platform.clone(),
                         advertised_routes: status
                             .subnet_routes
                             .iter()
@@ -136,10 +168,21 @@ impl MainWindow {
             .iter()
             .filter(|node| node.online && !node.direct)
             .count();
+        let latest = mesh_latest_version(
+            status.software_version.as_deref().into_iter().chain(
+                peers
+                    .iter()
+                    .filter_map(|node| node.software_version.as_deref()),
+            ),
+        );
+        let outdated = peers
+            .iter()
+            .filter(|node| DeviceFilter::Outdated.matches(node, "", latest.as_ref()))
+            .count();
         let query = self.search.read(cx).value().trim().to_lowercase();
         let mut rows: Vec<_> = peers
             .iter()
-            .filter(|node| self.filter.matches(node, &query))
+            .filter(|node| self.filter.matches(node, &query, latest.as_ref()))
             .collect();
         match self.sort {
             DeviceSort::Status => {
@@ -234,6 +277,18 @@ impl MainWindow {
                             .has_ca_key
                             .then(|| badge("CA 签发节点", palette.success, palette)),
                     )
+                    .children(
+                        status
+                            .software_version
+                            .as_ref()
+                            .map(|v| badge(format!("v{v}"), palette.success, palette)),
+                    )
+                    .children(
+                        status
+                            .platform
+                            .as_ref()
+                            .map(|platform| muted(platform.clone(), palette)),
+                    )
                     .child(muted(format!("NAT：{}", nat(status.nat_type)), palette))
                     .children(mesh.map(|mesh| {
                         muted(
@@ -277,13 +332,36 @@ impl MainWindow {
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(div().child(heading("设备")).child(muted(
-                        format!(
-                            "{} 台设备在线 · {direct} 直连 · {relay} 中继",
-                            direct + relay + usize::from(!status.paused)
+                    .child(
+                        div().min_w_0().child(heading("设备")).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(muted(
+                                    format!(
+                                        "{} 台设备在线 · {direct} 直连 · {relay} 中继",
+                                        direct + relay + usize::from(!status.paused)
+                                    ),
+                                    palette,
+                                ))
+                                .children((outdated > 0).then(|| {
+                                    div()
+                                        .id("open-outdated-filter")
+                                        .cursor_pointer()
+                                        .child(version_badge(
+                                            format!("↑ {outdated} 台节点非最新版"),
+                                            NodeVersionState::Outdated,
+                                            palette,
+                                        ))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.filter = DeviceFilter::Outdated;
+                                            cx.notify();
+                                        }))
+                                })),
                         ),
-                        palette,
-                    )))
+                    )
                     .child(invite("invite-device", cx)),
             )
             .children((!can_invite).then(|| muted("仅持有 CA 私钥的节点可签发邀请码。", palette)))
@@ -325,7 +403,11 @@ impl MainWindow {
                                         "{label} {}",
                                         peers
                                             .iter()
-                                            .filter(|node| filter.matches(node, ""))
+                                            .filter(|node| filter.matches(
+                                                node,
+                                                "",
+                                                latest.as_ref()
+                                            ))
                                             .count()
                                     ),
                                     palette,
@@ -375,6 +457,12 @@ impl MainWindow {
                     .map_or(connection.to_owned(), |ms| {
                         format!("{connection} · {ms} ms")
                     });
+                let version_state =
+                    NodeVersionState::classify(peer.software_version.as_deref(), latest.as_ref());
+                let version = peer
+                    .software_version
+                    .as_ref()
+                    .map(|version| format!("v{version}"));
                 let row = div()
                     .id(("device", id))
                     .debug_selector(|| format!("device-row-{id}"))
@@ -417,7 +505,18 @@ impl MainWindow {
                                             palette.accent,
                                             palette,
                                         )
-                                    })),
+                                    }))
+                                    .child(version_badge(
+                                        match (&version, version_state) {
+                                            (Some(version), NodeVersionState::Outdated) => {
+                                                format!("{version} · 旧版")
+                                            }
+                                            (Some(version), _) => version.clone(),
+                                            (None, _) => "未上报".into(),
+                                        },
+                                        version_state,
+                                        palette,
+                                    )),
                             )
                             .child(
                                 div()
@@ -483,6 +582,24 @@ impl MainWindow {
                                     cx,
                                 )),
                         )
+                        .child(muted(
+                            format!(
+                                "软件版本：{}",
+                                match (&version, version_state) {
+                                    (Some(v), NodeVersionState::Outdated) =>
+                                        format!("{v} · 落后最新 v{}", latest.as_ref().unwrap()),
+                                    (Some(v), NodeVersionState::UpToDate) =>
+                                        format!("{v} · 已是最新"),
+                                    (Some(v), _) => v.clone(),
+                                    (None, _) => "未上报（早期版本，兼容互通）".into(),
+                                }
+                            ),
+                            palette,
+                        ))
+                        .child(muted(
+                            format!("系统平台：{}", peer.platform.as_deref().unwrap_or("未上报")),
+                            palette,
+                        ))
                         .child(muted(
                             format!(
                                 "NAT：{}{}",
@@ -642,10 +759,17 @@ mod tests {
             "endpoints": [], "capabilities": [], "advertised_routes": [], "rtt_ms": null, "path": [],
             "last_seen_secs_ago": 0, "rx_bytes": 0, "tx_bytes": 0, "rx_bps": 0, "tx_bps": 0,
         })).unwrap();
-        assert!(DeviceFilter::Relay.matches(&node, "gate"));
-        assert!(DeviceFilter::Exit.matches(&node, "000007"));
-        assert!(!DeviceFilter::Direct.matches(&node, ""));
+        assert!(DeviceFilter::Relay.matches(&node, "gate", None));
+        assert!(DeviceFilter::Exit.matches(&node, "000007", None));
+        assert!(!DeviceFilter::Direct.matches(&node, "", None));
+        let latest = mesh_latest_version(["0.2.3"]);
+        assert!(DeviceFilter::Outdated.matches(&node, "", latest.as_ref()));
+        node.software_version = Some("0.2.1".into());
+        assert!(DeviceFilter::Outdated.matches(&node, "v0.2.1", latest.as_ref()));
+        assert!(!DeviceFilter::Outdated.matches(&node, "0.2.3", latest.as_ref()));
+        node.software_version = Some("0.2.3".into());
+        assert!(!DeviceFilter::Outdated.matches(&node, "", latest.as_ref()));
         node.online = false;
-        assert!(DeviceFilter::Offline.matches(&node, "100.64.0.7"));
+        assert!(DeviceFilter::Offline.matches(&node, "100.64.0.7", None));
     }
 }

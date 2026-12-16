@@ -24,11 +24,13 @@ pub trait TunDevice: Send + Sync {
 }
 
 /// Real cross-platform TUN device backed by `tun-rs` (macOS utun / Linux tun / Windows Wintun).
+#[cfg(not(target_os = "android"))]
 pub struct RealTunDevice {
     dev: Arc<tun_rs::AsyncDevice>,
     mtu: u16,
 }
 
+#[cfg(not(target_os = "android"))]
 impl RealTunDevice {
     pub fn create(virtual_ip: Ipv4Addr, prefix: u8, mtu: u16) -> Result<Self> {
         let dev = tun_rs::DeviceBuilder::new()
@@ -42,6 +44,47 @@ impl RealTunDevice {
     }
 }
 
+#[cfg(unix)]
+pub struct ExternalTunDevice {
+    dev: tun_rs::AsyncDevice,
+    name: String,
+    mtu: u16,
+}
+
+#[cfg(unix)]
+impl ExternalTunDevice {
+    /// Take ownership of a host-provided TUN descriptor for a route-managed application.
+    ///
+    /// # Safety
+    /// The descriptor must refer to an open, valid TUN using native IP packet framing.
+    /// The caller must transfer sole ownership even when device initialization fails.
+    pub unsafe fn from_raw_fd(fd: std::os::fd::RawFd, name: String, mtu: u16) -> Result<Self> {
+        Ok(Self {
+            dev: unsafe { tun_rs::AsyncDevice::from_fd(fd)? },
+            name,
+            mtu,
+        })
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl TunDevice for ExternalTunDevice {
+    async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.dev.recv(buf).await
+    }
+    async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
+        self.dev.send(buf).await
+    }
+    fn mtu(&self) -> u16 {
+        self.mtu
+    }
+    fn if_name(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 #[async_trait]
 impl TunDevice for RealTunDevice {
     async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {

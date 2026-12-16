@@ -2,6 +2,7 @@
 set -eu
 
 CONFIG_DIR="${HYPHA_CONFIG_DIR:-/config}"
+export HYPHA_PLATFORM_HINT=routeros
 export HYPHA_CONFIG="${HYPHA_CONFIG:-${CONFIG_DIR}/node.toml}"
 export HYPHA_SOCKET="${HYPHA_SOCKET:-/run/hypha/hypha.sock}"
 mkdir -p "$(dirname "$HYPHA_CONFIG")" "$(dirname "$HYPHA_SOCKET")" /dev/net

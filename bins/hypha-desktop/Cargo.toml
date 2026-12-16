@@ -1,6 +1,6 @@
 [package]
 name = "hypha-desktop"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Lightweight cross-platform native system tray / menu bar client for Hypha Mesh VPN"
 
@@ -31,6 +31,7 @@ async-channel = "2.5"
 gpui = { version = "=0.3.0", default-features = false }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "x11", "wayland"] }
 gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
 qrcode = { version = "0.14", default-features = false }
 tray-icon = { version = "=0.19.3", default-features = false }
 

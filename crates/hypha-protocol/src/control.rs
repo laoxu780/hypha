@@ -53,6 +53,13 @@ pub enum ControlRequest {
         count: u32,
     },
     AclDetail,
+    SetManageSystemRoutes {
+        enabled: bool,
+    },
+    SetSubnetRouteEnabled {
+        cidr: String,
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +69,12 @@ pub struct SubnetRouteStatusInfo {
     pub gateway_ip: Ipv4Addr,
     pub direct: bool,
     pub rtt_ms: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub local_lan_conflict: bool,
+    #[serde(default)]
+    pub os_route_installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +93,10 @@ pub struct PeerStatusInfo {
     pub is_exit_node: bool,
     #[serde(default)]
     pub nat_type: NatType,
+    #[serde(default)]
+    pub software_version: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,7 +149,7 @@ pub struct ExitNodeStatus {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcceptRoutesMode {
     Off,
@@ -146,6 +163,10 @@ pub enum ControlResponse {
     Status {
         #[serde(default)]
         daemon_version: Option<String>,
+        #[serde(default)]
+        software_version: Option<String>,
+        #[serde(default)]
+        platform: Option<String>,
         network_name: String,
         self_id: NodeId,
         self_name: String,
@@ -161,6 +182,10 @@ pub enum ControlResponse {
         paused: bool,
         #[serde(default)]
         accept_routes: bool,
+        #[serde(default = "default_true")]
+        manage_system_routes: bool,
+        #[serde(default)]
+        tun_name: Option<String>,
         #[serde(default)]
         accept_routes_mode: Option<AcceptRoutesMode>,
         #[serde(default)]
@@ -244,6 +269,10 @@ pub struct MeshNodeView {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub nat_type: NatType,
+    #[serde(default)]
+    pub software_version: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
     pub advertised_routes: Vec<String>,
     pub rtt_ms: Option<u32>,
     pub path: Vec<String>,
@@ -435,5 +464,41 @@ mod tests {
             r#"{"RemotePing":{"to":"destination","count":3}}"#
         )
         .is_err());
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod route_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_status_defaults_to_automatic_routes_and_enabled_subnets() {
+        let mut status = serde_json::json!({"Status": {
+            "network_name":"test", "self_id":1, "self_name":"local", "self_ip":"10.66.0.1",
+            "listen_addr":"127.0.0.1:51820", "external_addr":null, "is_relay":false,
+            "dns_domain":"hypha", "peers":[], "subnet_routes":[{
+                "cidr":"192.0.2.0/24", "gateway_name":"peer", "gateway_ip":"10.66.0.2", "direct":true, "rtt_ms":5
+            }]
+        }});
+        for enabled in [true, false] {
+            if !enabled {
+                status["Status"]["manage_system_routes"] = false.into();
+                status["Status"]["subnet_routes"][0]["enabled"] = false.into();
+            }
+            let ControlResponse::Status {
+                manage_system_routes,
+                subnet_routes,
+                ..
+            } = serde_json::from_value(status.clone()).unwrap()
+            else {
+                panic!("expected status");
+            };
+            assert_eq!(manage_system_routes, enabled);
+            assert_eq!(subnet_routes[0].enabled, enabled);
+        }
     }
 }

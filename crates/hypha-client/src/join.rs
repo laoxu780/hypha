@@ -241,6 +241,8 @@ async fn perform_join_to(
         bootstrap_peers,
         advertise_routes: Vec::new(),
         accept_routes: false,
+        manage_system_routes: true,
+        disabled_subnet_routes: Vec::new(),
         advertise_exit_node: false,
         exit_node: None,
         dns_records: std::collections::HashMap::new(),

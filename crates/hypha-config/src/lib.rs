@@ -48,9 +48,17 @@ pub struct NodeConfig {
     #[serde(default)]
     pub advertise_routes: Vec<String>,
 
-    /// Whether to install OS routes for remote peers' advertised subnets automatically.
+    /// Whether to accept remote peers' advertised subnets.
     #[serde(default)]
     pub accept_routes: bool,
+
+    /// Whether to maintain system routes automatically.
+    #[serde(default = "default_true")]
+    pub manage_system_routes: bool,
+
+    /// Canonical remote IPv4 CIDRs excluded by the operator.
+    #[serde(default)]
+    pub disabled_subnet_routes: Vec<String>,
 
     /// Advertise this node as a Mesh Exit Node (`0.0.0.0/0`) for full-tunnel internet routing.
     #[serde(default)]
@@ -81,6 +89,10 @@ pub struct NodeConfig {
     /// Public TCP tunnel endpoints, for example when a router translates the listener port.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tcp_public_endpoints: Vec<SocketAddr>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_upnp_enabled() -> bool {
@@ -234,6 +246,8 @@ impl NodeConfig {
             bootstrap_peers: Vec::new(),
             advertise_routes: Vec::new(),
             accept_routes: false,
+            manage_system_routes: true,
+            disabled_subnet_routes: Vec::new(),
             advertise_exit_node: false,
             exit_node: None,
             dns_records: HashMap::new(),
@@ -293,6 +307,8 @@ impl NodeConfig {
             bootstrap_peers,
             advertise_routes: Vec::new(),
             accept_routes: false,
+            manage_system_routes: true,
+            disabled_subnet_routes: Vec::new(),
             advertise_exit_node: false,
             exit_node: None,
             dns_records: HashMap::new(),

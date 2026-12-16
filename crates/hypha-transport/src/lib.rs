@@ -38,6 +38,9 @@ pub trait Transport: Send + Sync {
     fn is_tcp_fallback(&self, _target: SocketAddr) -> bool {
         false
     }
+    async fn rebind(&self) -> Result<(), TransportError> {
+        Ok(())
+    }
     fn request_shutdown(&self) {}
     async fn wait_shutdown(&self) {}
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> Result<usize, TransportError>;

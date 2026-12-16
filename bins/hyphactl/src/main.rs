@@ -152,6 +152,9 @@ enum Commands {
         watch: Option<u64>,
     },
 
+    /// Show the mesh topology, peer traffic totals, and advertised subnets
+    Mesh,
+
     /// Show the computed Dijkstra multi-hop mesh routing table
     Routes,
 
@@ -176,11 +179,23 @@ enum Commands {
     Disconnect,
 
     /// Change network settings and persist them to node.toml
-    #[command(group(ArgGroup::new("setting").required(true).multiple(true).args(["accept_routes", "advertise_routes", "exit_node", "advertise_exit_node"])))]
+    #[command(group(ArgGroup::new("setting").required(true).multiple(true).args(["accept_routes", "advertise_routes", "exit_node", "advertise_exit_node", "manage_system_routes", "enable_subnet", "disable_subnet"])))]
     Set {
         /// Enable or disable accepting remote Subnet Router LAN routes
         #[arg(long = "accept-routes")]
         accept_routes: Option<bool>,
+
+        /// Maintain system routes automatically (true or false)
+        #[arg(long, value_name = "true|false")]
+        manage_system_routes: Option<bool>,
+
+        /// Allow a remote subnet by IPv4 CIDR (repeatable)
+        #[arg(long, value_name = "CIDR")]
+        enable_subnet: Vec<String>,
+
+        /// Exclude a remote subnet by IPv4 CIDR (repeatable)
+        #[arg(long, value_name = "CIDR")]
+        disable_subnet: Vec<String>,
 
         /// Update advertised local LAN CIDR(s) (pass empty string "" to clear)
         #[arg(long = "advertise-routes", value_delimiter = ',')]
@@ -542,6 +557,18 @@ async fn main() -> Result<()> {
             output::status(&socket, cli.json, verbose, watch).await?;
         }
 
+        Commands::Mesh => {
+            let cfg = NodeConfig::load(&config_path).ok();
+            let socket = resolve_socket_path(cli.socket, cfg.as_ref());
+            let response =
+                send_control_request(&socket, &ControlRequest::MeshSnapshot { from: None }).await?;
+            match response {
+                snapshot @ ControlResponse::MeshSnapshot(_) => output::json_response(&snapshot)?,
+                ControlResponse::Error { message } => bail!(message),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+
         Commands::Routes => {
             let cfg = NodeConfig::load(&config_path).ok();
             let sock_path = resolve_socket_path(cli.socket, cfg.as_ref());
@@ -613,6 +640,9 @@ async fn main() -> Result<()> {
 
         Commands::Set {
             accept_routes,
+            manage_system_routes,
+            enable_subnet,
+            disable_subnet,
             advertise_routes,
             exit_node,
             advertise_exit_node,
@@ -629,13 +659,28 @@ async fn main() -> Result<()> {
             let requests = [
                 routes.map(|routes| ControlRequest::SetAdvertiseRoutes { routes }),
                 accept_routes.map(|enabled| ControlRequest::SetAcceptRoutes { enabled }),
+                manage_system_routes
+                    .map(|enabled| ControlRequest::SetManageSystemRoutes { enabled }),
                 advertise_exit_node.map(|enabled| ControlRequest::SetAdvertiseExitNode { enabled }),
                 exit_node.map(|target| ControlRequest::SetExitNode {
                     target: output::parse_exit_target(&target),
                 }),
             ];
             let mut responses = Vec::new();
-            for request in requests.into_iter().flatten() {
+            for request in requests.into_iter().flatten().chain(
+                enable_subnet
+                    .into_iter()
+                    .map(|cidr| ControlRequest::SetSubnetRouteEnabled {
+                        cidr,
+                        enabled: true,
+                    })
+                    .chain(disable_subnet.into_iter().map(|cidr| {
+                        ControlRequest::SetSubnetRouteEnabled {
+                            cidr,
+                            enabled: false,
+                        }
+                    })),
+            ) {
                 let response = send_control_request(&socket, &request).await?;
                 match response {
                     ControlResponse::Ok { message } if !cli.json => println!("{message}"),

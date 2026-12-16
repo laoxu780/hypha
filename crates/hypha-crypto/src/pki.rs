@@ -1,6 +1,6 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hypha_protocol::{
-    InviteToken, NatReport, NodeCert, NodeId, PeerAdvertisement, RevocationList,
+    InviteToken, NatReport, NodeCert, NodeId, NodeInfoReport, PeerAdvertisement, RevocationList,
     SessionResetPayload, SignedAclPolicy, SubnetAdvertisement,
 };
 use rand::rngs::OsRng;
@@ -199,6 +199,27 @@ pub fn sign_nat_report(node_secret: &[u8; 32], report: &mut NatReport) {
     report.signature = signing.sign(&report.signing_bytes()).to_bytes().to_vec();
 }
 
+pub fn sign_node_info(node_secret: &[u8; 32], report: &mut NodeInfoReport) {
+    report.signature = SigningKey::from_bytes(node_secret)
+        .sign(&report.signing_bytes())
+        .to_bytes()
+        .to_vec();
+}
+
+pub fn verify_node_info(
+    node_public: &[u8; 32],
+    report: &NodeInfoReport,
+) -> Result<(), CryptoError> {
+    if !report.valid_fields() {
+        return Err(CryptoError::InvalidSignature);
+    }
+    let key = VerifyingKey::from_bytes(node_public).map_err(|_| CryptoError::InvalidKeyLength)?;
+    let signature = Signature::try_from(report.signature.as_slice())
+        .map_err(|_| CryptoError::InvalidSignature)?;
+    key.verify_strict(&report.signing_bytes(), &signature)
+        .map_err(|_| CryptoError::InvalidSignature)
+}
+
 pub fn verify_nat_report(node_public: &[u8; 32], report: &NatReport) -> Result<(), CryptoError> {
     let verifying =
         VerifyingKey::from_bytes(node_public).map_err(|_| CryptoError::InvalidKeyLength)?;
@@ -255,5 +276,54 @@ mod tests {
 
         cert.name = "tampered".into();
         assert!(verify_node_cert(&ca_pub, &cert, 150).is_err());
+    }
+}
+
+#[cfg(test)]
+mod node_info_tests {
+    use super::*;
+
+    #[test]
+    fn node_info_signature_covers_its_domain_and_every_field() {
+        let secret = [42; 32];
+        let public = ed25519_public_key(&secret);
+        let mut report = NodeInfoReport {
+            node_id: 3,
+            timestamp: 500,
+            version: "0.2.3-beta.1+build".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform_hint: Some("unraid".into()),
+            signature: Vec::new(),
+        };
+        sign_node_info(&secret, &mut report);
+        assert!(report.signing_bytes().starts_with(b"hypha:node-info:v1"));
+        assert!(verify_node_info(&public, &report).is_ok());
+        let bytes = bincode::serialize(&report).unwrap();
+        assert_eq!(
+            bincode::deserialize::<NodeInfoReport>(&bytes).unwrap(),
+            report
+        );
+        for mutate in [
+            (|r: &mut NodeInfoReport| r.timestamp += 1) as fn(&mut NodeInfoReport),
+            |r| r.node_id += 1,
+            |r| r.version.push('3'),
+            |r| r.os = "windows".into(),
+            |r| r.arch = "aarch64".into(),
+            |r| r.platform_hint = None,
+        ] {
+            let mut tampered = report.clone();
+            mutate(&mut tampered);
+            assert!(verify_node_info(&public, &tampered).is_err());
+        }
+        for invalid in ["<svg>".into(), "a".repeat(25), "".into(), "é".into()] {
+            let mut invalid_report = report.clone();
+            invalid_report.platform_hint = Some(invalid);
+            sign_node_info(&secret, &mut invalid_report);
+            assert!(verify_node_info(&public, &invalid_report).is_err());
+        }
+        report.version = "1".repeat(33);
+        sign_node_info(&secret, &mut report);
+        assert!(verify_node_info(&public, &report).is_err());
     }
 }

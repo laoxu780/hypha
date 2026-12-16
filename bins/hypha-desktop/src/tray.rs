@@ -653,7 +653,7 @@ mod tests {
         assert!(!status.exit_off());
         assert_eq!(
             status.accept_routes_description(),
-            "仅已进入隧道的流量可使用远端子网 · 不会安装系统路由"
+            "当前未自动添加系统路由：本机直接访问远端内网不会自动走 Hypha，如需访问请开启自动系统路由或手动将目标网段指向 Hypha 网卡。"
         );
         let mut state = State {
             status: Some(status),

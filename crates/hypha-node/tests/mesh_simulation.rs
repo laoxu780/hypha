@@ -35,9 +35,13 @@ async fn await_ip_delivery(
         loop {
             // A newly learned control-plane route may precede the data-plane snapshot.
             outgoing.inject_outbound_ip(packet.to_vec());
-            if let Ok(received) = tokio::time::timeout(Duration::from_millis(300), incoming.recv_delivered_ip()).await {
+            if let Ok(received) =
+                tokio::time::timeout(Duration::from_millis(300), incoming.recv_delivered_ip()).await
+            {
                 let received = received.expect("destination mock TUN closed");
-                if received == packet { return received; }
+                if received == packet {
+                    return received;
+                }
             }
         }
     })
@@ -67,6 +71,58 @@ fn init_test_tracing() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
+}
+
+#[tokio::test]
+async fn local_mesh_address_is_delivered_without_a_peer_route() {
+    let network = SimNetwork::new();
+    let address = "203.0.113.20:51820".parse().unwrap();
+    let transport = network.add_node(address, NatBehavior::Public);
+    let config = NodeConfig::init_network(
+        "testmesh".into(),
+        "desktop".into(),
+        "10.66.0.0/24".into(),
+        address,
+        Vec::new(),
+        false,
+        None,
+    )
+    .unwrap();
+    let local_ip = config.cert().unwrap().virtual_ip;
+    let (tun, os) = MockTunDevice::pair(1380);
+    let node = HyphaNode::new(config, transport, Some(tun), NodeOptions::fast_for_tests())
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
+
+    let packet = build_test_ipv4_packet(local_ip, local_ip, b"local TUN delivery");
+    for paused in [false, true] {
+        node.set_paused(paused).await;
+        os.inject_outbound_ip(packet.clone());
+        let delivered = tokio::time::timeout(Duration::from_secs(1), os.recv_delivered_ip())
+            .await
+            .unwrap();
+        assert_eq!(delivered.as_deref(), Some(packet.as_slice()));
+    }
+    let results = node.ping_peer("desktop.hypha", 2).await.unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(result.target_ip, local_ip);
+        assert_eq!(result.rtt_ms, Some(0.));
+        assert_eq!(result.path, ["desktop"]);
+        assert!(!result.via_relay);
+    }
+    assert_eq!(
+        node.ping_peer(&local_ip.to_string(), 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    node.shutdown();
+    node.wait_stopped().await.unwrap();
 }
 
 #[tokio::test]
@@ -205,9 +261,15 @@ async fn gossip_acl_survives_switch_and_legacy_migration_between_independent_cas
             .await
             .unwrap();
         let seed_id = new_seed.local_id().await;
-        assert!(wait_until(Duration::from_secs(10), || async {
-            node.route_to(seed_id).await.is_some_and(|route| route.next_hop.is_direct())
-        }).await, "the joined node should reconnect to its relay before updating ACL");
+        assert!(
+            wait_until(Duration::from_secs(10), || async {
+                node.route_to(seed_id)
+                    .await
+                    .is_some_and(|route| route.next_hop.is_direct())
+            })
+            .await,
+            "the joined node should reconnect to its relay before updating ACL"
+        );
         new_seed.apply_acl_policy(sign(&new, seq)).await.unwrap();
         assert!(
             wait_until(Duration::from_secs(10), || async {
@@ -349,13 +411,42 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
     assert!(
         wait_until(Duration::from_secs(3), || async {
             let snap = bob_node.mesh_summary(None).await;
-            snap.nodes.iter().any(|node| {
-                node.id == alice_id && node.nat_type == NatType::EndpointIndependent
-            })
+            snap.nodes
+                .iter()
+                .any(|node| node.id == alice_id && node.nat_type == NatType::EndpointIndependent)
         })
         .await,
         "Bob should learn Alice's measured NAT type via the relay"
     );
+    let expected = env!("CARGO_PKG_VERSION");
+    for node in [&alice_node, &relay_node, &bob_node] {
+        assert!(
+            wait_until(Duration::from_secs(4), || async {
+                let ControlResponse::Status {
+                    peers,
+                    software_version,
+                    platform,
+                    ..
+                } = node.status().await
+                else {
+                    return false;
+                };
+                let mesh = node.mesh_summary(None).await;
+                software_version.as_deref() == Some(expected)
+                    && platform.is_some()
+                    && peers.len() == 2
+                    && peers.iter().all(|p| {
+                        p.software_version.as_deref() == Some(expected) && p.platform.is_some()
+                    })
+                    && mesh.nodes.len() == 3
+                    && mesh.nodes.iter().all(|n| {
+                        n.software_version.as_deref() == Some(expected) && n.platform.is_some()
+                    })
+            })
+            .await,
+            "all peers must learn signed metadata, including over relayed paths"
+        );
+    }
     for task in stun_tasks {
         task.await.unwrap();
     }
@@ -481,9 +572,10 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
         panic!("expected MeshMatrix")
     };
     assert_eq!(matrix.nodes.len(), 3);
-    assert!(matrix.nodes.iter().any(|node| {
-        node.id == alice_id && node.nat_type == NatType::EndpointIndependent
-    }));
+    assert!(matrix
+        .nodes
+        .iter()
+        .any(|node| { node.id == alice_id && node.nat_type == NatType::EndpointIndependent }));
     assert_eq!(matrix.matrix.len(), 9);
     assert_eq!(
         matrix
@@ -515,18 +607,28 @@ async fn test_invite_join_and_e2ee_multihop_tunnel() {
     .spawn()
     .await
     .unwrap();
-    assert!(wait_until(Duration::from_secs(3), || async {
-        bob_node.route_to(alice_id).await.is_some()
-    }).await);
-    assert!(wait_until(Duration::from_secs(3), || async {
-        alice_tun_handle.inject_outbound_ip(msg_ab.clone());
-        tokio::time::timeout(Duration::from_millis(100), bob_tun_handle.recv_delivered_ip())
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            bob_node.route_to(alice_id).await.is_some()
+        })
+        .await
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            alice_tun_handle.inject_outbound_ip(msg_ab.clone());
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                bob_tun_handle.recv_delivered_ip(),
+            )
             .await
             .ok()
             .flatten()
             .as_ref()
-            == Some(&msg_ab)
-    }).await, "the restarted peer should recover the existing data route");
+                == Some(&msg_ab)
+        })
+        .await,
+        "the restarted peer should recover the existing data route"
+    );
     bob_tun_handle.inject_outbound_ip(msg_ba.clone());
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), alice_tun_handle.recv_delivered_ip())
@@ -815,7 +917,10 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
 
     // Verify packet delivery after the route is published to the TUN data plane.
     let pkt1 = build_test_ipv4_packet(alice_ip, bob_ip, b"via relay1");
-    assert_eq!(await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &pkt1).await, pkt1);
+    assert_eq!(
+        await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &pkt1).await,
+        pkt1
+    );
 
     // Now kill relay1!
     net.set_node_offline(r1_addr, true);
@@ -840,7 +945,10 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
 
     // Verify E2EE packet delivery continues over relay2 after the route changes.
     let pkt2 = build_test_ipv4_packet(alice_ip, bob_ip, b"seamlessly healed via relay2!");
-    assert_eq!(await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &pkt2).await, pkt2);
+    assert_eq!(
+        await_ip_delivery(&alice_tun_handle, &bob_tun_handle, &pkt2).await,
+        pkt2
+    );
 
     alice_node.shutdown();
     bob_node.shutdown();
@@ -1189,15 +1297,24 @@ async fn test_subnet_router_lpm_and_ha_failover() {
     // 1. Packet to 192.168.16.10 -> matches /24 -> gw-home, and return path works!
     let lan_host_home: Ipv4Addr = "192.168.16.10".parse().unwrap();
     let req_home = build_test_ipv4_packet(client_ip, lan_host_home, b"hello home nas");
-    assert_eq!(await_ip_delivery(&client_tun_handle, &gw_home_tun_handle, &req_home).await, req_home);
+    assert_eq!(
+        await_ip_delivery(&client_tun_handle, &gw_home_tun_handle, &req_home).await,
+        req_home
+    );
 
     let reply_home = build_test_ipv4_packet(lan_host_home, client_ip, b"reply from home nas");
-    assert_eq!(await_ip_delivery(&gw_home_tun_handle, &client_tun_handle, &reply_home).await, reply_home);
+    assert_eq!(
+        await_ip_delivery(&gw_home_tun_handle, &client_tun_handle, &reply_home).await,
+        reply_home
+    );
 
     // A /26 advertisement takes priority over the /24 covering the same IP.
     let lan_host_lab: Ipv4Addr = "192.168.16.88".parse().unwrap();
     let req_lab = build_test_ipv4_packet(client_ip, lan_host_lab, b"hello lab server");
-    assert_eq!(await_ip_delivery(&client_tun_handle, &gw_lab_tun_handle, &req_lab).await, req_lab);
+    assert_eq!(
+        await_ip_delivery(&client_tun_handle, &gw_lab_tun_handle, &req_lab).await,
+        req_lab
+    );
 
     // 3. Take gw-lab offline -> stale link pruned -> 192.168.16.88 seamlessly fails over to gw-home (/24)!
     net.set_node_offline(gw_lab_addr, true);
@@ -1552,9 +1669,12 @@ async fn test_decentralized_acl_propagation_and_enforcement() {
     // A packet that passes admin egress but spoofs the guest is dropped before TUN delivery.
     let spoofed = build_tcp_pkt(guest_ip, 45002, relay_ip, 8096, b"spoofed-guest");
     admin_tun_handle.inject_outbound_ip(spoofed);
-    assert!(wait_until(Duration::from_secs(2), || async {
-        relay_node.acl_status().spoof_dropped >= 1
-    }).await);
+    assert!(
+        wait_until(Duration::from_secs(2), || async {
+            relay_node.acl_status().spoof_dropped >= 1
+        })
+        .await
+    );
     let stats = relay_node.mesh_summary(None).await;
     assert_eq!(stats.total_rx_bytes, allowed_guest.len() as u64);
 

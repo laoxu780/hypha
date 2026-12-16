@@ -107,6 +107,60 @@ fn status_json_preserves_error_payload_and_returns_failure() {
 
 #[cfg(unix)]
 #[test]
+fn status_displays_node_versions_platforms_and_legacy_values() {
+    let peer = |id, name, ip: &str| {
+        serde_json::json!({
+            "node_id": id, "name": name, "virtual_ip": ip, "is_relay": false,
+            "direct_addr": null, "next_hop": null, "path": [], "rtt_ms": null,
+            "session_established": false, "last_seen_secs_ago": 3
+        })
+    };
+    let mut older = peer(2, "router", "10.66.0.2");
+    older["software_version"] = "0.2.1".into();
+    older["platform"] = "RouterOS · amd64".into();
+    let response = serde_json::json!({ "Status": {
+        "network_name": "mesh", "self_id": 1, "self_name": "local", "self_ip": "10.66.0.1",
+        "listen_addr": "127.0.0.1:51820", "external_addr": null, "is_relay": false,
+        "dns_domain": "hypha", "software_version": "0.2.2", "platform": "macOS · arm64",
+        "peers": [older, peer(3, "legacy", "10.66.0.3")], "advertised_routes": [],
+        "subnet_routes": [], "exit_nodes": []
+    }})
+    .to_string();
+    let output = with_stub_response(&["status"], "Status", &response);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = String::from_utf8(output.stdout).unwrap();
+    for name in [
+        "VERSION",
+        "PLATFORM",
+        "0.2.2",
+        "macOS · arm64",
+        "0.2.1*",
+        "RouterOS · amd64",
+    ] {
+        assert!(text.contains(name), "{text}");
+    }
+    let legacy = text
+        .lines()
+        .find(|line| line.starts_with("legacy"))
+        .unwrap();
+    assert!(
+        legacy
+            .split_whitespace()
+            .rev()
+            .take(2)
+            .all(|column| column == "-"),
+        "{legacy}"
+    );
+    let output = with_stub_response(&["status", "--json"], "Status", &response);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["Status"]["software_version"], "0.2.2");
+    assert_eq!(json["Status"]["peers"][0]["platform"], "RouterOS · amd64");
+    assert!(json["Status"]["peers"][1]["software_version"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
 fn ping_requires_at_least_one_reply() {
     for (rtt, success) in [("null", false), ("1.25", true)] {
         let response = format!(

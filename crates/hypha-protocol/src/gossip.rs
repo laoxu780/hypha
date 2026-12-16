@@ -172,6 +172,61 @@ impl NatReport {
     }
 }
 
+/// Signed software and platform metadata carried independently of peer advertisements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfoReport {
+    pub node_id: NodeId,
+    pub timestamp: u64,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub platform_hint: Option<String>,
+    pub signature: Vec<u8>,
+}
+
+impl NodeInfoReport {
+    pub const MAX_WIRE_BYTES: usize = 256;
+
+    pub fn valid_platform_field(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 24
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }
+
+    pub fn valid_fields(&self) -> bool {
+        !self.version.is_empty()
+            && self.version.len() <= 32
+            && self
+                .version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+            && Self::valid_platform_field(&self.os)
+            && Self::valid_platform_field(&self.arch)
+            && self
+                .platform_hint
+                .as_deref()
+                .is_none_or(Self::valid_platform_field)
+    }
+
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = b"hypha:node-info:v1".to_vec();
+        bytes.extend(
+            bincode::serialize(&(
+                self.node_id,
+                self.timestamp,
+                &self.version,
+                &self.os,
+                &self.arch,
+                &self.platform_hint,
+            ))
+            .expect("node info serialization should never fail"),
+        );
+        bytes
+    }
+}
+
 /// Signed notification (`MsgType::SessionReset`) sent when a node receives Noise `Data`
 /// for an unknown/stale `session_id` (e.g., after peer reboot), triggering 1-RTT recovery
 /// without allowing spoofed session teardown.

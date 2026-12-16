@@ -1,0 +1,36 @@
+[workspace]
+
+[package]
+name = "hypha-android"
+version = "0.2.3"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+anyhow = "1"
+hypha-client = { path = "../hypha-client" }
+hypha-config = { path = "../hypha-config" }
+hypha-crypto = { path = "../hypha-crypto" }
+hypha-node = { path = "../hypha-node" }
+hypha-protocol = { path = "../hypha-protocol" }
+hypha-transport = { path = "../hypha-transport" }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uniffi = "=0.29.5"
+
+[dev-dependencies]
+tempfile = "3"

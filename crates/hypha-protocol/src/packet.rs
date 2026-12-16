@@ -27,6 +27,7 @@ pub enum MsgType {
     AclSync = 14,
     SessionReset = 15,
     NatReport = 16,
+    NodeInfo = 17,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -50,6 +51,7 @@ impl TryFrom<u8> for MsgType {
             14 => Ok(Self::AclSync),
             15 => Ok(Self::SessionReset),
             16 => Ok(Self::NatReport),
+            17 => Ok(Self::NodeInfo),
             other => Err(ProtocolError::UnknownMsgType(other)),
         }
     }

@@ -222,9 +222,13 @@ pub struct Status {
     pub self_ip: std::net::Ipv4Addr,
     pub dns_domain: String,
     pub external_addr: Option<std::net::SocketAddr>,
+    pub software_version: Option<String>,
+    pub platform: Option<String>,
     pub nat_type: hypha_protocol::NatType,
     pub paused: bool,
     pub accept_routes: bool,
+    pub manage_system_routes: bool,
+    pub tun_name: Option<String>,
     pub accept_routes_mode: Option<AcceptRoutesMode>,
     pub advertised_routes: Vec<String>,
     pub advertise_exit_node: bool,
@@ -288,7 +292,7 @@ impl Status {
             Some(AcceptRoutesMode::Off) => "接收远端子网路由已关闭",
             Some(AcceptRoutesMode::Unavailable) => "已请求接收远端子网路由 · 隧道当前不可用",
             Some(AcceptRoutesMode::TunnelOnly) => {
-                "仅已进入隧道的流量可使用远端子网 · 不会安装系统路由"
+                "当前未自动添加系统路由：本机直接访问远端内网不会自动走 Hypha，如需访问请开启自动系统路由或手动将目标网段指向 Hypha 网卡。"
             }
             Some(AcceptRoutesMode::System) => "已请求接收远端子网路由 · 系统路由由后台协调",
             None if self.accept_routes => "已选接收远端子网路由 · 后台未报告生效范围",
@@ -376,9 +380,13 @@ impl TryFrom<ControlResponse> for Status {
                 self_ip,
                 dns_domain,
                 external_addr,
+                software_version,
+                platform,
                 nat_type,
                 paused,
                 accept_routes,
+                manage_system_routes,
+                tun_name,
                 accept_routes_mode,
                 advertised_routes,
                 advertise_exit_node,
@@ -397,9 +405,13 @@ impl TryFrom<ControlResponse> for Status {
                 self_ip,
                 dns_domain,
                 external_addr,
+                software_version,
+                platform,
                 nat_type,
                 paused,
                 accept_routes,
+                manage_system_routes,
+                tun_name,
                 accept_routes_mode,
                 advertised_routes: advertised_routes
                     .iter()

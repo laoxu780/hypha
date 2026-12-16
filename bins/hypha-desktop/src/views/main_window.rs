@@ -66,7 +66,7 @@ impl MainWindow {
             .as_ref()
             .map(|s| s.advertised_routes.join(", "))
             .unwrap_or_default();
-        let search = entry(window, cx, "搜索名称 / IP / ID", "");
+        let search = entry(window, cx, "搜索名称 / IP / 版本", "");
         let route_baseline = routes;
         let routes = entry(
             window,
@@ -259,7 +259,13 @@ impl MainWindow {
             .flex_col()
             .px(px(12.))
             .pb(px(12.))
-            .pt(px(if cfg!(target_os = "linux") { 18. } else { 42. }))
+            .pt(px(if cfg!(windows) {
+                10.
+            } else if cfg!(target_os = "linux") {
+                18.
+            } else {
+                42.
+            }))
             .gap(px(12.))
             .bg(palette.sidebar)
             .border_r_1()
@@ -621,6 +627,7 @@ impl gpui::Render for MainWindow {
             .track_focus(&self.focus)
             .relative()
             .flex()
+            .when(cfg!(windows), |window| window.pt(px(32.)))
             .size_full()
             .bg(palette.surface)
             .text_color(palette.text)
@@ -650,6 +657,17 @@ impl gpui::Render for MainWindow {
                 view.ping = None;
                 cx.notify();
             }))
+            .children(cfg!(windows).then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(224.))
+                    .h(px(32.))
+                    .bg(palette.sidebar)
+                    .border_r_1()
+                    .border_color(palette.border)
+            }))
             .child(self.sidebar(palette, cx))
             .child(
                 div()
@@ -662,7 +680,13 @@ impl gpui::Render for MainWindow {
                     .overflow_x_hidden()
                     .overflow_y_scroll()
                     .px(px(24.))
-                    .pt(px(if cfg!(target_os = "linux") { 20. } else { 40. }))
+                    .pt(px(if cfg!(windows) {
+                        8.
+                    } else if cfg!(target_os = "linux") {
+                        20.
+                    } else {
+                        40.
+                    }))
                     .pb(px(20.))
                     .child(
                         div()
@@ -682,6 +706,7 @@ impl gpui::Render for MainWindow {
             )
             .children((!cfg!(target_os = "linux")).then(|| {
                 div()
+                    .debug_selector(|| "main-titlebar".into())
                     .absolute()
                     .top_0()
                     .left_0()
@@ -731,6 +756,11 @@ mod tests {
         let window_width = px(760.);
         visual.simulate_resize(gpui::size(window_width, px(560.)));
         visual.run_until_parked();
+        #[cfg(windows)]
+        assert!(
+            visual.debug_bounds("content").unwrap().top()
+                >= visual.debug_bounds("main-titlebar").unwrap().bottom()
+        );
         let selectors = [
             "content",
             "settings-preferences",

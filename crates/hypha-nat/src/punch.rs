@@ -29,6 +29,11 @@ impl HolePuncher {
         }
     }
 
+    pub fn reset_network(&mut self) {
+        self.last_attempt.clear();
+        self.observed_external = None;
+    }
+
     pub fn update_external_addr(&mut self, addr: SocketAddr) -> bool {
         if addr.ip().is_unspecified() || addr.port() == 0 {
             return false;

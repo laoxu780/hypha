@@ -80,22 +80,25 @@ impl MiniDnsServer {
     }
 
     async fn lookup_domain(&self, qname: &str) -> Option<Ipv4Addr> {
-        let lower = qname.trim_end_matches('.').to_lowercase();
-        let suffix = format!(".{}", self.domain);
-        let short_name = lower.strip_suffix(&suffix).unwrap_or(&lower);
-        let ctrl = self.control.read().await;
-        // 1. Check custom static DNS aliases (matches either full FQDN or short host under dns_domain)
-        if let Some(&ip) = ctrl
-            .config
-            .dns_records
-            .get(&lower)
-            .or_else(|| ctrl.config.dns_records.get(short_name))
-        {
-            return Some(ip);
-        }
-        // 2. Live mesh node lookup
-        ctrl.router.resolve_name(short_name)
+        lookup_magic_dns(&self.control, &self.domain, qname).await
     }
+}
+
+pub(crate) async fn lookup_magic_dns(
+    control: &RwLock<ControlPlaneState>,
+    domain: &str,
+    qname: &str,
+) -> Option<Ipv4Addr> {
+    let lower = qname.trim_end_matches('.').to_ascii_lowercase();
+    let suffix = format!(".{domain}");
+    let short_name = lower.strip_suffix(&suffix).unwrap_or(&lower);
+    let ctrl = control.read().await;
+    ctrl.config
+        .dns_records
+        .get(&lower)
+        .or_else(|| ctrl.config.dns_records.get(short_name))
+        .copied()
+        .or_else(|| ctrl.router.resolve_name(short_name))
 }
 
 /// Parses a single-question RFC 1035 DNS query, returning `(qname, qtype, question_end_offset)`.

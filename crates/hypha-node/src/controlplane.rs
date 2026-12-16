@@ -17,6 +17,7 @@ use tokio::net::lookup_host;
 use crate::config::{now_unix_ms, now_unix_secs};
 use crate::crl;
 use crate::nat_status::{publish_nat_report, PROBE_TIMEOUT};
+use crate::node_info::publish_node_info;
 use crate::state::SharedNode;
 
 /// Number of consecutive missed UDP ping probes to a relay before automatically failing over to TCP.
@@ -323,16 +324,22 @@ pub(crate) async fn handle_ping(
     }
 }
 
-pub(crate) async fn handle_pong(shared: &SharedNode, packet: Packet, from: SocketAddr) {
+pub(crate) async fn handle_pong(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    packet: Packet,
+    from: SocketAddr,
+) {
     let Ok(pong) = bincode::deserialize::<PongPayload>(&packet.payload) else {
         return;
     };
-    let routes_changed = {
+    let (routes_changed, new_direct) = {
         let mut ctrl = shared.control.write().await;
         let src_id = packet.header.src_id;
         if ctrl.router.is_revoked(src_id) {
             return;
         }
+        let had_link = ctrl.router.direct_link(src_id).is_some();
         // Reset missed-UDP probe counter whenever this endpoint responds!
         ctrl.udp_missed_probes.remove(&from);
 
@@ -342,7 +349,8 @@ pub(crate) async fn handle_pong(shared: &SharedNode, packet: Packet, from: Socke
         let mut changed = false;
 
         if !via_relay {
-            ctrl.nat.observe_pong(pong.seq, src_id, from, pong.observed_addr);
+            ctrl.nat
+                .observe_pong(pong.seq, src_id, from, pong.observed_addr);
             let was_direct = ctrl
                 .router
                 .lookup_route(src_id)
@@ -368,11 +376,17 @@ pub(crate) async fn handle_pong(shared: &SharedNode, packet: Packet, from: Socke
             let elapsed_ms = waiter.sent_at.elapsed().as_secs_f64() * 1000.0;
             let _ = waiter.tx.send((elapsed_ms, via_relay));
         }
-        changed
+        (
+            changed,
+            !had_link && ctrl.router.direct_link(src_id).is_some(),
+        )
     };
 
     if routes_changed {
         shared.sync_fast_routes().await;
+    }
+    if new_direct {
+        publish_node_info(shared, transport).await;
     }
 }
 
@@ -507,6 +521,7 @@ pub(crate) async fn maintenance_ping_and_prune(
             .retain(|_, invite| invite.expires_at >= now);
         ctrl.nat.expire();
         let removed = ctrl.router.prune_stale_links(stale_timeout);
+        ctrl.prune_node_info();
 
         let local_id = ctrl.router.local_id();
         let peer_ids: Vec<NodeId> = ctrl.router.peers().keys().copied().collect();
@@ -701,6 +716,7 @@ pub(crate) async fn maintenance_gossip_and_punch(
     }
     if announce_nat {
         publish_nat_report(shared, transport).await;
+        publish_node_info(shared, transport).await;
     }
     for peer_id in relay_peers_to_punch {
         initiate_hole_punch(shared, transport, peer_id).await;
@@ -714,7 +730,8 @@ pub(crate) async fn refresh_local_interfaces(shared: &SharedNode, transport: &Ar
         let v6_port = transport.local_v6_addr().map(|a| a.port());
         let virt_ip = ctrl.router.local_cert().virtual_ip;
         let discovered = discover_local_endpoints(v4_port, v6_port, Some(virt_ip));
-        ctrl.nat.set_local_endpoints(transport.local_addr(), &discovered);
+        ctrl.nat
+            .set_local_endpoints(transport.local_addr(), &discovered);
         let mut first_lan_v4 = None;
         for ep in discovered {
             if first_lan_v4.is_none() {

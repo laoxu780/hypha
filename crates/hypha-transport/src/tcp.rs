@@ -249,6 +249,12 @@ impl Transport for TcpFallbackTransport {
             || self.tcp_peers.read().unwrap().contains_key(&target)
     }
 
+    async fn rebind(&self) -> Result<(), TransportError> {
+        self.udp.rebind().await?;
+        self.tcp_peers.write().unwrap().clear();
+        Ok(())
+    }
+
     fn request_shutdown(&self) {
         self.shutdown.send_replace(true);
     }

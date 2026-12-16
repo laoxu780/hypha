@@ -4,20 +4,26 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
 use hypha_nat::local_lan_overlaps_cidr;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use tokio::sync::watch;
 
 use super::{DesiredOsRoutes, Prefix, SplitDefaults, SystemExitRoutes, SPLIT_DEFAULTS};
 use crate::state::FastRouteEntry;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use crate::state::SharedNode;
 
+#[cfg(target_os = "macos")]
+#[path = "darwin.rs"]
+mod darwin;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod linux;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
+mod windows;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Path {
@@ -42,13 +48,20 @@ pub(crate) trait RouteBackend {
     fn tun_path(&mut self) -> Result<Path>;
     fn exact(&mut self, prefix: Prefix) -> Result<Vec<Entry>>;
     fn best_route(&mut self, host: Ipv4Addr) -> Result<SelectedRoute>;
+    fn verify_egress(&mut self, _prefix: Prefix, _path: &Path) -> Result<()> {
+        Ok(())
+    }
     fn add(&mut self, prefix: Prefix, path: &Path) -> Result<()>;
-    /// The installer requires the backend to match its marker inside this operation.
+    /// Revalidate ownership immediately before attempting a qualified deletion.
     fn delete_owned(&mut self, prefix: Prefix, path: &Path) -> Result<()>;
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) type OsRouteInstaller = Installer<linux::SystemRoutes>;
+#[cfg(target_os = "macos")]
+pub(crate) type OsRouteInstaller = Installer<darwin::SystemRoutes>;
+#[cfg(target_os = "windows")]
+pub(crate) type OsRouteInstaller = Installer<windows::SystemRoutes>;
 
 /// Reconciles IPv4 routes for the system TUN. Only successful creates confer ownership.
 pub(crate) struct Installer<B> {
@@ -65,10 +78,31 @@ pub(crate) struct Installer<B> {
     exit_error: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl OsRouteInstaller {
-    pub(crate) fn new(if_name: String, local_virtual_ip: Ipv4Addr) -> Option<Self> {
-        Self::with_backend(linux::SystemRoutes::new(if_name), local_virtual_ip).ok()
+    pub(crate) fn new(
+        if_name: String,
+        index: Option<u32>,
+        local_virtual_ip: Ipv4Addr,
+    ) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        let backend = {
+            let _ = index;
+            linux::SystemRoutes::new(if_name)
+        };
+        #[cfg(target_os = "macos")]
+        let backend = darwin::SystemRoutes::new(if_name, index)
+            .inspect_err(
+                |error| tracing::warn!(%error, "could not identify utun for system routes"),
+            )
+            .ok()?;
+        #[cfg(target_os = "windows")]
+        let backend = windows::SystemRoutes::new(if_name, index)
+            .inspect_err(
+                |error| tracing::warn!(%error, "could not identify Wintun for system routes"),
+            )
+            .ok()?;
+        Self::with_backend(backend, local_virtual_ip).ok()
     }
 
     pub(crate) async fn run(
@@ -105,12 +139,16 @@ impl OsRouteInstaller {
                     || !*stopping.borrow() && *latest.borrow() == target,
                     |state| worker_shared.publish_system_exit(&target, state),
                 );
+                let installed = self.observe_subnets();
+                worker_shared.data.blocking_write().installed_subnets = installed;
                 self
             })
             .await?;
         }
         tokio::task::spawn_blocking(move || {
             let result = self.shutdown_cleanup();
+            let installed = self.observe_subnets();
+            shared.data.blocking_write().installed_subnets = installed;
             shared.publish_system_exit(&DesiredOsRoutes::default(), self.exit_state());
             result
         })
@@ -179,6 +217,10 @@ impl<B: RouteBackend> Installer<B> {
         remove_routes(&mut self.backend, &mut self.subnets, |prefix| {
             subnets.contains(&prefix)
         });
+        self.subnets.retain(|&prefix, path| {
+            // A failed query confers no information about ownership. Keep the entry for cleanup.
+            still_owned(&mut self.backend, prefix, path).unwrap_or(true)
+        });
         let conflict =
             target.exit.is_some() && self.subnets.keys().copied().any(conflicts_with_exit);
         self.sync_exit_node(target.exit, &required, conflict, &is_current, &publish);
@@ -186,6 +228,9 @@ impl<B: RouteBackend> Installer<B> {
             match self.backend.tun_path() {
                 Ok(tun) => {
                     for prefix in subnets {
+                        if !is_current() {
+                            break;
+                        }
                         if self.subnets.contains_key(&prefix)
                             || self.bypass.contains_key(&prefix)
                             || self.splits.contains_key(&prefix)
@@ -195,6 +240,12 @@ impl<B: RouteBackend> Installer<B> {
                         match install(&mut self.backend, prefix, &tun) {
                             Ok(()) => {
                                 self.subnets.insert(prefix, tun.clone());
+                                if let Err(error) = self.backend.verify_egress(prefix, &tun) {
+                                    tracing::warn!(cidr = %cidr(prefix), %error, "could not verify selected subnet route");
+                                    remove_routes(&mut self.backend, &mut self.subnets, |key| {
+                                        key != prefix
+                                    });
+                                }
                             }
                             Err(error) => {
                                 tracing::warn!(cidr = %cidr(prefix), %error, "could not install subnet route")
@@ -205,6 +256,18 @@ impl<B: RouteBackend> Installer<B> {
                 Err(error) => tracing::warn!(%error, "could not identify the system TUN"),
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+    fn observe_subnets(&mut self) -> Vec<Prefix> {
+        self.subnets
+            .iter()
+            .filter_map(|(&prefix, path)| {
+                (still_usable(&mut self.backend, prefix, path).unwrap_or(false)
+                    && self.backend.verify_egress(prefix, path).is_ok())
+                .then_some(prefix)
+            })
+            .collect()
     }
 
     fn sync_exit_node(
@@ -248,7 +311,7 @@ impl<B: RouteBackend> Installer<B> {
     ) -> Result<()> {
         let tun = self.backend.tun_path()?;
         if self.exit_ready {
-            let mut ready = true;
+            let mut ready = self.bypass.keys().all(|(host, _)| required.contains(host));
             for &host in required {
                 ready &= self.physical_bypass(host, &tun)?;
             }
@@ -261,7 +324,8 @@ impl<B: RouteBackend> Installer<B> {
                 {
                     absent.push(prefix);
                 }
-                ready &= exclusively_usable(&entries, path);
+                ready &= exclusively_usable(&entries, path)
+                    && self.backend.verify_egress(prefix, path).is_ok();
             }
             for prefix in absent {
                 self.splits.remove(&prefix);
@@ -270,7 +334,6 @@ impl<B: RouteBackend> Installer<B> {
                 if is_current() {
                     self.confirm_exit(exit);
                     publish(self.exit_state());
-                    self.remove_unused_bypasses(required);
                 }
                 return Ok(());
             }
@@ -282,6 +345,7 @@ impl<B: RouteBackend> Installer<B> {
         if !self.remove_splits(publish) {
             return Ok(());
         }
+        self.remove_unused_bypasses(required);
         self.installing = true;
         self.cleaning = false;
         publish(self.exit_state());
@@ -308,6 +372,7 @@ impl<B: RouteBackend> Installer<B> {
             install(&mut self.backend, prefix, &tun)?;
             self.splits.insert(prefix, tun.clone());
             publish(self.exit_state());
+            self.backend.verify_egress(prefix, &tun)?;
         }
         for prefix in SPLIT_DEFAULTS {
             ensure!(
@@ -330,7 +395,7 @@ impl<B: RouteBackend> Installer<B> {
         );
         self.confirm_exit(exit);
         publish(self.exit_state());
-        self.remove_unused_bypasses(required);
+
         tracing::info!(
             bypass_count = required.len(),
             "installed Exit Node split-default OS routes"
@@ -554,7 +619,7 @@ fn withdraw(backend: &mut impl RouteBackend, prefix: Prefix, path: &Path) -> boo
     true
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_command(program: &str, args: &[&str]) -> Result<std::process::Output> {
     use anyhow::Context;
     std::process::Command::new(program)
@@ -564,7 +629,7 @@ fn run_command(program: &str, args: &[&str]) -> Result<std::process::Output> {
         .with_context(|| format!("could not run {program} {}", args.join(" ")))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_output(program: &str, args: &[&str], output: std::process::Output) -> Result<String> {
     use anyhow::Context;
     ensure!(

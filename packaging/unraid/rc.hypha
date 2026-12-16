@@ -17,6 +17,7 @@ ADVERTISE_ROUTES=""
 ADVERTISE_EXIT_NODE="0"
 EXIT_NODE=""
 ACCEPT_ROUTES="0"
+MANAGE_SYSTEM_ROUTES=""
 ENABLE_MASQUERADE="1"
 DNS_LISTEN=""
 API_LISTEN=""
@@ -27,7 +28,7 @@ if [ -f "${CFG_FILE}" ]; then
         value=${value#\"}
         value=${value%\"}
         case "${key}" in
-            SERVICE|ADVERTISE_ROUTES|ACCEPT_ROUTES|ENABLE_MASQUERADE|DNS_LISTEN|API_LISTEN|TCP_FALLBACK|ADVERTISE_EXIT_NODE|EXIT_NODE)
+            SERVICE|ADVERTISE_ROUTES|ACCEPT_ROUTES|MANAGE_SYSTEM_ROUTES|ENABLE_MASQUERADE|DNS_LISTEN|API_LISTEN|TCP_FALLBACK|ADVERTISE_EXIT_NODE|EXIT_NODE)
                 printf -v "${key}" '%s' "${value}" ;;
         esac
     done < "${CFG_FILE}"
@@ -134,7 +135,7 @@ start_hypha() {
 
     rm -f "${SOCK_FILE}" "${PID_FILE}"
 
-    local args=("--config" "${NODE_TOML}" "--socket" "${SOCK_FILE}")
+    local args=("--config" "${NODE_TOML}" "--socket" "${SOCK_FILE}" "--log-file" "${LOG_FILE}")
     if [ -n "${ADVERTISE_ROUTES}" ]; then
         args+=("--advertise-routes" "${ADVERTISE_ROUTES}")
     fi
@@ -142,11 +143,15 @@ start_hypha() {
         args+=("--advertise-exit-node")
     fi
     if [ -n "${EXIT_NODE}" ] && [ "${EXIT_NODE}" != "off" ]; then
-        args+=("--exit-node" "${EXIT_NODE}")
+        args+=("--exit-node=${EXIT_NODE}")
     fi
     if [ "${ACCEPT_ROUTES}" = "1" ]; then
         args+=("--accept-routes")
     fi
+    case "${MANAGE_SYSTEM_ROUTES}" in
+        0) args+=("--manage-system-routes" "false") ;;
+        1) args+=("--manage-system-routes" "true") ;;
+    esac
     if [ -n "${API_LISTEN}" ]; then
         args+=("--api-listen" "${API_LISTEN}")
     fi
@@ -160,7 +165,7 @@ start_hypha() {
     apply_nat_rules || return
 
     echo "Starting Hypha Mesh VPN daemon..."
-    nohup "${HYPHAD_BIN}" "${args[@]}" >>"${LOG_FILE}" 2>&1 &
+    HYPHA_PLATFORM_HINT=unraid nohup "${HYPHAD_BIN}" "${args[@]}" >>"${LOG_FILE}" 2>&1 &
     local pid=$!
     echo "${pid}" > "${PID_FILE}"
 

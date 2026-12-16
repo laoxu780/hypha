@@ -23,6 +23,48 @@ fn toggle_exit(current: bool) -> ControlRequest {
     ControlRequest::SetAdvertiseExitNode { enabled: !current }
 }
 
+fn toggle_system_routes(current: bool) -> ControlRequest {
+    ControlRequest::SetManageSystemRoutes { enabled: !current }
+}
+
+fn toggle_subnet(cidr: String, current: bool) -> ControlRequest {
+    ControlRequest::SetSubnetRouteEnabled {
+        cidr,
+        enabled: !current,
+    }
+}
+
+fn manual_route_command(
+    os: &str,
+    cidr: &str,
+    name: &str,
+    local: std::net::Ipv4Addr,
+) -> Option<String> {
+    let (network, prefix, mask) = hypha_router::parse_ipv4_cidr(cidr)?;
+    if prefix == 0 {
+        return None;
+    }
+    match os {
+        "windows" => Some(format!(
+            "route add {network} mask {} {local}",
+            std::net::Ipv4Addr::from(mask)
+        )),
+        "macos" | "linux"
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) =>
+        {
+            Some(if os == "macos" {
+                format!("sudo route -n add -net {network}/{prefix} -interface {name}")
+            } else {
+                format!("sudo ip route replace {network}/{prefix} dev {name}")
+            })
+        }
+        _ => None,
+    }
+}
+
 impl MainWindow {
     pub fn routes(&self, state: &State, palette: Palette, cx: &mut Context<Self>) -> Div {
         let status = state.status.as_ref().unwrap();
@@ -152,6 +194,8 @@ impl MainWindow {
             ))
             .child(muted("启用前请配置 IPv4 转发及公网出站 NAT。", palette));
         let app = self.app.clone();
+        let route_app = self.app.clone();
+        let automatic = status.manage_system_routes;
         let remote = card(palette)
             .child(titlebar(
                 "远端子网路由",
@@ -180,6 +224,31 @@ impl MainWindow {
                     ))
                     .into_any_element(),
             ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .pt_2()
+                    .child(title("自动安装系统路由"))
+                    .child(
+                        switch(
+                            "manage-system-routes",
+                            palette,
+                            automatic,
+                            !busy,
+                            move |_, _, cx| {
+                                route_app.update(cx, |app, cx| {
+                                    app.change(toggle_system_routes(automatic), cx)
+                                })
+                            },
+                        )
+                        .aria_label("自动安装系统路由"),
+                    ),
+            )
             .children(
                 matches!(
                     status.accept_routes_mode,
@@ -196,6 +265,7 @@ impl MainWindow {
             .children(status.subnet_routes.iter().enumerate().map(|(i, route)| {
                 let cidr = route.cidr.clone();
                 let app = self.app.clone();
+                let enabled = route.enabled;
                 let via = if route.direct {
                     "直连".into()
                 } else {
@@ -226,10 +296,6 @@ impl MainWindow {
                     .p_2()
                     .rounded(px(8.))
                     .bg(palette.subtle)
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        app.update(cx, |app, cx| app.copy(cidr.clone(), false, cx))
-                    })
                     .child(
                         div()
                             .child(copy_chip(
@@ -245,15 +311,88 @@ impl MainWindow {
                                 palette,
                             )),
                     )
-                    .child(badge(
-                        format!("{via} · {} ms", route.rtt_ms),
-                        if route.direct {
-                            palette.success
-                        } else {
-                            palette.purple
-                        },
-                        palette,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(if !enabled {
+                                muted("已手动关闭", palette)
+                            } else if route.local_lan_conflict {
+                                badge(
+                                    "与本机局域网相同 · 已跳过系统路由",
+                                    palette.warning,
+                                    palette,
+                                )
+                            } else if !accept {
+                                muted("未接收", palette)
+                            } else if route.os_route_installed {
+                                badge(
+                                    format!("{via} · {} ms", route.rtt_ms),
+                                    if route.direct {
+                                        palette.success
+                                    } else {
+                                        palette.purple
+                                    },
+                                    palette,
+                                )
+                            } else if status.accept_routes_mode == Some(AcceptRoutesMode::System) {
+                                muted("系统路由未安装", palette)
+                            } else {
+                                muted("仅隧道", palette)
+                            })
+                            .children(
+                                status
+                                    .tun_name
+                                    .as_deref()
+                                    .filter(|_| {
+                                        accept
+                                            && enabled
+                                            && !route.local_lan_conflict
+                                            && status.accept_routes_mode
+                                                == Some(AcceptRoutesMode::TunnelOnly)
+                                    })
+                                    .and_then(|name| {
+                                        manual_route_command(
+                                            std::env::consts::OS,
+                                            &route.cidr,
+                                            name,
+                                            status.self_ip,
+                                        )
+                                    })
+                                    .map(|command| {
+                                        let app = self.app.clone();
+                                        button(
+                                            ("copy-manual-subnet", i),
+                                            "复制路由命令",
+                                            palette,
+                                            false,
+                                            true,
+                                            move |_, _, cx| {
+                                                app.update(cx, |app, cx| {
+                                                    app.copy(command.clone(), false, cx)
+                                                })
+                                            },
+                                        )
+                                    }),
+                            )
+                            .child(
+                                switch(
+                                    ("subnet-enabled", i),
+                                    palette,
+                                    enabled,
+                                    accept && !busy,
+                                    move |_, _, cx| {
+                                        app.update(cx, |app, cx| {
+                                            app.change(toggle_subnet(cidr.clone(), enabled), cx)
+                                        })
+                                    },
+                                )
+                                .aria_label(format!("接收 {}", route.cidr)),
+                            ),
+                    )
             }));
         let app = self.app.clone();
         let local = card(palette)
@@ -354,6 +493,40 @@ impl MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_switches_use_independent_requests_and_copy_platform_commands() {
+        assert!(matches!(
+            toggle_system_routes(true),
+            ControlRequest::SetManageSystemRoutes { enabled: false }
+        ));
+        assert!(
+            matches!(toggle_subnet("192.0.2.0/24".into(), false), ControlRequest::SetSubnetRouteEnabled { enabled: true, cidr } if cidr == "192.0.2.0/24")
+        );
+        let local = "10.66.0.4".parse().unwrap();
+        for (os, name, expected) in [
+            (
+                "macos",
+                "utun4",
+                "sudo route -n add -net 192.0.2.0/24 -interface utun4",
+            ),
+            (
+                "windows",
+                "Hypha",
+                "route add 192.0.2.0 mask 255.255.255.0 10.66.0.4",
+            ),
+            (
+                "linux",
+                "hypha0",
+                "sudo ip route replace 192.0.2.0/24 dev hypha0",
+            ),
+        ] {
+            assert_eq!(
+                manual_route_command(os, "192.0.2.7/24", name, local).as_deref(),
+                Some(expected)
+            );
+        }
+    }
 
     #[test]
     fn exit_switch_and_lan_routes_have_separate_requests() {

@@ -2,19 +2,20 @@ use std::net::Ipv4Addr;
 
 use crate::state::FastRouteEntry;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 mod installer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) use installer::OsRouteInstaller;
 
 type Prefix = (Ipv4Addr, u8);
 const SPLIT_DEFAULTS: [Prefix; 2] = [(Ipv4Addr::UNSPECIFIED, 1), (Ipv4Addr::new(128, 0, 0, 0), 1)];
 
-/// Darwin RTM_DELETE matches destination, mask and scope. Windows IP Helper matches
-/// destination, interface and next hop. Neither compares the route's ownership marker.
-/// On those platforms Hypha leaves the system route table alone.
 pub(crate) const fn supports_system_routes() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,7 +24,7 @@ pub(crate) struct SplitDefaults(u8);
 impl SplitDefaults {
     pub(crate) const ALL: Self = Self(0b11);
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
     fn from_installed(installed: impl Fn(Prefix) -> bool) -> Self {
         let [lower, upper] = SPLIT_DEFAULTS.map(installed);
         Self(u8::from(lower) | (u8::from(upper) << 1))
@@ -54,6 +55,8 @@ pub(crate) struct SystemExitRoutes {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct DesiredOsRoutes {
+    pub(crate) manual: bool,
+    pub(crate) tunnel_exit: Option<FastRouteEntry>,
     subnets: Vec<Prefix>,
     pub(crate) exit: Option<FastRouteEntry>,
     bypass: Vec<Ipv4Addr>,
@@ -70,9 +73,19 @@ impl DesiredOsRoutes {
         bypass.sort_unstable();
         bypass.dedup();
         Self {
+            manual: false,
+            tunnel_exit: exit,
             subnets,
             exit,
             bypass,
+        }
+    }
+
+    pub(crate) fn manual(tunnel_exit: Option<FastRouteEntry>) -> Self {
+        Self {
+            manual: true,
+            tunnel_exit,
+            ..Self::default()
         }
     }
 

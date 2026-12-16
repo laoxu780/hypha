@@ -6,6 +6,7 @@ use hypha_protocol::ExitNodeState;
 use super::*;
 use crate::state::{DataPlaneState, ExitRouting};
 
+const LOCAL: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
 const PEER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
 const NEW_PEER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 3);
 const SUBNET: Prefix = (Ipv4Addr::new(198, 51, 100, 0), 24);
@@ -386,16 +387,13 @@ fn peer_change_waits_for_split_cleanup_before_discovering_new_physical_path() {
     assert!(installer.exit_ready);
     assert_eq!(installer.bypass[&(NEW_PEER, 32)], new_path);
     assert!(!installer.bypass.contains_key(&(PEER, 32)));
-    assert!(installer.backend.operations.windows(3).any(|ops| ops
+    assert!(installer.backend.operations.windows(4).any(|ops| ops
         == [
             Operation::Delete(SPLIT_DEFAULTS[1]),
+            Operation::Delete((PEER, 32)),
             Operation::Lookup(NEW_PEER),
             Operation::Add((NEW_PEER, 32)),
         ]));
-    assert_eq!(
-        installer.backend.operations.last(),
-        Some(&Operation::Delete((PEER, 32)))
-    );
 }
 
 #[test]
@@ -496,7 +494,7 @@ fn reconcile_exit(
 #[test]
 fn disabling_keeps_only_the_remaining_split_on_the_verified_exit() {
     let mut installer = installer();
-    let dp = RefCell::new(DataPlaneState::new(1, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
     dp.borrow_mut().set_exit_peers(&[exit(PEER)]);
     reconcile_exit(&mut installer, &dp, Some(PEER));
     assert_eq!(
@@ -528,7 +526,7 @@ fn disabling_keeps_only_the_remaining_split_on_the_verified_exit() {
 #[test]
 fn switching_with_a_residual_split_drops_an_unusable_old_exit_and_retries() {
     let mut installer = installer();
-    let dp = RefCell::new(DataPlaneState::new(1, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
     dp.borrow_mut()
         .set_exit_peers(&[exit(PEER), exit(NEW_PEER)]);
     reconcile_exit(&mut installer, &dp, Some(PEER));
@@ -580,7 +578,7 @@ fn switching_with_a_residual_split_drops_an_unusable_old_exit_and_retries() {
 #[test]
 fn failed_bypass_is_reported_without_claiming_system_takeover() {
     let mut installer = installer();
-    let dp = RefCell::new(DataPlaneState::new(1, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
     dp.borrow_mut().set_exit_peers(&[exit(PEER)]);
     assert_eq!(
         dp.borrow().exit_status(ExitRouting::System, true).1.state,
@@ -608,7 +606,7 @@ fn cancelled_takeover_never_reports_direct_while_a_split_can_still_land() {
 
     let mut worker = installer();
     let out = exit(PEER);
-    let dp = RefCell::new(DataPlaneState::new(1, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
     dp.borrow_mut().set_exit_peers(&[out]);
     let initial = DesiredOsRoutes::new(Vec::new(), Some(out), vec![PEER]);
     let off = DesiredOsRoutes::default();
@@ -649,7 +647,7 @@ fn cancelled_takeover_never_reports_direct_while_a_split_can_still_land() {
 #[test]
 fn failed_first_takeover_drains_a_residual_split_until_the_endpoint_disappears() {
     let mut installer = installer();
-    let dp = RefCell::new(DataPlaneState::new(1, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
     let out = exit(PEER);
     dp.borrow_mut().set_exit_peers(&[out]);
     installer.backend.failed_add = Some(SPLIT_DEFAULTS[1]);
@@ -678,4 +676,47 @@ fn failed_first_takeover_drains_a_residual_split_until_the_endpoint_disappears()
         ExitNodeState::Off
     );
     assert!(installer.backend.entries.is_empty());
+}
+
+#[test]
+fn manual_mode_withdraws_system_routes_and_preserves_tunnel_forwarding() {
+    let mut installer = installer();
+    let mut dataplane = DataPlaneState::new(1, "10.66.0.10".parse().unwrap(), [0; 32], 1380);
+    let out = exit(PEER);
+    dataplane.set_exit_peers(&[out]);
+    let automatic = DesiredOsRoutes::new(vec![SUBNET], Some(out), vec![PEER]);
+    installer.reconcile(&automatic, || true, |state| assert!(state.error.is_none()));
+    assert_eq!(installer.observe_subnets(), [SUBNET]);
+    let manual = DesiredOsRoutes::manual(Some(out));
+    let dataplane = std::cell::RefCell::new(dataplane);
+    installer.reconcile(
+        &manual,
+        || true,
+        |state| {
+            dataplane
+                .borrow_mut()
+                .apply_system_exit(&manual, &manual, state)
+        },
+    );
+    assert!(installer.is_clean());
+    let (active, status) = dataplane
+        .borrow()
+        .exit_status(ExitRouting::TunnelOnly, true);
+    assert_eq!(active, Some(out.dst_id));
+    assert_eq!(status.state, ExitNodeState::TunnelOnly);
+}
+
+#[test]
+fn reconciling_one_disabled_subnet_keeps_the_other_routes() {
+    let mut installer = installer();
+    let other = ("192.0.2.0".parse().unwrap(), 24);
+    reconcile_subnets(&mut installer, vec![SUBNET, other]);
+    installer.backend.operations.clear();
+    reconcile_subnets(&mut installer, vec![other]);
+    assert_eq!(installer.observe_subnets(), [other]);
+    assert_eq!(installer.backend.operations, [Operation::Delete(SUBNET)]);
+    installer.backend.operations.clear();
+    reconcile_subnets(&mut installer, vec![SUBNET, other]);
+    assert_eq!(installer.observe_subnets().len(), 2);
+    assert_eq!(installer.backend.operations, [Operation::Add(SUBNET)]);
 }

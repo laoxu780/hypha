@@ -21,6 +21,7 @@ use crate::tun_dev::{parse_ipv4_dst, TunDevice};
 pub(crate) async fn handle_outbound_tun_packet(
     shared: &SharedNode,
     transport: &Arc<dyn Transport>,
+    tun: &dyn TunDevice,
     ip_packet: &[u8],
 ) {
     let Some(dst_ip) = parse_ipv4_dst(ip_packet) else {
@@ -28,6 +29,15 @@ pub(crate) async fn handle_outbound_tun_packet(
     };
 
     let dp = shared.data.read().await;
+    if dst_ip == dp.local_ip {
+        // Some point-to-point interfaces route their own address into the TUN.
+        // Reinject it for local delivery, before considering mesh or exit routes.
+        drop(dp);
+        if let Err(error) = tun.send(ip_packet).await {
+            tracing::debug!(%dst_ip, %error, "could not deliver local TUN packet");
+        }
+        return;
+    }
     if dp.paused {
         return;
     }
@@ -60,41 +70,50 @@ pub(crate) async fn handle_outbound_tun_packet(
     };
 
     let dst_id = route.dst_id;
-    let (wire_opt, payload_len) = match shared
-        .sessions
-        .encrypt_or_queue(dst_id, &peer_pub, payload_ref)
-    {
-        Ok(EncryptOutcome::Encrypted {
-            session_id,
-            ciphertext,
-        }) => {
-            let pkt = Packet::new(
-                PacketHeader::new(MsgType::Data, local_id, dst_id, session_id),
+    let (wire_opt, payload_len) =
+        match shared
+            .sessions
+            .encrypt_or_queue(dst_id, &peer_pub, payload_ref)
+        {
+            Ok(EncryptOutcome::Encrypted {
+                session_id,
                 ciphertext,
-            );
-            (Some(pkt.encode()), payload_ref.len())
-        }
-        Ok(EncryptOutcome::NeedHandshake {
-            session_id,
-            init_payload,
-        }) => {
-            let pkt = Packet::new(
-                PacketHeader::new(MsgType::HandshakeInit, local_id, dst_id, session_id),
+            }) => {
+                let pkt = Packet::new(
+                    PacketHeader::new(MsgType::Data, local_id, dst_id, session_id),
+                    ciphertext,
+                );
+                (Some(pkt.encode()), payload_ref.len())
+            }
+            Ok(EncryptOutcome::NeedHandshake {
+                session_id,
                 init_payload,
-            );
-            (Some(pkt.encode()), 0)
-        }
-        Ok(EncryptOutcome::Queued) => (None, 0),
-        Err(e) => {
-            tracing::warn!(dst_id, error = %e, "failed to encrypt outbound TUN packet");
-            (None, 0)
-        }
-    };
+            }) => {
+                let pkt = Packet::new(
+                    PacketHeader::new(MsgType::HandshakeInit, local_id, dst_id, session_id),
+                    init_payload,
+                );
+                (Some(pkt.encode()), 0)
+            }
+            Ok(EncryptOutcome::Queued) => (None, 0),
+            Err(e) => {
+                tracing::warn!(dst_id, error = %e, "failed to encrypt outbound TUN packet");
+                (None, 0)
+            }
+        };
     // Handshake completion revalidates queued packets under the same routing lock.
     drop(dp);
 
     if let Some(wire) = wire_opt {
-        send_and_record_payload(shared, transport, route.next_addr, &wire, dst_id, payload_len).await;
+        send_and_record_payload(
+            shared,
+            transport,
+            route.next_addr,
+            &wire,
+            dst_id,
+            payload_len,
+        )
+        .await;
     }
 
     // Relay-first, Upgrade-to-Direct: trigger background UDP hole punching off the data-plane lock!
@@ -114,7 +133,12 @@ async fn send_and_record_payload(
     peer: NodeId,
     payload_len: usize,
 ) {
-    if transport.send_to(wire, addr).await.is_ok_and(|sent| sent == wire.len()) && payload_len != 0 {
+    if transport
+        .send_to(wire, addr)
+        .await
+        .is_ok_and(|sent| sent == wire.len())
+        && payload_len != 0
+    {
         shared.traffic.record_tx(peer, payload_len as u64);
     }
 }
@@ -251,7 +275,11 @@ pub(crate) async fn handle_data_packet(
                     } else {
                         from
                     };
-                    (dp.local_id, dp.peer_x25519_pubs.get(&src_id).copied(), reply)
+                    (
+                        dp.local_id,
+                        dp.peer_x25519_pubs.get(&src_id).copied(),
+                        reply,
+                    )
                 };
 
                 // A verified HandshakeInit replaces the stale session at the peer. Sending a
@@ -434,7 +462,10 @@ pub(crate) async fn handle_handshake_resp(
         return;
     }
     let local_id = dp.local_id;
-    let data_addr = dp.id_to_route.get(&src_id).map_or(from, |route| route.next_addr);
+    let data_addr = dp
+        .id_to_route
+        .get(&src_id)
+        .map_or(from, |route| route.next_addr);
 
     revalidate_pending_packets(shared, &dp, src_id);
     let mut outbound = Vec::new();

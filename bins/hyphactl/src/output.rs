@@ -1,3 +1,4 @@
+use hypha_protocol::version::{mesh_latest_version, NodeVersionState, Version};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -135,12 +136,23 @@ pub async fn status(socket: &Path, json: bool, verbose: bool, watch: Option<u64>
     }
 }
 
+fn status_version(version: Option<&str>, latest: Option<&Version>) -> String {
+    let suffix = if NodeVersionState::classify(version, latest) == NodeVersionState::Outdated {
+        "*"
+    } else {
+        ""
+    };
+    format!("{}{suffix}", version.unwrap_or("-"))
+}
+
 fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose: bool) {
     let ControlResponse::Status {
         network_name,
         self_id,
         self_name,
         self_ip,
+        software_version,
+        platform,
         listen_addr,
         external_addr,
         is_relay,
@@ -164,6 +176,18 @@ fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose:
     else {
         return;
     };
+    let latest = mesh_latest_version(
+        software_version.as_deref().into_iter().chain(
+            peers
+                .iter()
+                .filter_map(|peer| peer.software_version.as_deref()),
+        ),
+    );
+    println!(
+        "Software: {}  |  Platform: {}",
+        software_version.as_deref().unwrap_or("-"),
+        platform.as_deref().unwrap_or("-")
+    );
     let mode = accept_routes_mode
         .map(|mode| format!("{mode:?}"))
         .unwrap_or_else(|| {
@@ -238,6 +262,8 @@ fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose:
         "RTT",
         "FLAGS",
         "IPv4 NAT",
+        "VERSION",
+        "PLATFORM",
     ];
     let flags = |relay, exit| match (relay, exit) {
         (true, true) => "relay,exit",
@@ -254,6 +280,8 @@ fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose:
         "-".into(),
         flags(is_relay, advertise_exit_node).into(),
         nat_type.to_string(),
+        status_version(software_version.as_deref(), latest.as_ref()),
+        platform.unwrap_or_else(|| "-".into()),
     ]];
     let mut details = Vec::new();
     for peer in peers {
@@ -298,6 +326,8 @@ fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose:
                 .unwrap_or_else(|| "-".into()),
             flags(peer.is_relay, peer.is_exit_node).into(),
             peer.nat_type.to_string(),
+            status_version(peer.software_version.as_deref(), latest.as_ref()),
+            peer.platform.unwrap_or_else(|| "-".into()),
         ]);
     }
     table(&headers, &rows);
@@ -412,7 +442,13 @@ pub async fn ping(
                     probe.target_name,
                     probe.target_ip,
                     probe.seq,
-                    if probe.via_relay { "relay" } else { "direct" },
+                    if probe.path.len() == 1 {
+                        "local"
+                    } else if probe.via_relay {
+                        "relay"
+                    } else {
+                        "direct"
+                    },
                     probe.path.join(" -> ")
                 );
             } else {

@@ -20,14 +20,32 @@ pub(crate) async fn execute_ping_by_id(
     dst_id: NodeId,
     count: u32,
 ) -> Result<Vec<PingResult>> {
-    let (dst_name, dst_ip) = {
+    let (dst_name, dst_ip, is_local) = {
         let ctrl = shared.control.read().await;
         let cert = ctrl
             .router
             .lookup_peer_cert(dst_id)
             .ok_or_else(|| anyhow!("peer certificate missing for node {dst_id:08x}"))?;
-        (cert.name.clone(), cert.virtual_ip)
+        (
+            cert.name.clone(),
+            cert.virtual_ip,
+            dst_id == ctrl.router.local_id(),
+        )
     };
+
+    if is_local {
+        return Ok((1..=count)
+            .map(|seq| PingResult {
+                target_name: dst_name.clone(),
+                target_ip: dst_ip,
+                seq,
+                // No network round trip is involved in a local daemon check.
+                rtt_ms: Some(0.),
+                via_relay: false,
+                path: vec![dst_name.clone()],
+            })
+            .collect());
+    }
 
     let mut results = Vec::new();
     for seq_idx in 1..=count {

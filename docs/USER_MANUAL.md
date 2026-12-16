@@ -137,7 +137,16 @@ hyphactl --config /etc/hypha/node.toml service status
 3. 按脚本在 RouterOS 上设置 Mesh 回程、LAN 和 WAN 的 masquerade。若容器与 LAN 主机同桥且需要 RouterOS 对这段流量做 NAT，可给容器独立桥或 VLAN。容器内 NAT 也可通过 `HYPHA_MASQUERADE=1` 显式启用，启动日志会报告结果。
 4. 升级前备份 `/config`，确认 `comment="hypha"` 只匹配一个容器，再按脚本顺序停止、移除旧容器、导入并启动新镜像。保留原配置挂载目录。
 
-### 3.6 从 v0.1.x 迁移与后续更新
+### 3.6 Android
+
+1. 从 [GitHub Releases](https://github.com/laoxu780/hypha/releases/latest) 下载 `hypha-android-arm64.apk`。需要 Android 8.0 或更新版本和 ARM64 设备。打开 APK 并按系统提示允许当前下载来源安装应用。内部验证包和正式签名包使用不同签名时，Android 会要求先卸载原应用，卸载会清除手机上的本机身份。
+2. 打开 Hypha，选择「扫描二维码加入」或「手动粘贴邀请码」。扫码使用开源 ZXing。确认页面显示的目标网络、设备名和虚拟 IP，选择「授权系统 VPN 并加入网络」。
+3. 在「设备」页开启或暂停 VPN，点开设备卡片可查看版本、系统平台和流量，并进行 Ping 探测。在「路由」页可选择出口节点，或分别开启和关闭远端子网。
+4. 可在系统快捷设置中添加「Hypha VPN」磁贴。进入「设置」可管理分应用绕过、系统始终开启 VPN、电池优化和运行日志，也可以分享脱敏诊断摘要。网络身份保存在应用私有目录，系统备份已关闭。
+
+开发构建使用 JDK 17、Android SDK 35、NDK `27.2.12479018`、Rust `aarch64-linux-android` 目标和 `cargo-ndk 4.1.2`。在 `mobile/android` 下运行 `./gradlew testDebugUnitTest assembleDebug`。GitHub Actions 在 PR 上生成调试 APK，在版本标签上生成发行 APK。设置 `HYPHA_ANDROID_KEYSTORE_B64`、`HYPHA_ANDROID_STORE_PASSWORD`、`HYPHA_ANDROID_KEY_ALIAS` 和 `HYPHA_ANDROID_KEY_PASSWORD` 后，工作流会使用发行密钥签名。未配置密钥时保留未签名的工作流产物，供离线签名使用。
+
+### 3.7 从 v0.1.x 迁移与后续更新
 
 v0.1.x 升级到 v0.2.0 时，先备份 `node.toml`，再手动安装新版。旧命令行 `hypha` 改名为 `hyphactl`。Windows 旧便携包中的 `hypha.exe` 是旧 CLI，请停止旧托盘、使用新版安装器或把新版 ZIP 解压到新目录，并从新版界面重新注册现有身份。macOS 退出旧托盘后覆盖 `/Applications/Hypha.app`，再从「设置与安全」升级后台。Linux 保留同一份配置路径，并用新版 `hyphactl service install` 更新服务定义。此前签发且未过期的邀请码仍可使用。
 

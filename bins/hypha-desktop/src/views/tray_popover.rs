@@ -1,3 +1,4 @@
+use hypha_protocol::version::{mesh_latest_version, NodeVersionState};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -323,6 +324,15 @@ impl gpui::Render for Panel {
         let state = &app.state;
         let status = state.status.as_ref();
         let p = Palette::new(dark);
+        let latest = status.and_then(|s| {
+            mesh_latest_version(
+                s.software_version.as_deref().into_iter().chain(
+                    s.peers
+                        .iter()
+                        .filter_map(|peer| peer.software_version.as_deref()),
+                ),
+            )
+        });
         let mut peers = status
             .filter(|status| !status.paused)
             .map(|status| {
@@ -445,6 +455,11 @@ impl gpui::Render for Panel {
                                 .flex_1()
                                 .truncate(),
                         )
+                        .children(
+                            s.software_version
+                                .as_ref()
+                                .map(|v| mono(format!("v{v}")).text_color(p.quiet).mr_2()),
+                        )
                         .child(
                             mono(format!(
                                 "↓ {}/s  ↑ {}/s",
@@ -513,21 +528,52 @@ impl gpui::Render for Panel {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap_1()
                                         .child(
                                             div()
-                                                .id(("tray-peer-name", id))
-                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
                                                 .min_w_0()
-                                                .truncate()
-                                                .child(peer.name.clone())
-                                                .on_click(
-                                                    self.command(
-                                                        TrayAction::Copy(preferred),
-                                                        false,
-                                                    ),
-                                                ),
+                                                .child(
+                                                    div()
+                                                        .id(("tray-peer-name", id))
+                                                        .cursor_pointer()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(peer.name.clone())
+                                                        .on_click(self.command(
+                                                            TrayAction::Copy(preferred),
+                                                            false,
+                                                        )),
+                                                )
+                                                .children(peer.software_version.as_ref().map(
+                                                    |v| {
+                                                        let old = NodeVersionState::classify(
+                                                            Some(v),
+                                                            latest.as_ref(),
+                                                        ) == NodeVersionState::Outdated;
+                                                        mono(format!("v{v}"))
+                                                            .text_color(if old {
+                                                                p.warning_text
+                                                            } else {
+                                                                p.quiet
+                                                            })
+                                                            .ml_1()
+                                                            .flex_shrink_0()
+                                                            .whitespace_nowrap()
+                                                            .when(old, |chip| {
+                                                                chip.rounded(px(8.))
+                                                                    .px_1()
+                                                                    .bg(p.warning_soft)
+                                                            })
+                                                    },
+                                                )),
                                         )
-                                        .child(muted(tray::link_text(peer), p).whitespace_nowrap()),
+                                        .child(
+                                            muted(tray::link_text(peer), p)
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap(),
+                                        ),
                                 )
                                 .child(
                                     div()
