@@ -14,7 +14,7 @@ use crate::{
     strategy::{target_key, UpdateStrategy},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckOptions {
     pub current_version: String,
     pub channel: Channel,
@@ -43,6 +43,21 @@ impl CheckResult {
     pub fn target(&self) -> Option<&ReleaseTarget> {
         self.manifest.targets.get(&self.target_key)
     }
+
+    pub fn save_metadata(&self, dir: &Path) -> Result<()> {
+        let (manifest, signature) = self.manifest.channel.filenames();
+        crate::journal::atomic_write(&dir.join(manifest), &self.bytes)?;
+        crate::journal::atomic_write(&dir.join(signature), &self.signature)
+    }
+}
+
+/// Reverify metadata prepared by a separate download process.
+pub fn check_local(options: &CheckOptions, dir: &Path) -> Result<CheckResult> {
+    let (manifest, signature) = options.channel.filenames();
+    let bytes = manifest::read_bounded(&dir.join(manifest))?;
+    let signature = manifest::read_bounded(&dir.join(signature))?;
+    let manifest = manifest::verify(&bytes, &signature)?;
+    finish_check(options, bytes, signature, manifest)
 }
 
 pub fn check(options: &CheckOptions) -> Result<CheckResult> {
@@ -172,9 +187,7 @@ pub fn stage(
         .concat();
         download(target, &mirrors, &part, &archive, progress)?;
     }
-    let (m, s) = check.manifest.channel.filenames();
-    crate::journal::atomic_write(&dir.join(m), &check.bytes)?;
-    crate::journal::atomic_write(&dir.join(s), &check.signature)?;
+    check.save_metadata(&dir)?;
     let staged = Staged {
         dir: dir.clone(),
         version: check.manifest.version.clone(),

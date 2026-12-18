@@ -655,6 +655,10 @@ impl MainWindow {
                     }),
             ),
         );
+        let mode = div().child(mode).children(
+            (draft.mode == AclMode::Audit)
+                .then(|| muted("观察模式只记录按规则应被拒绝的流量，实际仍放行。", p).pb_2()),
+        );
         let defaults = setting_row(
             "默认动作",
             segment(p).children(
@@ -856,8 +860,15 @@ impl MainWindow {
     ) -> Div {
         let editable = self.working.is_none();
         let group_name = self.security.group.read(cx).value().trim().to_lowercase();
-        let new_group =
-            desktop::validate_name(&group_name).is_ok() && !draft.groups.contains_key(&group_name);
+        let group_error = if group_name.is_empty() {
+            None
+        } else if desktop::validate_name(&group_name).is_err() {
+            Some("分组名可用 1–63 个英文字母、数字或连字符，首尾不能是连字符。")
+        } else if draft.groups.contains_key(&group_name) {
+            Some("该分组已存在。")
+        } else {
+            None
+        };
         let groups = card(p)
             .child(title("设备分组"))
             .child(
@@ -983,17 +994,21 @@ impl MainWindow {
                 div()
                     .flex()
                     .gap_2()
+                    .flex_wrap()
                     .child(
                         div()
+                            .debug_selector(|| "group-name".into())
+                            .min_w(px(160.))
                             .max_w(px(225.))
-                            .child(Input::new(&self.security.group)),
+                            .flex_1()
+                            .child(Input::new(&self.security.group).disabled(!editable)),
                     )
                     .child(button(
                         "group-add",
                         "＋ 新建分组",
                         p,
                         false,
-                        editable && new_group,
+                        editable && !group_name.is_empty() && group_error.is_none(),
                         cx.listener(move |view, _, window, cx| {
                             view.security
                                 .draft
@@ -1006,7 +1021,8 @@ impl MainWindow {
                             cx.notify();
                         }),
                     )),
-            );
+            )
+            .children(group_error.map(|error| muted(error, p).text_color(p.danger)));
         let token = |text: &String| {
             badge(
                 text.clone(),
@@ -1615,8 +1631,22 @@ mod tests {
         assert!(visual.update(|_, cx| view.read(cx).security.source));
         assert_eq!(read_draft(visual).rules.len(), 1);
         update_source(visual, "mode = 'audit'\ndefault_action = 'allow'");
+        let bounds = visual.debug_bounds("acl-view-0").unwrap();
         visual.simulate_click(bounds.center(), gpui::Modifiers::default());
         assert!(!visual.update(|_, cx| view.read(cx).security.source));
         assert!(read_draft(visual).rules.is_empty());
+
+        let name = visual.debug_bounds("group-name").unwrap();
+        assert!(
+            name.size.width >= px(130.),
+            "group input width: {:?}",
+            name.size.width
+        );
+        visual.simulate_click(name.center(), gpui::Modifiers::default());
+        visual.simulate_input("guest");
+        visual.run_until_parked();
+        let add = visual.debug_bounds("group-add").unwrap();
+        visual.simulate_click(add.center(), gpui::Modifiers::default());
+        assert!(read_draft(visual).groups.contains_key("guest"));
     }
 }

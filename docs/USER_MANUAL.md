@@ -101,7 +101,7 @@ hyphactl --config /etc/hypha/node.toml --socket /run/hypha/hypha.sock \
 ### 3.2 Windows
 
 - 运行 `hypha-windows-x64-setup.exe`，默认安装到 `C:\Program Files\Hypha`。安装器添加 PATH、开始菜单和桌面快捷方式，并注册系统卸载入口。用开始菜单或桌面上的 `Hypha` 打开界面。便携安装可解压 `hypha-windows-x64.zip` 到固定目录并打开 `Hypha.exe`。
-- 入网后按提示进行 UAC 授权，后台注册为 `HyphaDaemon`，通过本机命名管道管理。Windows 需要支持 Direct3D 的图形驱动。
+- 入网后按提示进行 UAC 授权，后台注册为 `HyphaDaemon`，通过本机命名管道管理。Wintun 适配器通常显示为 `Hypha`。Windows 需要支持 Direct3D 的图形驱动。
 - 系统卸载入口会移除后台服务并保留网络身份。若只需卸载后台，在管理员 PowerShell 运行 `hyphactl service uninstall`。配置通常位于 `%APPDATA%\hypha`，后台日志为同目录下的 `hyphad.log`。
 
 ### 3.3 Linux
@@ -122,6 +122,8 @@ hyphactl --config /etc/hypha/node.toml service status
 ```
 
 仅公网可达的节点需要 `--public`。将示例公网地址替换为节点的真实公网地址。
+
+Linux 隧道接口通常命名为 `hypha0`。如果该名称已被占用，内核会分配下一个可用的 `hyphaN`。可通过 `hyphactl --json status` 的 `tun_name` 字段查看实际名称。
 
 ### 3.4 Unraid
 
@@ -156,7 +158,9 @@ hyphactl update apply --dry-run --json
 hyphactl update apply
 ```
 
-普通用户可以运行 `hyphactl update download` 下载并校验更新包。该命令输出缓存路径，随后可用 `sudo hyphactl update install-staged --staged-dir <缓存路径>` 离线安装。Windows 上请在管理员终端中运行 `install-staged`。桌面端在「设置与安全 → 软件更新」下载安装，下载完成并确认后才请求管理员授权。
+在 Linux 和 macOS 上，普通用户或 root 都可以直接运行 `hyphactl update check` 和 `hyphactl update apply`。普通用户在安装阶段通过 `sudo` 授权。root 启动时，Hypha 会以低权限子进程完成联网和下载，再以 root 身份离线安装。无人值守更新可使用 `hyphactl update apply --yes`。
+
+也可以用 `hyphactl update download` 只下载并校验更新包。该命令输出暂存路径，可交给 `hyphactl update install-staged --staged-dir <暂存路径>` 在管理员终端离线安装。Windows 请在普通终端检查和下载，在管理员终端安装。桌面端在「设置与安全 → 软件更新」下载安装，下载完成并确认后才请求管理员授权。
 
 安装器会再次验证 Ed25519 签名、有效期、发布序号、归档大小和 SHA-256，并保留已有服务启动参数。新版后台的 IPC 版本或隧道就绪检查失败时，会恢复原二进制并重新启动旧服务。可用 `hyphactl update channel stable` 或 `hyphactl update channel beta` 切换通道。旧 v1 客户端需要先手动安装支持 v2 的版本。
 

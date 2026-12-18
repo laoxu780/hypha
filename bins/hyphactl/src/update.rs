@@ -1,5 +1,7 @@
 #[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
+mod unprivileged;
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -49,7 +51,7 @@ pub(crate) enum UpdateCommands {
         #[command(flatten)]
         source: Source,
     },
-    /// Download and verify a release in the unprivileged cache
+    /// Download and verify a release before installation
     Download {
         #[command(flatten)]
         source: Source,
@@ -96,6 +98,14 @@ pub(crate) enum UpdateCommands {
     },
     /// Recover an interrupted update offline
     Recover,
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Prepare {
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long)]
+        download: bool,
+    },
     #[cfg(windows)]
     #[command(hide = true)]
     CleanupBackups,
@@ -125,6 +135,10 @@ fn run_blocking(
     json: bool,
     runtime: tokio::runtime::Handle,
 ) -> Result<()> {
+    #[cfg(unix)]
+    if let UpdateCommands::Prepare { work_dir, download } = &action {
+        return unprivileged::prepare(work_dir, *download, json);
+    }
     let explicit_recovery = match &action {
         UpdateCommands::InstallStaged { .. } | UpdateCommands::Recover => true,
         #[cfg(windows)]
@@ -191,6 +205,8 @@ fn run_blocking(
             Ok(())
         }
         UpdateCommands::Recover => recover(config, socket, runtime),
+        #[cfg(unix)]
+        UpdateCommands::Prepare { .. } => unreachable!(),
         UpdateCommands::InstallStaged {
             staged_dir,
             channel,
@@ -253,19 +269,26 @@ fn run_blocking(
                 Ok(())
             }
         }
-        UpdateCommands::Check { source } => print_check(&check(source, false)?, json),
+        UpdateCommands::Check { source } => {
+            let update = PreparedUpdate::check(source, false)?;
+            print_check(&update.checked, json)
+        }
         UpdateCommands::Download { source } => {
-            let checked = check(source, false)?;
-            if !downloadable(&checked, json)? {
+            let update = PreparedUpdate::check(source, false)?;
+            if !downloadable(&update.checked, json)? {
                 return Ok(());
             }
-            let staged = download(&checked, json)?;
+            let staged = update.download(json)?;
             if json {
-                crate::output::print_json(&staged)
+                crate::output::print_json(&staged)?;
             } else {
                 println!("Staged v{} at {}", staged.version, staged.dir.display());
-                Ok(())
             }
+            #[cfg(unix)]
+            if let Some(worker) = update.worker {
+                worker.keep();
+            }
+            Ok(())
         }
         UpdateCommands::Apply {
             source,
@@ -285,15 +308,25 @@ fn run_blocking(
                 }
                 #[cfg(unix)]
                 ensure!(
-                    Path::new("/usr/bin/sudo").is_file(),
+                    unprivileged::is_root() || Path::new("/usr/bin/sudo").is_file(),
                     "sudo unavailable; use update download and run install-staged as administrator"
                 );
-                eprintln!("Archives download without elevation. Offline installation will require administrator authorization.");
+                #[cfg(unix)]
+                if !unprivileged::is_root() {
+                    eprintln!(
+                        "Offline installation will require sudo authorization after download."
+                    );
+                }
+                #[cfg(windows)]
+                eprintln!(
+                    "Offline installation will require administrator authorization after download."
+                );
             }
-            let checked = check(source, force)?;
-            if dry_run || !downloadable(&checked, json)? {
+            let update = PreparedUpdate::check(source, force)?;
+            let checked = &update.checked;
+            if dry_run || !downloadable(checked, json)? {
                 return if dry_run {
-                    print_check(&checked, json)
+                    print_check(checked, json)
                 } else {
                     Ok(())
                 };
@@ -311,13 +344,13 @@ fn run_blocking(
                     bail!("update cancelled");
                 }
             }
-            let staged = download(&checked, json)?;
-            let UpdateStrategy::SelfReplace { layout } = checked.strategy else {
+            let staged = update.download(json)?;
+            let UpdateStrategy::SelfReplace { layout } = &checked.strategy else {
                 unreachable!()
             };
             ignore_hangup();
             elevate_install(
-                &layout,
+                layout,
                 &staged.dir,
                 checked.manifest.channel,
                 checked.manifest.release_seq,
@@ -358,7 +391,41 @@ fn strategy_hint(strategy: &UpdateStrategy) -> Option<&str> {
     }
 }
 
-fn check(source: Source, force: bool) -> Result<CheckResult> {
+struct PreparedUpdate {
+    checked: CheckResult,
+    #[cfg(unix)]
+    worker: Option<unprivileged::Worker>,
+}
+
+impl PreparedUpdate {
+    fn check(source: Source, force: bool) -> Result<Self> {
+        let options = check_options(source, force)?;
+        #[cfg(unix)]
+        if unprivileged::is_root() {
+            let worker = unprivileged::Worker::new(options)?;
+            let checked = worker.check()?;
+            return Ok(Self {
+                checked,
+                worker: Some(worker),
+            });
+        }
+        Ok(Self {
+            checked: hypha_updater::check(&options)?,
+            #[cfg(unix)]
+            worker: None,
+        })
+    }
+
+    fn download(&self, json: bool) -> Result<hypha_updater::stage::Staged> {
+        #[cfg(unix)]
+        if let Some(worker) = &self.worker {
+            return worker.download(&self.checked, json);
+        }
+        download(&self.checked, &cache_dir()?, json)
+    }
+}
+
+fn check_options(source: Source, force: bool) -> Result<CheckOptions> {
     let cache = cache_dir()?;
     let channel = source
         .channel
@@ -381,7 +448,7 @@ fn check(source: Source, force: bool) -> Result<CheckResult> {
         }
         Err(error) => return Err(error),
     };
-    hypha_updater::check(&CheckOptions {
+    Ok(CheckOptions {
         current_version: VERSION.into(),
         channel,
         last_sequence,
@@ -435,10 +502,10 @@ fn print_check(check: &CheckResult, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn download(check: &CheckResult, json: bool) -> Result<hypha_updater::stage::Staged> {
+fn download(check: &CheckResult, cache: &Path, json: bool) -> Result<hypha_updater::stage::Staged> {
     let tty = io::stderr().is_terminal() && !json;
     let mut last = None;
-    let result = hypha_updater::stage(check, &cache_dir()?, &mut |p| {
+    let result = hypha_updater::stage(check, cache, &mut |p| {
         if tty {
             eprint!(
                 "\r{:.1} / {:.1} MB ({:.0}%) · {:.1} MB/s · mirror {}   ",
@@ -509,8 +576,14 @@ fn elevate_install(
     let exe = layout.cli_path();
     #[cfg(unix)]
     let mut command = {
-        let mut command = Command::new("/usr/bin/sudo");
-        command.arg("--").arg(exe).args(args);
+        let mut command = if unprivileged::is_root() {
+            Command::new(exe)
+        } else {
+            let mut command = Command::new("/usr/bin/sudo");
+            command.arg("--").arg(exe);
+            command
+        };
+        command.args(args);
         command
     };
     #[cfg(windows)]

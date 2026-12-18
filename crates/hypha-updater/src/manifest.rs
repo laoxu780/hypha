@@ -423,7 +423,7 @@ pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>> {
 pub fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut hash = Sha256::new();
     let count = std::io::copy(
-        &mut File::open(path)?.take(MAX_ARCHIVE_BYTES + 1),
+        &mut open_regular(path)?.take(MAX_ARCHIVE_BYTES + 1),
         &mut hash,
     )?;
     ensure!(count <= MAX_ARCHIVE_BYTES, "archive too large");

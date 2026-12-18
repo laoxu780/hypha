@@ -336,7 +336,7 @@ fn adopt_tun(fd: i32, mtu: u16) -> Result<Arc<dyn TunDevice>> {
     );
     // SAFETY: the VpnService callback transfers its detached descriptor to Rust.
     Ok(Arc::new(unsafe {
-        ExternalTunDevice::from_raw_fd(fd, "Android VPN".into(), mtu)?
+        ExternalTunDevice::from_raw_fd(fd, "Hypha VPN".into(), mtu)?
     }))
 }
 

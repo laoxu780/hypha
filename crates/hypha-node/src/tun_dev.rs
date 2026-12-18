@@ -33,10 +33,18 @@ pub struct RealTunDevice {
 #[cfg(not(target_os = "android"))]
 impl RealTunDevice {
     pub fn create(virtual_ip: Ipv4Addr, prefix: u8, mtu: u16) -> Result<Self> {
-        let dev = tun_rs::DeviceBuilder::new()
+        let builder = tun_rs::DeviceBuilder::new()
             .ipv4(virtual_ip, prefix, None)
-            .mtu(mtu)
-            .build_async()?;
+            .mtu(mtu);
+        // Let the kernel allocate the first free name so an existing TUN is left alone.
+        #[cfg(target_os = "linux")]
+        let builder = builder.name("hypha%d");
+        let dev = builder.build_async()?;
+        // Rename the newly created adapter. Naming it in the builder can open an existing Wintun adapter.
+        #[cfg(target_os = "windows")]
+        if let Err(error) = dev.set_name("Hypha") {
+            tracing::warn!(%error, "could not rename the Wintun adapter to Hypha; using its assigned name");
+        }
         Ok(Self {
             dev: Arc::new(dev),
             mtu,
