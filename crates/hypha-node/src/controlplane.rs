@@ -273,8 +273,8 @@ pub(crate) async fn handle_ping(
     let Ok(ping) = bincode::deserialize::<PingPayload>(&packet.payload) else {
         return;
     };
-    let (local_id, reply_target, reverse_ping_wire) = {
-        let mut ctrl = shared.control.write().await;
+    let (local_id, reply_target, send_reverse_probe) = {
+        let ctrl = shared.control.read().await;
         let local_id = ctrl.router.local_id();
         let src_id = packet.header.src_id;
         if ctrl.router.is_revoked(src_id) {
@@ -283,26 +283,13 @@ pub(crate) async fn handle_ping(
         if !packet.header.is_relayed() {
             // Never promote a peer to `direct_link` on a one-way inbound Ping!
             // Reply with Pong and send a reverse Ping so direct links are confirmed on round-trip Pong.
-            let rev_ping = if ctrl.router.direct_link(src_id).is_none()
-                && ctrl.router.lookup_peer_cert(src_id).is_some()
-            {
-                ctrl.ping_seq += 1;
-                let rp = PingPayload {
-                    seq: ctrl.ping_seq,
-                    sent_at_ms: now_unix_ms(),
-                    is_punch_probe: ping.is_punch_probe,
-                };
-                bincode::serialize(&rp).ok().map(|p| {
-                    Packet::new(PacketHeader::new(MsgType::Ping, local_id, src_id, 0), p).encode()
-                })
-            } else {
-                None
-            };
-            (local_id, from, rev_ping)
+            let send_reverse_probe = ctrl.router.direct_link(src_id).is_none()
+                && ctrl.router.lookup_peer_cert(src_id).is_some();
+            (local_id, from, send_reverse_probe)
         } else if let Some(route) = ctrl.router.lookup_route(src_id) {
-            (local_id, route.next_hop.addr(), None)
+            (local_id, route.next_hop.addr(), false)
         } else {
-            (local_id, from, None)
+            (local_id, from, false)
         }
     };
 
@@ -319,8 +306,15 @@ pub(crate) async fn handle_ping(
         );
         let _ = transport.send_to(&resp.encode(), reply_target).await;
     }
-    if let Some(rp_wire) = reverse_ping_wire {
-        let _ = transport.send_to(&rp_wire, from).await;
+    if send_reverse_probe {
+        send_direct_probe(
+            shared,
+            transport,
+            packet.header.src_id,
+            from,
+            ping.is_punch_probe,
+        )
+        .await;
     }
 }
 
@@ -330,6 +324,7 @@ pub(crate) async fn handle_pong(
     packet: Packet,
     from: SocketAddr,
 ) {
+    let received_at_ms = now_unix_ms();
     let Ok(pong) = bincode::deserialize::<PongPayload>(&packet.payload) else {
         return;
     };
@@ -343,8 +338,7 @@ pub(crate) async fn handle_pong(
         // Reset missed-UDP probe counter whenever this endpoint responds!
         ctrl.udp_missed_probes.remove(&from);
 
-        let now_ms = now_unix_ms();
-        let rtt_ms = now_ms.saturating_sub(pong.sent_at_ms).max(1) as u32;
+        let rtt_ms = received_at_ms.saturating_sub(pong.sent_at_ms).max(1) as u32;
         let via_relay = packet.header.is_relayed();
         let mut changed = false;
 
@@ -390,6 +384,33 @@ pub(crate) async fn handle_pong(
     }
 }
 
+async fn send_direct_probe(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    peer_id: NodeId,
+    endpoint: SocketAddr,
+    is_punch_probe: bool,
+) {
+    let (local_id, seq) = {
+        let mut ctrl = shared.control.write().await;
+        ctrl.ping_seq += 1;
+        (ctrl.router.local_id(), ctrl.ping_seq)
+    };
+    // Stamp each datagram separately so a retry never includes the earlier send's delay.
+    let ping = PingPayload {
+        seq,
+        sent_at_ms: now_unix_ms(),
+        is_punch_probe,
+    };
+    if let Ok(payload) = bincode::serialize(&ping) {
+        let packet = Packet::new(
+            PacketHeader::new(MsgType::Ping, local_id, peer_id, 0),
+            payload,
+        );
+        let _ = transport.send_to(&packet.encode(), endpoint).await;
+    }
+}
+
 pub(crate) async fn initiate_hole_punch(
     shared: &SharedNode,
     transport: &Arc<dyn Transport>,
@@ -419,28 +440,16 @@ pub(crate) async fn initiate_hole_punch(
             bincode::serialize(&coord).unwrap_or_default(),
         );
 
-        let peer_eps = ctrl.router.peer_endpoints(peer_id);
-        let mut probes = Vec::new();
-        for ep in peer_eps {
-            ctrl.ping_seq += 1;
-            let ping = PingPayload {
-                seq: ctrl.ping_seq,
-                sent_at_ms: now_unix_ms(),
-                is_punch_probe: true,
-            };
-            let pkt = Packet::new(
-                PacketHeader::new(MsgType::Ping, local_id, peer_id, 0),
-                bincode::serialize(&ping).unwrap_or_default(),
-            );
-            probes.push((pkt.encode(), ep));
-        }
-
-        (coord_pkt.encode(), route.next_hop.addr(), probes)
+        (
+            coord_pkt.encode(),
+            route.next_hop.addr(),
+            ctrl.router.peer_endpoints(peer_id),
+        )
     };
 
     let _ = transport.send_to(&coord_wire, relay_addr).await;
-    for (wire, ep) in direct_probes {
-        let _ = transport.send_to(&wire, ep).await;
+    for endpoint in direct_probes {
+        send_direct_probe(shared, transport, peer_id, endpoint, true).await;
     }
 }
 
@@ -450,11 +459,10 @@ pub(crate) async fn handle_punch_coord(
     peer_id: NodeId,
     coord: PunchCoordPayload,
 ) {
-    let (reply_wire, reply_via, probes) = {
-        let mut ctrl = shared.control.write().await;
-        let local_id = ctrl.router.local_id();
-
-        let reply = if !coord.is_reply {
+    let reply = if !coord.is_reply {
+        let ctrl = shared.control.read().await;
+        ctrl.router.lookup_route(peer_id).map(|route| {
+            let local_id = ctrl.router.local_id();
             let candidates = ctrl
                 .puncher
                 .gather_candidates(ctrl.router.local_endpoints(), transport.local_addr());
@@ -468,44 +476,23 @@ pub(crate) async fn handle_punch_coord(
                 PacketHeader::new(MsgType::PunchCoord, local_id, peer_id, 0),
                 bincode::serialize(&resp_coord).unwrap_or_default(),
             );
-            ctrl.router
-                .lookup_route(peer_id)
-                .map(|r| (pkt.encode(), r.next_hop.addr()))
-        } else {
-            None
-        };
-
-        let mut probes = Vec::new();
-        for ep in coord.endpoints {
-            ctrl.ping_seq += 1;
-            let ping = PingPayload {
-                seq: ctrl.ping_seq,
-                sent_at_ms: now_unix_ms(),
-                is_punch_probe: true,
-            };
-            let pkt = Packet::new(
-                PacketHeader::new(MsgType::Ping, local_id, peer_id, 0),
-                bincode::serialize(&ping).unwrap_or_default(),
-            );
-            probes.push((pkt.encode(), ep));
-        }
-
-        (
-            reply.as_ref().map(|(w, _)| w.clone()),
-            reply.map(|(_, a)| a),
-            probes,
-        )
+            (pkt.encode(), route.next_hop.addr())
+        })
+    } else {
+        None
     };
 
-    if let (Some(wire), Some(via)) = (reply_wire, reply_via) {
+    if let Some((wire, via)) = reply {
         let _ = transport.send_to(&wire, via).await;
     }
 
-    for _ in 0..2 {
-        for (wire, ep) in &probes {
-            let _ = transport.send_to(wire, *ep).await;
+    for round in 0..2 {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        for &endpoint in &coord.endpoints {
+            send_direct_probe(shared, transport, peer_id, endpoint, true).await;
+        }
     }
 }
 
@@ -803,5 +790,65 @@ pub(crate) async fn send_stun_probes(shared: &SharedNode, transport: &Arc<dyn Tr
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HyphaNode, NodeConfig, NodeOptions, DEFAULT_CIDR};
+    use hypha_transport::{NatBehavior, SimNetwork};
+
+    #[tokio::test]
+    async fn punch_retry_has_its_own_sequence_and_send_timestamp() {
+        let network = SimNetwork::new();
+        let local_addr = "192.0.2.1:51820".parse().unwrap();
+        let peer_addr = "192.0.2.2:51820".parse().unwrap();
+        let transport: Arc<dyn Transport> = network.add_node(local_addr, NatBehavior::Public);
+        let peer = network.add_node(peer_addr, NatBehavior::Public);
+        let config = NodeConfig::init_network(
+            "testmesh".into(),
+            "local".into(),
+            DEFAULT_CIDR.into(),
+            local_addr,
+            Vec::new(),
+            false,
+            None,
+        )
+        .unwrap();
+        let node = HyphaNode::new(
+            config,
+            transport.clone(),
+            None,
+            NodeOptions::fast_for_tests(),
+        )
+        .unwrap();
+        let peer_id = 2;
+        let coord = PunchCoordPayload {
+            requester_id: peer_id,
+            endpoints: vec![peer_addr],
+            nonce: 1,
+            is_reply: true,
+        };
+        handle_punch_coord(&node.shared, &transport, peer_id, coord).await;
+
+        let mut probes = Vec::new();
+        let mut buf = [0; 128];
+        for _ in 0..2 {
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let packet = Packet::decode(&buf[..len]).unwrap();
+            assert_eq!(from, local_addr);
+            assert_eq!(packet.header.msg_type, MsgType::Ping);
+            assert_eq!(packet.header.dst_id, peer_id);
+            let ping: PingPayload = bincode::deserialize(&packet.payload).unwrap();
+            assert!(ping.is_punch_probe);
+            probes.push(ping);
+        }
+        assert_ne!(probes[0].seq, probes[1].seq);
+        assert!(probes[1].sent_at_ms.saturating_sub(probes[0].sent_at_ms) >= 20);
     }
 }
