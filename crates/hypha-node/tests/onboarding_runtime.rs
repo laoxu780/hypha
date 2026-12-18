@@ -156,6 +156,7 @@ async fn joins_over_tcp_when_the_udp_endpoint_is_unreachable() {
     assert_eq!(joined.tcp_fallback, vec![tcp]);
     assert!(joined.bootstrap_peers[0].endpoints.contains(&tcp));
     assert_eq!(joined.dns_domain, "home.lan");
+    assert_eq!(joined.stun_servers, hypha_node::default_stun_servers());
     let client_transport = Arc::new(
         TcpFallbackTransport::bind(joined.listen_addr, None, joined.tcp_fallback.clone())
             .await

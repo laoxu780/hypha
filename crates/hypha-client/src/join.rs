@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use hypha_config::{
-    encode_cert_b64, normalize_dns_domain, now_unix_secs, BootstrapPeerConfig, NodeConfig,
-    DEFAULT_DNS_DOMAIN, DEFAULT_MTU,
+    default_stun_servers, encode_cert_b64, normalize_dns_domain, now_unix_secs,
+    BootstrapPeerConfig, NodeConfig, DEFAULT_DNS_DOMAIN, DEFAULT_MTU,
 };
 use hypha_crypto::{
     decrypt_with_secret, encrypt_with_secret, generate_ed25519_keypair, generate_x25519_keypair,
@@ -230,7 +230,7 @@ async fn perform_join_to(
         },
         listen_addr,
         public_endpoints: Vec::new(),
-        stun_servers: Vec::new(),
+        stun_servers: default_stun_servers(),
         mtu: DEFAULT_MTU,
         control_socket: None,
         ca_pub_hex: hex::encode(token.ca_pub),

@@ -36,7 +36,7 @@ hypha/
    - Extract CA signing keys offline with `hypha-ca extract --from node.toml --out ca.toml --strip-source`.
    - Issue configs offline (`hypha-ca issue`) or generate CA-signed revocation lists (`hypha-ca revoke`) applied over local IPC with `hyphactl crl apply crl.b64` and then gossiped across the mesh.
 4. **Pluggable Transport (Dual-Stack IPv4/IPv6 UDP + TCP Fallback)**:
-   - Native dual-socket IPv4 + IPv6 UDP with LAN/IPv6 direct discovery and zero third-party STUN by default.
+   - Native dual-socket IPv4 + IPv6 UDP with LAN/IPv6 direct discovery, peer reflection, and configurable STUN probes.
    - Optional TCP length-framed fallback for runtime traffic and initial enrollment. An inviter with `--tcp-listen` includes its TCP endpoints in new invitations.
 
 ## Quick Commands

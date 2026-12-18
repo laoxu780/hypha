@@ -10,13 +10,6 @@ const STUN_BINDING_SUCCESS: u16 = 0x0101;
 const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
-pub const DEFAULT_STUN_SERVERS: &[&str] = &[
-    "stun.miwifi.com:3478",
-    "stun.chat.bilibili.com:3478",
-    "stun.cloudflare.com:3478",
-    "stun.l.google.com:19302",
-];
-
 /// Generates a random 96-bit STUN transaction ID.
 pub fn new_transaction_id() -> [u8; 12] {
     let mut id = [0u8; 12];

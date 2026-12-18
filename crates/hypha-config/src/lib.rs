@@ -17,6 +17,13 @@ pub const DEFAULT_MTU: u16 = 1380;
 pub const DEFAULT_DNS_DOMAIN: &str = "hypha";
 pub const CERT_VALIDITY_SECS: u64 = 365 * 24 * 3600 * 5; // 5 years
 
+pub fn default_stun_servers() -> Vec<String> {
+    vec![
+        "stun.miwifi.com:3478".to_owned(),
+        "stun.chat.bilibili.com:3478".to_owned(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapPeerConfig {
     pub cert_b64: String,
@@ -30,6 +37,7 @@ pub struct NodeConfig {
     pub dns_domain: String,
     pub listen_addr: SocketAddr,
     pub public_endpoints: Vec<SocketAddr>,
+    #[serde(default = "default_stun_servers")]
     pub stun_servers: Vec<String>,
     pub mtu: u16,
     pub control_socket: Option<PathBuf>,
@@ -235,7 +243,7 @@ impl NodeConfig {
             dns_domain: DEFAULT_DNS_DOMAIN.to_string(),
             listen_addr,
             public_endpoints,
-            stun_servers: Vec::new(),
+            stun_servers: default_stun_servers(),
             mtu: DEFAULT_MTU,
             control_socket,
             ca_pub_hex: hex::encode(ca_pub),
@@ -296,7 +304,7 @@ impl NodeConfig {
             dns_domain: DEFAULT_DNS_DOMAIN.to_string(),
             listen_addr,
             public_endpoints,
-            stun_servers: Vec::new(),
+            stun_servers: default_stun_servers(),
             mtu: DEFAULT_MTU,
             control_socket: None,
             ca_pub_hex: hex::encode(ca_pub),
@@ -401,5 +409,45 @@ impl NodeConfig {
 
     pub fn ed25519_secret(&self) -> Result<[u8; 32]> {
         decode_key32(&self.ed25519_secret_hex)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stun_defaults_preserve_explicit_settings() {
+        let cfg = NodeConfig::init_network(
+            "test".into(),
+            "seed".into(),
+            DEFAULT_CIDR.into(),
+            "127.0.0.1:0".parse().unwrap(),
+            Vec::new(),
+            false,
+            None,
+        )
+        .unwrap();
+        let defaults = ["stun.miwifi.com:3478", "stun.chat.bilibili.com:3478"];
+        assert_eq!(cfg.stun_servers, defaults);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.toml");
+        cfg.save_new(&path).unwrap();
+        assert_eq!(NodeConfig::load(&path).unwrap().stun_servers, defaults);
+
+        let mut value = toml::Value::try_from(cfg).unwrap();
+        value.as_table_mut().unwrap().remove("stun_servers");
+        let missing: NodeConfig = value.clone().try_into().unwrap();
+        assert_eq!(missing.stun_servers, defaults);
+
+        for servers in [vec![], vec!["stun.example.com:3478".to_string()]] {
+            value.as_table_mut().unwrap().insert(
+                "stun_servers".into(),
+                toml::Value::try_from(&servers).unwrap(),
+            );
+            let explicit: NodeConfig = value.clone().try_into().unwrap();
+            assert_eq!(explicit.stun_servers, servers);
+        }
     }
 }
