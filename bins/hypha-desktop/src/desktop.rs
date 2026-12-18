@@ -183,12 +183,16 @@ pub fn localize_update_error(error: &anyhow::Error, context: &str) -> String {
         "更新失败，已自动恢复旧版本"
     } else if text.contains("rollback requires recovery") {
         "更新失败，需要管理员执行更新恢复"
+    } else if text.contains("update metadata HTTP 404") {
+        "当前更新通道没有可用的签名清单"
     } else if text.contains("expired") {
         "更新清单已过期"
+    } else if text.contains("publication time is in the future") {
+        "更新清单的发布时间晚于本机时间，请检查系统时钟"
     } else if text.contains("SHA-256") || text.contains("signature") {
         "更新文件校验失败"
     } else {
-        context
+        return format!("{context} · {text}");
     };
     heading.into()
 }

@@ -160,7 +160,9 @@ hyphactl update apply
 
 在 Linux 和 macOS 上，普通用户或 root 都可以直接运行 `hyphactl update check` 和 `hyphactl update apply`。普通用户在安装阶段通过 `sudo` 授权。root 启动时，Hypha 会以低权限子进程完成联网和下载，再以 root 身份离线安装。无人值守更新可使用 `hyphactl update apply --yes`。
 
-也可以用 `hyphactl update download` 只下载并校验更新包。该命令输出暂存路径，可交给 `hyphactl update install-staged --staged-dir <暂存路径>` 在管理员终端离线安装。Windows 请在普通终端检查和下载，在管理员终端安装。桌面端在「设置与安全 → 软件更新」下载安装，下载完成并确认后才请求管理员授权。
+在 Windows 和 Windows Server 上，普通终端和管理员终端都可以检查、下载和安装更新。普通终端在安装阶段请求管理员授权。已经以管理员权限运行时，可直接执行 `hyphactl update apply`。
+
+也可以用 `hyphactl update download` 只下载并校验更新包。该命令输出暂存路径，可交给 `hyphactl update install-staged --staged-dir <暂存路径>` 在管理员终端离线安装。桌面端在「设置与安全 → 软件更新」下载安装，需要提权时会在下载完成并确认安装后请求管理员授权。
 
 安装器会再次验证 Ed25519 签名、有效期、发布序号、归档大小和 SHA-256，并保留已有服务启动参数。新版后台的 IPC 版本或隧道就绪检查失败时，会恢复原二进制并重新启动旧服务。可用 `hyphactl update channel stable` 或 `hyphactl update channel beta` 切换通道。旧 v1 客户端需要先手动安装支持 v2 的版本。
 

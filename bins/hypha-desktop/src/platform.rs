@@ -464,17 +464,26 @@ fn run_elevated(program: &Path, args: &[&str]) -> Result<()> {
     };
     #[cfg(target_os = "windows")]
     let output = {
-        let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
-        let arguments = args
-            .iter()
-            .map(|arg| format!("\"{arg}\""))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!("$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode", quote(&program.to_string_lossy()), quote(&arguments));
-        Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()?
+        if args.starts_with(&["update", "install-staged"])
+            && hypha_updater::is_windows_administrator()
+        {
+            Command::new(program)
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?
+        } else {
+            let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+            let arguments = args
+                .iter()
+                .map(|arg| format!("\"{arg}\""))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = format!("$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList {}; exit $p.ExitCode", quote(&program.to_string_lossy()), quote(&arguments));
+            Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?
+        }
     };
     #[cfg(target_os = "linux")]
     let output = Command::new("pkexec").arg(program).args(args).output()?;

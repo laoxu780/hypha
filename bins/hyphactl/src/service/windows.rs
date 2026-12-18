@@ -405,8 +405,17 @@ function Get-DnsClientNrptRule {
 pub(super) fn elevated_update_command(
     exe: &Path,
     args: &[std::ffi::OsString],
-    _json: bool,
+    json: bool,
 ) -> Result<Command> {
+    if hypha_updater::is_windows_administrator() {
+        // The parent reports installation in JSON mode on Windows.
+        let mut command = Command::new(exe);
+        command.args(args);
+        if json {
+            command.stdout(std::process::Stdio::null());
+        }
+        return Ok(command);
+    }
     let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
     let arguments = args
         .iter()

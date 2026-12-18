@@ -534,9 +534,8 @@ pub fn require_admin(operation: &str) -> Result<()> {
     return permission_error(unsafe { libc::geteuid() } == 0, operation);
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
         ensure!(
-            unsafe { IsUserAnAdmin() } != 0,
+            hypha_updater::is_windows_administrator(),
             "Run as Administrator: hyphactl {operation}"
         );
         Ok(())

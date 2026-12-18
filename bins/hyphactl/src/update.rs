@@ -318,9 +318,11 @@ fn run_blocking(
                     );
                 }
                 #[cfg(windows)]
-                eprintln!(
-                    "Offline installation will require administrator authorization after download."
-                );
+                if !hypha_updater::is_windows_administrator() {
+                    eprintln!(
+                        "Offline installation will require administrator authorization after download."
+                    );
+                }
             }
             let update = PreparedUpdate::check(source, force)?;
             let checked = &update.checked;

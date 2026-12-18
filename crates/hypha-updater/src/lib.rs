@@ -13,5 +13,11 @@ pub use commit::commit_staged;
 pub use stage::{check, stage};
 pub use strategy::{cli_bin_name, daemon_bin_name, desktop_bin_name, detect_strategy};
 
+/// Returns whether the current Windows token has administrator privileges.
+#[cfg(windows)]
+pub fn is_windows_administrator() -> bool {
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
 #[cfg(test)]
 mod fault_tests;

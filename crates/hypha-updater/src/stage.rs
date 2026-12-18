@@ -61,6 +61,7 @@ pub fn check_local(options: &CheckOptions, dir: &Path) -> Result<CheckResult> {
 }
 
 pub fn check(options: &CheckOptions) -> Result<CheckResult> {
+    #[cfg(unix)]
     ensure_unprivileged_network()?;
     let (m, s) = options
         .manifest_urls
@@ -153,7 +154,7 @@ pub fn stage(
     cache: &Path,
     progress: &mut ProgressCallback<'_>,
 ) -> Result<Staged> {
-    #[cfg(not(test))]
+    #[cfg(all(unix, not(test)))]
     ensure_unprivileged_network()?;
     ensure!(
         check.eligibility == Eligibility::Available,
@@ -237,16 +238,11 @@ pub fn cache_dir() -> Result<PathBuf> {
         .join("hypha/updates"))
 }
 
+#[cfg(unix)]
 pub fn ensure_unprivileged_network() -> Result<()> {
-    #[cfg(unix)]
     ensure!(
         unsafe { libc::geteuid() } != 0,
         "run update check or download as a regular user, then elevate only install-staged"
-    );
-    #[cfg(windows)]
-    ensure!(
-        unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } == 0,
-        "run update check or download outside the Administrator terminal"
     );
     Ok(())
 }
