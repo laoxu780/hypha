@@ -270,6 +270,7 @@ impl HyphaNode {
             peer_rates_bps: HashMap::new(),
             started_at: Instant::now(),
             udp_missed_probes: HashMap::new(),
+            automatic_tcp_fallback: HashSet::new(),
             gossip_tick_counter: 0,
             upnp_external_addr: None,
         };
@@ -418,8 +419,8 @@ impl HyphaNode {
                                 break;
                             }
                         }
-                        res = transport.recv_from(&mut buf) => {
-                            let (n, from) = match res {
+                        res = transport.recv_with_path(&mut buf) => {
+                            let (n, from, via_tcp) = match res {
                                 Ok(packet) => packet,
                                 Err(hypha_transport::TransportError::Closed) => break,
                                 Err(error) => {
@@ -429,7 +430,7 @@ impl HyphaNode {
                                 }
                             };
                             let tun = tun.borrow().clone();
-                            dispatch_incoming_datagram(&shared, &transport, &tun, &buf[..n], from).await;
+                            dispatch_incoming_datagram(&shared, &transport, &tun, &buf[..n], from, via_tcp).await;
                         }
                     }
                 }
@@ -567,6 +568,7 @@ async fn dispatch_incoming_datagram(
     tun: &Option<Arc<dyn TunDevice>>,
     data: &[u8],
     from: SocketAddr,
+    via_tcp: bool,
 ) {
     if is_stun_packet(data) {
         handle_stun_response(shared, data, from).await;
@@ -601,8 +603,8 @@ async fn dispatch_incoming_datagram(
         MsgType::HandshakeInit => handle_handshake_init(shared, transport, packet, from).await,
         MsgType::HandshakeResp => handle_handshake_resp(shared, transport, packet, from).await,
         MsgType::Gossip => handle_gossip(shared, packet).await,
-        MsgType::Ping => handle_ping(shared, transport, packet, from).await,
-        MsgType::Pong => handle_pong(shared, transport, packet, from).await,
+        MsgType::Ping => handle_ping(shared, transport, packet, from, via_tcp).await,
+        MsgType::Pong => handle_pong(shared, transport, packet, from, via_tcp).await,
         MsgType::PunchCoord => {
             if let Ok(coord) = bincode::deserialize::<PunchCoordPayload>(&packet.payload) {
                 handle_punch_coord(shared, transport, packet.header.src_id, coord).await;

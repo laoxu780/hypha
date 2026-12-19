@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Builds the Unraid Slackware .txz package and native .plg manifests from static musl binaries.
 # Usage: ./build_unraid_pkg.sh <hyphad_musl_bin> <hyphactl_musl_bin> <output_dir>
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VERSION="$(awk '/^\[workspace\.package\]$/ { workspace=1; next } /^\[/ { workspace=0 } workspace && /^version[[:space:]]*=/ { split($0, fields, "\""); print fields[2]; exit }' "${SCRIPT_DIR}/../../Cargo.toml")"
@@ -19,6 +20,8 @@ PKG_NAME="hypha-unraid-${VERSION}-x86_64-1"
 TXZ_FILE="${OUT_DIR}/${PKG_NAME}.txz"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
+# Slackware applies the ./ archive entry's mode to the filesystem root.
+chmod 0755 "${STAGE_DIR}"
 
 mkdir -p "${OUT_DIR}"
 mkdir -p "${STAGE_DIR}/usr/local/bin"

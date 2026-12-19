@@ -64,6 +64,36 @@ function hypha_require($result, $message) {
     return $result;
 }
 
+function hypha_check_update($cli) {
+    $runuser = null;
+    foreach (['/sbin/runuser', '/usr/sbin/runuser'] as $path) {
+        if (is_executable($path)) {
+            $runuser = $path;
+            break;
+        }
+    }
+    if ($runuser === null) throw new RuntimeException('系统缺少 runuser，无法以普通用户检查更新');
+
+    $args = [$runuser, '-u', 'nobody', '--', $cli, 'update', 'check', '--channel', 'stable', '--json'];
+    $stdout = tempnam('/tmp', 'hypha-update-');
+    if ($stdout === false) throw new RuntimeException('无法创建更新检查临时文件');
+    try {
+        $command = implode(' ', array_map('escapeshellarg', $args));
+        exec($command . ' 2>&1 > ' . escapeshellarg($stdout), $stderr, $code);
+        if ($code !== 0) {
+            $detail = trim(implode("\n", $stderr));
+            throw new RuntimeException('无法检查签名更新' . ($detail !== '' ? ' · ' . $detail : ''));
+        }
+        $result = json_decode(file_get_contents($stdout), true);
+        if (!is_array($result) || !isset($result['eligibility']['status'])) {
+            throw new RuntimeException('更新检查返回了无效结果');
+        }
+        return $result;
+    } finally {
+        unlink($stdout);
+    }
+}
+
 function hypha_pending_restart($old, $next) {
     foreach (['SERVICE', 'DNS_LISTEN', 'TCP_FALLBACK', 'API_LISTEN'] as $key) {
         if ($old[$key] !== $next[$key]) return true;
@@ -273,8 +303,7 @@ try {
             hypha_reply(['ok' => true, 'invite' => $result['data']['Invite'] ?? null]);
             break;
         case 'update':
-            $result = hypha_require(hypha_exec(['/usr/sbin/runuser', '-u', 'nobody', '--', $hyphactlBin, 'update', 'check', '--channel', 'stable', '--json'], true), '无法检查签名更新');
-            $update = $result['data'];
+            $update = hypha_check_update($hyphactlBin);
             hypha_reply(['ok' => true, 'update' => $update,
                 'output' => ($update['eligibility']['status'] ?? '') === 'current' ? '当前已是最新版本' : '']);
             break;

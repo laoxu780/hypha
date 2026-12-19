@@ -38,6 +38,10 @@ pub trait Transport: Send + Sync {
     fn is_tcp_fallback(&self, _target: SocketAddr) -> bool {
         false
     }
+    /// Probe UDP even when regular traffic to this endpoint uses TCP fallback.
+    async fn send_udp(&self, buf: &[u8], target: SocketAddr) -> Result<usize, TransportError> {
+        self.send_to(buf, target).await
+    }
     async fn rebind(&self) -> Result<(), TransportError> {
         Ok(())
     }
@@ -45,4 +49,12 @@ pub trait Transport: Send + Sync {
     async fn wait_shutdown(&self) {}
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> Result<usize, TransportError>;
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), TransportError>;
+    /// Receive a datagram and report whether it arrived over TCP fallback.
+    async fn recv_with_path(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, SocketAddr, bool), TransportError> {
+        let (len, from) = self.recv_from(buf).await?;
+        Ok((len, from, false))
+    }
 }

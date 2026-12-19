@@ -6,7 +6,8 @@ use std::time::Duration;
 use hypha_client::join_network;
 use hypha_crypto::verify_invite_token;
 use hypha_node::{
-    now_unix_secs, perform_join, send_control_request, HyphaNode, NodeConfig, NodeOptions,
+    encode_cert_b64, now_unix_secs, perform_join, send_control_request, BootstrapPeerConfig,
+    HyphaNode, NodeConfig, NodeOptions,
 };
 use hypha_protocol::{ControlRequest, ControlResponse, InviteToken};
 use hypha_transport::{NatBehavior, SimNetwork, TcpFallbackTransport, Transport};
@@ -193,6 +194,100 @@ async fn joins_over_tcp_when_the_udp_endpoint_is_unreachable() {
     node.shutdown();
     node.wait_stopped().await.unwrap();
     let _rebound = tokio::net::TcpListener::bind(tcp).await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_recovers_over_udp_after_automatic_tcp_fallback() {
+    let relay_transport = Arc::new(
+        TcpFallbackTransport::bind("127.0.0.1:0".parse().unwrap(), None, Vec::new())
+            .await
+            .unwrap(),
+    );
+    let relay_addr = relay_transport.local_addr();
+    let relay_config = config(relay_addr);
+    let relay_cert = relay_config.cert().unwrap();
+    let client_transport = Arc::new(
+        TcpFallbackTransport::bind("127.0.0.1:0".parse().unwrap(), None, Vec::new())
+            .await
+            .unwrap(),
+    );
+    let client_config = NodeConfig::create_signed_peer(
+        relay_config.network_name.clone(),
+        relay_config.cidr.clone(),
+        &relay_config.ca_secret().unwrap().unwrap(),
+        &relay_config.ca_pub().unwrap(),
+        "client".into(),
+        "10.66.0.2".parse().unwrap(),
+        client_transport.local_addr(),
+        Vec::new(),
+        false,
+        vec![BootstrapPeerConfig {
+            cert_b64: encode_cert_b64(&relay_cert).unwrap(),
+            endpoints: vec![relay_addr],
+        }],
+    )
+    .unwrap();
+    let options = NodeOptions {
+        stale_link_timeout: Duration::from_millis(300),
+        ..NodeOptions::fast_for_tests()
+    };
+    let relay = HyphaNode::new(relay_config, relay_transport, None, options.clone())
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
+    let client = HyphaNode::new(
+        client_config,
+        client_transport.clone(),
+        None,
+        options,
+    )
+    .unwrap()
+    .spawn()
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.route_to(relay_cert.node_id).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the client should establish a UDP route before the outage");
+
+    // Simulate a silent relay long enough to lose the UDP route and attempt TCP.
+    relay.set_paused(true).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !client_transport.is_tcp_fallback(relay_addr) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the UDP outage should trigger automatic TCP fallback");
+
+    relay.set_paused(false).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !client_transport.is_tcp_fallback(relay_addr)
+                && client.route_to(relay_cert.node_id).await.is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the same client should recover without restarting");
+    let pings = client
+        .ping_peer(&relay_cert.virtual_ip.to_string(), 1)
+        .await
+        .unwrap();
+    assert!(pings.iter().any(|ping| ping.rtt_ms.is_some()));
+
+    client.shutdown();
+    relay.shutdown();
+    client.wait_stopped().await.unwrap();
+    relay.wait_stopped().await.unwrap();
 }
 
 #[tokio::test]

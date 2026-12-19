@@ -133,13 +133,23 @@ impl TcpFallbackTransport {
                     ))
                 })??;
             let _ = stream.set_nodelay(true);
-            let tx = attach_tcp_stream(
-                stream,
-                target,
-                self.tcp_peers.clone(),
-                self.inbound_tx.clone(),
-                self.shutdown.subscribe(),
-            );
+            let tx = {
+                let targets = self.outbound_tcp_targets.read().unwrap();
+                if !targets.contains(&target) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "TCP fallback was disabled while dialing",
+                    )
+                    .into());
+                }
+                attach_tcp_stream(
+                    stream,
+                    target,
+                    self.tcp_peers.clone(),
+                    self.inbound_tx.clone(),
+                    self.shutdown.subscribe(),
+                )
+            };
             tx.send(data).await.map_err(|_| TransportError::Closed)?;
             return Ok(len);
         }
@@ -249,6 +259,10 @@ impl Transport for TcpFallbackTransport {
             || self.tcp_peers.read().unwrap().contains_key(&target)
     }
 
+    async fn send_udp(&self, buf: &[u8], target: SocketAddr) -> Result<usize, TransportError> {
+        TcpFallbackTransport::send_udp(self, buf, target).await
+    }
+
     async fn rebind(&self) -> Result<(), TransportError> {
         self.udp.rebind().await?;
         self.tcp_peers.write().unwrap().clear();
@@ -278,15 +292,23 @@ impl Transport for TcpFallbackTransport {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), TransportError> {
+        let (len, from, _) = self.recv_with_path(buf).await?;
+        Ok((len, from))
+    }
+
+    async fn recv_with_path(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, SocketAddr, bool), TransportError> {
         let mut rx = self.inbound_rx.lock().await;
         tokio::select! {
-            res = self.udp.recv_from(buf) => res,
+            res = self.udp.recv_from(buf) => res.map(|(len, from)| (len, from, false)),
             maybe = rx.recv() => {
                 match maybe {
                     Some((from, data)) => {
                         let n = data.len().min(buf.len());
                         buf[..n].copy_from_slice(&data[..n]);
-                        Ok((n, from))
+                        Ok((n, from, true))
                     }
                     None => Err(TransportError::Closed),
                 }

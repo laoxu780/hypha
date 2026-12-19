@@ -269,6 +269,7 @@ pub(crate) async fn handle_ping(
     transport: &Arc<dyn Transport>,
     packet: Packet,
     from: SocketAddr,
+    via_tcp: bool,
 ) {
     let Ok(ping) = bincode::deserialize::<PingPayload>(&packet.payload) else {
         return;
@@ -304,7 +305,12 @@ pub(crate) async fn handle_ping(
             PacketHeader::new(MsgType::Pong, local_id, packet.header.src_id, 0),
             payload,
         );
-        let _ = transport.send_to(&resp.encode(), reply_target).await;
+        let wire = resp.encode();
+        if !via_tcp && !packet.header.is_relayed() {
+            let _ = transport.send_udp(&wire, reply_target).await;
+        } else {
+            let _ = transport.send_to(&wire, reply_target).await;
+        }
     }
     if send_reverse_probe {
         send_direct_probe(
@@ -323,6 +329,7 @@ pub(crate) async fn handle_pong(
     transport: &Arc<dyn Transport>,
     packet: Packet,
     from: SocketAddr,
+    via_tcp: bool,
 ) {
     let received_at_ms = now_unix_ms();
     let Ok(pong) = bincode::deserialize::<PongPayload>(&packet.payload) else {
@@ -335,16 +342,18 @@ pub(crate) async fn handle_pong(
             return;
         }
         let had_link = ctrl.router.direct_link(src_id).is_some();
-        // Reset missed-UDP probe counter whenever this endpoint responds!
-        ctrl.udp_missed_probes.remove(&from);
-
         let rtt_ms = received_at_ms.saturating_sub(pong.sent_at_ms).max(1) as u32;
         let via_relay = packet.header.is_relayed();
         let mut changed = false;
 
         if !via_relay {
-            ctrl.nat
-                .observe_pong(pong.seq, src_id, from, pong.observed_addr);
+            if !via_tcp && ctrl.nat.observe_pong(pong.seq, src_id, from, pong.observed_addr) {
+                ctrl.udp_missed_probes.remove(&from);
+                if ctrl.automatic_tcp_fallback.remove(&from) {
+                    transport.set_tcp_fallback(from, false);
+                    tracing::info!(%from, "UDP probes to relay recovered; disabling automatic TCP fallback");
+                }
+            }
             let was_direct = ctrl
                 .router
                 .lookup_route(src_id)
@@ -501,7 +510,7 @@ pub(crate) async fn maintenance_ping_and_prune(
     transport: &Arc<dyn Transport>,
     stale_timeout: Duration,
 ) {
-    let (pruned_any, probes, tcp_activations) = {
+    let (pruned_any, udp_probes, tcp_probes) = {
         let mut ctrl = shared.control.write().await;
         let now = now_unix_secs();
         ctrl.pending_invites
@@ -512,8 +521,8 @@ pub(crate) async fn maintenance_ping_and_prune(
 
         let local_id = ctrl.router.local_id();
         let peer_ids: Vec<NodeId> = ctrl.router.peers().keys().copied().collect();
-        let mut probes = Vec::new();
-        let mut activate_tcp = Vec::new();
+        let mut udp_probes = Vec::new();
+        let mut tcp_probes = Vec::new();
 
         for peer_id in peer_ids {
             let is_direct = ctrl.router.direct_link(peer_id).is_some();
@@ -525,56 +534,65 @@ pub(crate) async fn maintenance_ping_and_prune(
             if !is_direct && !is_relay {
                 continue;
             }
-            let endpoints = if let Some(link) = ctrl.router.direct_link(peer_id) {
-                vec![link.addr]
-            } else {
-                ctrl.router.peer_endpoints(peer_id)
-            };
+            let mut endpoints = ctrl.router.peer_endpoints(peer_id);
+            if let Some(link) = ctrl.router.direct_link(peer_id) {
+                endpoints.retain(|ep| *ep == link.addr || ctrl.automatic_tcp_fallback.contains(ep));
+            }
             for ep in endpoints {
-                // Track consecutive UDP misses for unreachable relay endpoints -> auto TCP fallback!
-                let mut activates_tcp = false;
-                if is_relay && !is_direct {
+                if is_relay && !is_direct && !transport.is_tcp_fallback(ep) {
                     let misses = ctrl.udp_missed_probes.entry(ep).or_insert(0);
                     *misses = misses.saturating_add(1);
-                    if *misses == AUTO_TCP_FALLBACK_MISSES && !transport.is_tcp_fallback(ep) {
-                        activate_tcp.push(ep);
-                        activates_tcp = true;
+                    if *misses >= AUTO_TCP_FALLBACK_MISSES {
+                        tracing::info!(%ep, "UDP probes to relay timed out; activating automatic TCP fallback");
+                        transport.set_tcp_fallback(ep, true);
+                        ctrl.automatic_tcp_fallback.insert(ep);
                     }
                 }
-                ctrl.ping_seq += 1;
-                let ping = PingPayload {
-                    seq: ctrl.ping_seq,
-                    sent_at_ms: now_unix_ms(),
-                    is_punch_probe: false,
-                };
-                if !activates_tcp && !transport.is_tcp_fallback(ep) {
-                    ctrl.nat.track_ping(ping.seq, peer_id, ep);
-                }
-                if let Ok(payload) = bincode::serialize(&ping) {
-                    let pkt = Packet::new(
+                let use_tcp = transport.is_tcp_fallback(ep);
+                let probe_udp = !use_tcp || ctrl.automatic_tcp_fallback.contains(&ep);
+                let probe_tcp = use_tcp
+                    && ctrl.router.direct_link(peer_id).is_none_or(|link| ep == link.addr);
+                let mut next_probe = || {
+                    ctrl.ping_seq += 1;
+                    let seq = ctrl.ping_seq;
+                    let ping = PingPayload {
+                        seq,
+                        sent_at_ms: now_unix_ms(),
+                        is_punch_probe: false,
+                    };
+                    let payload = bincode::serialize(&ping).ok()?;
+                    let packet = Packet::new(
                         PacketHeader::new(MsgType::Ping, local_id, peer_id, 0),
                         payload,
                     );
-                    probes.push((pkt.encode(), ep));
+                    Some((seq, packet.encode()))
+                };
+                if probe_tcp {
+                    if let Some((_, wire)) = next_probe() {
+                        tcp_probes.push((wire, ep));
+                    }
+                }
+                if probe_udp {
+                    if let Some((seq, wire)) = next_probe() {
+                        ctrl.nat.track_ping(seq, peer_id, ep);
+                        udp_probes.push((wire, ep));
+                    }
                 }
             }
         }
-        (!removed.is_empty(), probes, activate_tcp)
+        (!removed.is_empty(), udp_probes, tcp_probes)
     };
-
-    for ep in tcp_activations {
-        tracing::info!(
-            %ep,
-            "UDP probes to relay timed out; activating automatic TCP fallback"
-        );
-        transport.set_tcp_fallback(ep, true);
-    }
 
     if pruned_any {
         shared.sync_fast_routes().await;
     }
-    for (wire, ep) in probes {
-        let _ = transport.send_to(&wire, ep).await;
+    for (wire, ep) in udp_probes {
+        let _ = transport.send_udp(&wire, ep).await;
+    }
+    for (wire, ep) in tcp_probes {
+        if transport.is_tcp_fallback(ep) {
+            let _ = transport.send_to(&wire, ep).await;
+        }
     }
 
     // P0 Noise lifecycle maintenance: background zero-drop Rekey, Keepalive, and expired-slot pruning

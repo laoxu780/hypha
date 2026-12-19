@@ -77,9 +77,7 @@ impl NatStatus {
     }
 
     pub(crate) fn track_ping(&mut self, seq: u64, peer: NodeId, target: SocketAddr) {
-        if matches!(target, SocketAddr::V4(addr) if is_public_v4(*addr.ip())) {
-            self.pings.insert(seq, (peer, target, Instant::now()));
-        }
+        self.pings.insert(seq, (peer, target, Instant::now()));
     }
 
     pub(crate) fn observe_pong(
@@ -88,7 +86,7 @@ impl NatStatus {
         peer: NodeId,
         from: SocketAddr,
         mapped: SocketAddr,
-    ) {
+    ) -> bool {
         if self
             .pings
             .get(&seq)
@@ -98,7 +96,9 @@ impl NatStatus {
         {
             self.pings.remove(&seq);
             self.observe_mapping(from, mapped);
+            return true;
         }
+        false
     }
 
     pub(crate) fn observe_mapping(&mut self, observer: SocketAddr, mapped: SocketAddr) {

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,6 +362,8 @@ pub(crate) struct ControlPlaneState {
     pub(crate) started_at: Instant,
     /// Tracks consecutive missed UDP pings per relay endpoint for automatic UDP -> TCP fallback.
     pub(crate) udp_missed_probes: HashMap<SocketAddr, u32>,
+    /// Endpoints temporarily using TCP after missed UDP probes.
+    pub(crate) automatic_tcp_fallback: HashSet<SocketAddr>,
     /// Counts gossip ticks so Digest sync runs every tick and legacy full-chunk fallback runs periodically.
     pub(crate) gossip_tick_counter: u64,
     /// Latest UPnP / NAT-PMP mapped external endpoint (if discovered).

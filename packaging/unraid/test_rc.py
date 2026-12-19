@@ -9,10 +9,28 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
 HERE = Path(__file__).resolve().parent
+
+
+def test_package_permissions(root):
+    binary = root / "binary.stub"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    output = root / "package"
+    subprocess.run(
+        ["bash", str(HERE / "build_unraid_pkg.sh"), str(binary), str(binary), str(output)],
+        capture_output=True, text=True, check=True, umask=0o077,
+    )
+    archive, = output.glob("*.txz")
+    with tarfile.open(archive) as package:
+        assert package.getmember(".").isdir()
+        for member in package.getmembers():
+            if member.isdir():
+                assert member.mode == 0o755, (member.name, oct(member.mode))
+    print("package: root and directory permissions are 0755")
 
 
 def test_arguments(root):
@@ -79,7 +97,7 @@ def test_actions(root, php):
         ("'/var/run/hypha.sock'", "__DIR__ . '/hypha.sock'"),
         ("'/var/run/hypha.pid'", "__DIR__ . '/hypha.pid'"),
         ("'/var/log/hypha.log'", "__DIR__ . '/hypha.log'"),
-        ("'/usr/sbin/runuser'", "__DIR__ . '/runuser.stub'"),
+        ("'/sbin/runuser'", "__DIR__ . '/runuser.stub'"),
     ):
         source = source.replace(original, replacement)
     handler = root / "action.php"
@@ -94,6 +112,10 @@ with open(os.environ["HYPHA_TEST_CLI"], "a") as capture:
 if "status" in args:
     print(json.dumps({"Status": {"advertised_routes": [], "advertise_exit_node": False, "accept_routes": False, "software_version": "0.2.3", "platform": "Linux · x86_64 (Unraid)", "subnet_routes": [{"cidr": "192.0.2.0/24", "enabled": True}]}}))
 elif "update" in args:
+    if os.environ["HYPHA_TEST_FAIL_FLAG"] == "update":
+        print("update metadata HTTP 503 Service Unavailable", file=sys.stderr)
+        sys.exit(1)
+    print("stub diagnostic", file=sys.stderr)
     print(json.dumps({"eligibility": {"status": "current"}}))
 elif "invite" in args:
     print(json.dumps({"Invite": {"token": "hypha1_fake"}}))
@@ -169,6 +191,8 @@ elif "set" in args and any(arg.startswith(os.environ["HYPHA_TEST_FAIL_FLAG"] + "
         ping = call({"action": "ping", "target": "100.64.0.5"})
         assert ping["ok"] and ping["ping"]["summary"]["loss_percent"] == 100, ping
         assert call({"action": "update"})["output"] == "当前已是最新版本"
+        failed_update = call({"action": "update"}, "update")
+        assert not failed_update["ok"] and "HTTP 503" in failed_update["error"], failed_update
         assert not call({"action": "stop"})["ok"]
     for fields in [{"action": "save", "EXIT_NODE": "-relay"}, {"action": "invite", "name": "-node"},
                    {"action": "join", "token": "hypha1_fake", "confirm_switch": "1", "node_name": "-node"}]:
@@ -201,6 +225,7 @@ if __name__ == "__main__":
     if not php and require_php:
         parser.error("PHP CLI is required. Install php-cli or set HYPHA_TEST_PHP to its executable.")
     with tempfile.TemporaryDirectory(prefix="hypha-unraid-") as directory:
+        test_package_permissions(Path(directory))
         test_arguments(Path(directory))
         if php:
             test_actions(Path(directory), php)
