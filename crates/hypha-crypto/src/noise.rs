@@ -1,4 +1,6 @@
+use hypha_protocol::recover_lock;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,7 @@ pub const NOISE_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const MAX_PENDING_PACKETS: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_NOISE_PACKET: usize = 65535;
+pub const NOISE_DATA_OVERHEAD: usize = NONCE_PREFIX_LEN + 16;
 const NONCE_PREFIX_LEN: usize = 8;
 
 /// WireGuard-inspired session lifecycle constants for forward secrecy and self-healing.
@@ -66,11 +69,68 @@ impl ReplayWindow {
 struct EstablishedSlot {
     session_id: u32,
     transport: StatelessTransportState,
-    tx_nonce: u64,
-    replay: ReplayWindow,
+    tx_nonce: AtomicU64,
+    replay: Mutex<ReplayWindow>,
     established_at: Instant,
-    last_tx: Instant,
-    last_rx: Instant,
+    last_tx: AtomicU64,
+    last_rx: AtomicU64,
+}
+
+impl EstablishedSlot {
+    fn millis_since_established(&self) -> u64 {
+        self.established_at.elapsed().as_millis() as u64
+    }
+
+    fn record_activity(&self, last: &AtomicU64) {
+        let now = self.millis_since_established();
+        if last.load(Relaxed) < now {
+            last.fetch_max(now, Relaxed);
+        }
+    }
+
+    fn idle_for(&self, last: &AtomicU64) -> Duration {
+        Duration::from_millis(
+            self.millis_since_established()
+                .saturating_sub(last.load(Relaxed)),
+        )
+    }
+
+    fn encrypt_into(&self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
+        if plaintext.len() > MAX_NOISE_PACKET - 16
+            || out.len() < plaintext.len() + NOISE_DATA_OVERHEAD
+        {
+            return Err(CryptoError::InvalidBufferLength);
+        }
+        let mut nonce = self.tx_nonce.load(Relaxed);
+        loop {
+            let next = nonce.checked_add(1).ok_or(CryptoError::NonceExhausted)?;
+            match self
+                .tx_nonce
+                .compare_exchange_weak(nonce, next, Relaxed, Relaxed)
+            {
+                Ok(_) => break,
+                Err(current) => nonce = current,
+            }
+        }
+        out[..NONCE_PREFIX_LEN].copy_from_slice(&nonce.to_be_bytes());
+        let written = self
+            .transport
+            .write_message(nonce, plaintext, &mut out[NONCE_PREFIX_LEN..])
+            .map_err(|e| CryptoError::Noise(format!("{e:?}")))?;
+        self.record_activity(&self.last_tx);
+        Ok(NONCE_PREFIX_LEN + written)
+    }
+
+    fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut out = vec![
+            0;
+            (plaintext.len() + NOISE_DATA_OVERHEAD)
+                .min(MAX_NOISE_PACKET + NONCE_PREFIX_LEN)
+        ];
+        let written = self.encrypt_into(plaintext, &mut out)?;
+        out.truncate(written);
+        Ok(out)
+    }
 }
 
 struct HandshakingSlot {
@@ -84,8 +144,8 @@ struct HandshakingSlot {
 /// - `previous` grace slot (accepts in-flight UDP packets from the prior session for 30s after rekey)
 /// - Independent per-peer locking so traffic to different peers never contends!
 struct PeerSession {
-    active: Option<EstablishedSlot>,
-    previous: Option<EstablishedSlot>,
+    active: Option<Arc<EstablishedSlot>>,
+    previous: Option<Arc<EstablishedSlot>>,
     handshaking: Option<HandshakingSlot>,
     pending_packets: VecDeque<Vec<u8>>,
     last_keepalive_at: Option<Instant>,
@@ -108,19 +168,18 @@ impl PeerSession {
         if let Some(old) = self.active.take() {
             self.previous = Some(old);
         }
-        self.active = Some(slot);
+        self.active = Some(Arc::new(slot));
         self.handshaking = None;
         self.last_rekey_attempt = None;
     }
 
     fn flush_pending(&mut self) -> Result<Vec<(u32, Vec<u8>)>, CryptoError> {
         let mut out = Vec::with_capacity(self.pending_packets.len());
-        let Some(active) = self.active.as_mut() else {
+        let Some(active) = self.active.as_ref() else {
             return Ok(out);
         };
         while let Some(pkt) = self.pending_packets.pop_front() {
-            let ct = encrypt_stateless(&active.transport, &mut active.tx_nonce, &pkt)?;
-            active.last_tx = Instant::now();
+            let ct = active.encrypt(&pkt)?;
             out.push((active.session_id, ct));
         }
         Ok(out)
@@ -131,6 +190,18 @@ pub enum EncryptOutcome {
     Encrypted {
         session_id: u32,
         ciphertext: Vec<u8>,
+    },
+    NeedHandshake {
+        session_id: u32,
+        init_payload: Vec<u8>,
+    },
+    Queued,
+}
+
+pub enum EncryptIntoOutcome {
+    Encrypted {
+        session_id: u32,
+        len: usize,
     },
     NeedHandshake {
         session_id: u32,
@@ -161,8 +232,7 @@ impl Default for NoiseLifecycleConfig {
 }
 
 /// Thread-safe, per-peer sharded Noise IK session manager.
-/// All hot-path operations (`encrypt_or_queue`, `decrypt`, `handle_handshake_*`) take `&self`
-/// and lock ONLY the individual target peer's `Mutex<PeerSession>`, eliminating cross-peer lock contention!
+/// Steady-state TX and RX clone the selected slot before running AEAD.
 pub struct SessionManager {
     local_id: NodeId,
     local_x25519_secret: [u8; 32],
@@ -193,24 +263,24 @@ impl SessionManager {
     }
 
     fn get_or_create_peer(&self, peer_id: NodeId) -> Arc<Mutex<PeerSession>> {
-        if let Some(slot) = self.sessions.read().unwrap().get(&peer_id).cloned() {
+        if let Some(slot) = recover_lock(self.sessions.read()).get(&peer_id).cloned() {
             return slot;
         }
-        let mut map = self.sessions.write().unwrap();
+        let mut map = recover_lock(self.sessions.write());
         map.entry(peer_id)
             .or_insert_with(|| Arc::new(Mutex::new(PeerSession::new())))
             .clone()
     }
 
     fn get_peer(&self, peer_id: NodeId) -> Option<Arc<Mutex<PeerSession>>> {
-        self.sessions.read().unwrap().get(&peer_id).cloned()
+        recover_lock(self.sessions.read()).get(&peer_id).cloned()
     }
 
     pub fn is_established(&self, peer_id: NodeId) -> bool {
         let Some(slot) = self.get_peer(peer_id) else {
             return false;
         };
-        let guard = slot.lock().unwrap();
+        let guard = recover_lock(slot.lock());
         guard
             .active
             .as_ref()
@@ -219,13 +289,12 @@ impl SessionManager {
     }
 
     pub fn reset_session(&self, peer_id: NodeId) {
-        self.sessions.write().unwrap().remove(&peer_id);
+        recover_lock(self.sessions.write()).remove(&peer_id);
     }
 
     pub fn retain_pending_packets(&self, peer_id: NodeId, mut keep: impl FnMut(&[u8]) -> bool) {
         if let Some(peer) = self.get_peer(peer_id) {
-            peer.lock()
-                .unwrap()
+            recover_lock(peer.lock())
                 .pending_packets
                 .retain(|packet| keep(packet));
         }
@@ -238,7 +307,7 @@ impl SessionManager {
         let Some(slot) = self.get_peer(peer_id) else {
             return false;
         };
-        let mut peer = slot.lock().unwrap();
+        let mut peer = recover_lock(slot.lock());
         let mut cleared = false;
         if let Some(ref active) = peer.active {
             if active.session_id == unknown_session_id || unknown_session_id == 0 {
@@ -263,7 +332,7 @@ impl SessionManager {
         peer_x25519_pub: &[u8; 32],
     ) -> Result<(u32, Vec<u8>), CryptoError> {
         let peer = self.get_or_create_peer(peer_id);
-        let mut peer = peer.lock().unwrap();
+        let mut peer = recover_lock(peer.lock());
         self.start_handshake(&mut peer, peer_x25519_pub)
     }
 
@@ -274,7 +343,7 @@ impl SessionManager {
         peer_x25519_pub: &[u8; 32],
     ) -> Result<Option<(u32, Vec<u8>)>, CryptoError> {
         let peer = self.get_or_create_peer(peer_id);
-        let mut peer = peer.lock().unwrap();
+        let mut peer = recover_lock(peer.lock());
         if peer
             .handshaking
             .as_ref()
@@ -357,7 +426,7 @@ impl SessionManager {
             .map_err(|e| CryptoError::Noise(format!("{e:?}")))?;
 
         let peer_arc = self.get_or_create_peer(peer_id);
-        let mut peer = peer_arc.lock().unwrap();
+        let mut peer = recover_lock(peer_arc.lock());
         // Both peers select the lower node ID as initiator when their handshakes cross.
         if self.local_id < peer_id
             && peer
@@ -373,11 +442,11 @@ impl SessionManager {
         peer.install_established(EstablishedSlot {
             session_id,
             transport,
-            tx_nonce: 0,
-            replay: ReplayWindow::default(),
+            tx_nonce: AtomicU64::new(0),
+            replay: Mutex::default(),
             established_at: now,
-            last_tx: now,
-            last_rx: now,
+            last_tx: AtomicU64::new(0),
+            last_rx: AtomicU64::new(0),
         });
 
         let flushed = peer.flush_pending()?;
@@ -395,7 +464,7 @@ impl SessionManager {
         let peer_arc = self
             .get_peer(peer_id)
             .ok_or(CryptoError::NoSession(peer_id))?;
-        let mut peer = peer_arc.lock().unwrap();
+        let mut peer = recover_lock(peer_arc.lock());
 
         let Some(hs_slot) = peer.handshaking.take() else {
             // Already established or no matching handshake in flight
@@ -430,11 +499,11 @@ impl SessionManager {
         peer.install_established(EstablishedSlot {
             session_id,
             transport,
-            tx_nonce: 0,
-            replay: ReplayWindow::default(),
+            tx_nonce: AtomicU64::new(0),
+            replay: Mutex::default(),
             established_at: now,
-            last_tx: now,
-            last_rx: now,
+            last_tx: AtomicU64::new(0),
+            last_rx: AtomicU64::new(0),
         });
 
         peer.flush_pending()
@@ -448,48 +517,82 @@ impl SessionManager {
         peer_x25519_pub: &[u8; 32],
         plaintext: &[u8],
     ) -> Result<EncryptOutcome, CryptoError> {
-        let peer_arc = self.get_or_create_peer(peer_id);
-        {
-            let mut peer = peer_arc.lock().unwrap();
-            // Evict hard-expired active session (> REJECT_AFTER_TIME)
-            if let Some(ref active) = peer.active {
-                if active.established_at.elapsed() >= self.lifecycle.reject_after_time {
-                    peer.active = None;
+        let mut ciphertext = vec![
+            0;
+            (plaintext.len() + NOISE_DATA_OVERHEAD)
+                .min(MAX_NOISE_PACKET + NONCE_PREFIX_LEN)
+        ];
+        Ok(
+            match self.encrypt_or_queue_into(
+                peer_id,
+                peer_x25519_pub,
+                plaintext,
+                &mut ciphertext,
+            )? {
+                EncryptIntoOutcome::Encrypted { session_id, len } => {
+                    ciphertext.truncate(len);
+                    EncryptOutcome::Encrypted {
+                        session_id,
+                        ciphertext,
+                    }
                 }
-            }
-            if let Some(ref mut active) = peer.active {
-                let ciphertext =
-                    encrypt_stateless(&active.transport, &mut active.tx_nonce, plaintext)?;
-                active.last_tx = Instant::now();
-                return Ok(EncryptOutcome::Encrypted {
+                EncryptIntoOutcome::NeedHandshake {
+                    session_id,
+                    init_payload,
+                } => EncryptOutcome::NeedHandshake {
+                    session_id,
+                    init_payload,
+                },
+                EncryptIntoOutcome::Queued => EncryptOutcome::Queued,
+            },
+        )
+    }
+
+    /// Writes established-session ciphertext into a caller-owned buffer.
+    pub fn encrypt_or_queue_into(
+        &self,
+        peer_id: NodeId,
+        peer_x25519_pub: &[u8; 32],
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<EncryptIntoOutcome, CryptoError> {
+        if plaintext.len() > MAX_NOISE_PACKET - 16
+            || out.len() < plaintext.len() + NOISE_DATA_OVERHEAD
+        {
+            return Err(CryptoError::InvalidBufferLength);
+        }
+        let peer_arc = self.get_or_create_peer(peer_id);
+        let mut peer = recover_lock(peer_arc.lock());
+        if let Some(active) = &peer.active {
+            if active.established_at.elapsed() < self.lifecycle.reject_after_time {
+                let active = Arc::clone(active);
+                drop(peer);
+                let len = active.encrypt_into(plaintext, out)?;
+                return Ok(EncryptIntoOutcome::Encrypted {
                     session_id: active.session_id,
-                    ciphertext,
+                    len,
                 });
             }
-            if let Some(ref hs) = peer.handshaking {
-                if hs.started_at.elapsed() < HANDSHAKE_TIMEOUT {
-                    if peer.pending_packets.len() >= MAX_PENDING_PACKETS {
-                        peer.pending_packets.pop_front();
-                    }
-                    peer.pending_packets.push_back(plaintext.to_vec());
-                    return Ok(EncryptOutcome::Queued);
-                }
-            }
+            peer.active = None;
         }
-
-        // Need a fresh handshake
-        let (session_id, init_payload) = self.initiate_handshake(peer_id, peer_x25519_pub)?;
+        let handshake = if peer
+            .handshaking
+            .as_ref()
+            .is_some_and(|hs| hs.started_at.elapsed() < HANDSHAKE_TIMEOUT)
         {
-            let mut peer = peer_arc.lock().unwrap();
-            if peer.pending_packets.len() >= MAX_PENDING_PACKETS {
-                peer.pending_packets.pop_front();
+            EncryptIntoOutcome::Queued
+        } else {
+            let (session_id, init_payload) = self.start_handshake(&mut peer, peer_x25519_pub)?;
+            EncryptIntoOutcome::NeedHandshake {
+                session_id,
+                init_payload,
             }
-            peer.pending_packets.push_back(plaintext.to_vec());
+        };
+        if peer.pending_packets.len() >= MAX_PENDING_PACKETS {
+            peer.pending_packets.pop_front();
         }
-        Ok(EncryptOutcome::NeedHandshake {
-            session_id,
-            init_payload,
-        })
+        peer.pending_packets.push_back(plaintext.to_vec());
+        Ok(handshake)
     }
 
     /// Encrypts an empty Noise Keepalive frame (`plaintext = &[]`) if an active session exists.
@@ -500,111 +603,108 @@ impl SessionManager {
         let Some(peer_arc) = self.get_peer(peer_id) else {
             return Ok(None);
         };
-        let mut peer = peer_arc.lock().unwrap();
-        let Some(ref mut active) = peer.active else {
+        let mut peer = recover_lock(peer_arc.lock());
+        let Some(active) = peer.active.clone() else {
             return Ok(None);
         };
         if active.established_at.elapsed() >= self.lifecycle.reject_after_time {
             return Ok(None);
         }
-        let ct = encrypt_stateless(&active.transport, &mut active.tx_nonce, &[])?;
-        let now = Instant::now();
-        active.last_tx = now;
-        let sid = active.session_id;
-        peer.last_keepalive_at = Some(now);
-        Ok(Some((sid, ct)))
+        peer.last_keepalive_at = Some(Instant::now());
+        drop(peer);
+        Ok(Some((active.session_id, active.encrypt(&[])?)))
     }
 
-    /// Decrypts a Noise `Data` packet from `peer_id`.
-    /// Checks `active` first, then falls back to `previous` (within grace window) for zero-drop rekeying!
     pub fn decrypt(
         &self,
         peer_id: NodeId,
         session_id: u32,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        if ciphertext.len() < NONCE_PREFIX_LEN + 16 {
+        let mut out = vec![0; ciphertext.len().saturating_sub(NOISE_DATA_OVERHEAD)];
+        let written = self.decrypt_into(peer_id, session_id, ciphertext, &mut out)?;
+        out.truncate(written);
+        Ok(out)
+    }
+
+    /// Accepts matching active and grace sessions. Authenticates before updating replay state.
+    pub fn decrypt_into(
+        &self,
+        peer_id: NodeId,
+        session_id: u32,
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        let Some((nonce, body)) = ciphertext.split_first_chunk::<NONCE_PREFIX_LEN>() else {
             return Err(CryptoError::PayloadTooShort);
+        };
+        if body.len() < 16 {
+            return Err(CryptoError::PayloadTooShort);
+        }
+        if out.len() < body.len() - 16 {
+            return Err(CryptoError::InvalidBufferLength);
         }
         let peer_arc = self
             .get_peer(peer_id)
             .ok_or(CryptoError::NoSession(peer_id))?;
-        let mut peer = peer_arc.lock().unwrap();
-
-        let slot = if peer
-            .active
-            .as_ref()
-            .map(|a| a.session_id == session_id)
-            .unwrap_or(false)
-        {
-            let active = peer.active.as_mut().unwrap();
-            if active.established_at.elapsed() >= self.lifecycle.reject_after_time {
-                peer.active = None;
-                return Err(CryptoError::NoSession(peer_id));
+        let peer = recover_lock(peer_arc.lock());
+        let slot = match (&peer.active, &peer.previous) {
+            (Some(active), _) if active.session_id == session_id => {
+                if active.established_at.elapsed() >= self.lifecycle.reject_after_time {
+                    return Err(CryptoError::NoSession(peer_id));
+                }
+                active.clone()
             }
-            active
-        } else if peer
-            .previous
-            .as_ref()
-            .map(|p| {
-                p.session_id == session_id
-                    && p.last_rx.elapsed() < self.lifecycle.previous_grace_time
-            })
-            .unwrap_or(false)
-        {
-            peer.previous.as_mut().unwrap()
-        } else if let Some(ref active) = peer.active {
-            return Err(CryptoError::SessionMismatch {
-                expected: active.session_id,
-                actual: session_id,
-            });
-        } else {
-            return Err(CryptoError::NoSession(peer_id));
+            (_, Some(previous))
+                if previous.session_id == session_id
+                    && previous.idle_for(&previous.last_rx)
+                        < self.lifecycle.previous_grace_time =>
+            {
+                previous.clone()
+            }
+            (Some(active), _) => {
+                return Err(CryptoError::SessionMismatch {
+                    expected: active.session_id,
+                    actual: session_id,
+                })
+            }
+            _ => return Err(CryptoError::NoSession(peer_id)),
         };
+        drop(peer);
 
-        let nonce = u64::from_be_bytes(ciphertext[..NONCE_PREFIX_LEN].try_into().unwrap());
-        let body = &ciphertext[NONCE_PREFIX_LEN..];
-
-        let mut out = vec![0u8; body.len()];
+        let nonce = u64::from_be_bytes(*nonce);
         let len = slot
             .transport
-            .read_message(nonce, body, &mut out)
+            .read_message(nonce, body, out)
             .map_err(|e| CryptoError::Noise(format!("{e:?}")))?;
-        out.truncate(len);
-
-        // Only update replay window AFTER AEAD authentication succeeds.
-        if !slot.replay.check_and_accept(nonce) {
+        if !recover_lock(slot.replay.lock()).check_and_accept(nonce) {
             return Err(CryptoError::ReplayDetected(nonce));
         }
-
-        slot.last_rx = Instant::now();
-        Ok(out)
+        slot.record_activity(&slot.last_rx);
+        Ok(len)
     }
 
     /// Returns peer IDs whose active Noise session should initiate a background zero-drop Rekey
     /// (age >= `rekey_after_time` or messages >= `rekey_after_messages`, rate-limited per handshake timeout).
     pub fn peers_needing_rekey(&self) -> Vec<NodeId> {
-        let snapshot: Vec<(NodeId, Arc<Mutex<PeerSession>>)> = self
-            .sessions
-            .read()
-            .unwrap()
+        let snapshot: Vec<(NodeId, Arc<Mutex<PeerSession>>)> = recover_lock(self.sessions.read())
             .iter()
             .map(|(&id, arc)| (id, arc.clone()))
             .collect();
         let mut need = Vec::new();
         for (peer_id, arc) in snapshot {
-            let peer = arc.lock().unwrap();
+            let peer = recover_lock(arc.lock());
             let Some(ref active) = peer.active else {
                 continue;
             };
             // Only rekey sessions that have seen traffic recently (avoid rekeying dead peers forever)
-            let recently_used = active.last_tx.elapsed() < self.lifecycle.reject_after_time
-                || active.last_rx.elapsed() < self.lifecycle.reject_after_time;
+            let recently_used = active.idle_for(&active.last_tx) < self.lifecycle.reject_after_time
+                || active.idle_for(&active.last_rx) < self.lifecycle.reject_after_time;
             if !recently_used {
                 continue;
             }
             let due = active.established_at.elapsed() >= self.lifecycle.rekey_after_time
-                || active.tx_nonce >= self.lifecycle.rekey_after_messages;
+                || active.tx_nonce.load(Relaxed) >= self.lifecycle.rekey_after_messages;
             if !due {
                 continue;
             }
@@ -622,23 +722,20 @@ impl SessionManager {
     /// Returns peer IDs with established sessions that have been idle for `keepalive_after_idle`
     /// and should send an encrypted empty keepalive frame to keep NAT pinholes & liveness fresh.
     pub fn peers_needing_keepalive(&self) -> Vec<NodeId> {
-        let snapshot: Vec<(NodeId, Arc<Mutex<PeerSession>>)> = self
-            .sessions
-            .read()
-            .unwrap()
+        let snapshot: Vec<(NodeId, Arc<Mutex<PeerSession>>)> = recover_lock(self.sessions.read())
             .iter()
             .map(|(&id, arc)| (id, arc.clone()))
             .collect();
         let mut need = Vec::new();
         for (peer_id, arc) in snapshot {
-            let peer = arc.lock().unwrap();
+            let peer = recover_lock(arc.lock());
             let Some(ref active) = peer.active else {
                 continue;
             };
             if active.established_at.elapsed() >= self.lifecycle.reject_after_time {
                 continue;
             }
-            let idle_tx = active.last_tx.elapsed() >= self.lifecycle.keepalive_after_idle;
+            let idle_tx = active.idle_for(&active.last_tx) >= self.lifecycle.keepalive_after_idle;
             let keepalive_ready = peer
                 .last_keepalive_at
                 .map(|t| t.elapsed() >= self.lifecycle.keepalive_after_idle)
@@ -652,18 +749,12 @@ impl SessionManager {
 
     /// Cleans up expired `previous` grace slots and sessions past `reject_after_time`.
     pub fn prune_expired_sessions(&self) {
-        let snapshot: Vec<(NodeId, Arc<Mutex<PeerSession>>)> = self
-            .sessions
-            .read()
-            .unwrap()
-            .iter()
-            .map(|(&id, arc)| (id, arc.clone()))
-            .collect();
-        let mut to_remove = Vec::new();
-        for (peer_id, arc) in snapshot {
-            let mut peer = arc.lock().unwrap();
+        // Serialize directory removal with peer creation. Existing callers may still own
+        // a slot, so retain it until the directory holds the only peer reference.
+        recover_lock(self.sessions.write()).retain(|_, arc| {
+            let mut peer = recover_lock(arc.lock());
             if let Some(ref prev) = peer.previous {
-                if prev.last_rx.elapsed() >= self.lifecycle.previous_grace_time {
+                if prev.idle_for(&prev.last_rx) >= self.lifecycle.previous_grace_time {
                     peer.previous = None;
                 }
             }
@@ -678,41 +769,50 @@ impl SessionManager {
                     peer.pending_packets.clear();
                 }
             }
-            if peer.active.is_none() && peer.previous.is_none() && peer.handshaking.is_none() {
-                to_remove.push(peer_id);
-            }
-        }
-        if !to_remove.is_empty() {
-            let mut map = self.sessions.write().unwrap();
-            for id in to_remove {
-                map.remove(&id);
-            }
-        }
+            peer.active.is_some()
+                || peer.previous.is_some()
+                || peer.handshaking.is_some()
+                || Arc::strong_count(arc) > 1
+        });
     }
-}
-
-fn encrypt_stateless(
-    transport: &StatelessTransportState,
-    tx_nonce: &mut u64,
-    plaintext: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
-    let nonce = *tx_nonce;
-    *tx_nonce = tx_nonce.wrapping_add(1);
-
-    let max_len = (plaintext.len() + 64).min(MAX_NOISE_PACKET);
-    let mut out = vec![0u8; NONCE_PREFIX_LEN + max_len];
-    out[..NONCE_PREFIX_LEN].copy_from_slice(&nonce.to_be_bytes());
-    let written = transport
-        .write_message(nonce, plaintext, &mut out[NONCE_PREFIX_LEN..])
-        .map_err(|e| CryptoError::Noise(format!("{e:?}")))?;
-    out.truncate(NONCE_PREFIX_LEN + written);
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pki::generate_x25519_keypair;
+
+    #[test]
+    fn caller_buffers_preserve_limits_and_only_accept_authenticated_packets_once() {
+        let (a_secret, a_public) = generate_x25519_keypair();
+        let (b_secret, b_public) = generate_x25519_keypair();
+        let a = SessionManager::new(1, a_secret);
+        let b = SessionManager::new(2, b_secret);
+        let (sid, init) = a.initiate_handshake(2, &b_public).unwrap();
+        let (resp, _) = b.handle_handshake_init(1, &a_public, sid, &init).unwrap();
+        a.handle_handshake_resp(2, sid, &resp).unwrap();
+
+        assert!(matches!(
+            a.encrypt_or_queue_into(2, &b_public, b"abc", &mut [0; 26]),
+            Err(CryptoError::InvalidBufferLength)
+        ));
+        let mut wire = [0; 27];
+        assert!(
+            matches!(a.encrypt_or_queue_into(2, &b_public, b"abc", &mut wire),
+            Ok(EncryptIntoOutcome::Encrypted { session_id, len: 27 }) if session_id == sid)
+        );
+        assert_eq!(wire[..8], [0; 8]);
+        let mut tampered = wire;
+        tampered[8] ^= 1;
+        let mut plain = [0; 3];
+        assert!(b.decrypt_into(1, sid, &tampered, &mut plain).is_err());
+        assert_eq!(b.decrypt_into(1, sid, &wire, &mut plain).unwrap(), 3);
+        assert_eq!(&plain, b"abc");
+        assert!(matches!(
+            b.decrypt_into(1, sid, &wire, &mut plain),
+            Err(CryptoError::ReplayDetected(0))
+        ));
+    }
 
     #[test]
     fn noise_ik_handshake_and_out_of_order_udp() {

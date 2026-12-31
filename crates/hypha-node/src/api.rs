@@ -1,9 +1,12 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hypha_protocol::RevocationList;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -65,12 +68,21 @@ struct ApiAclReq {
 pub struct ApiServer {
     listener: TcpListener,
     handle: HyphaNodeHandle,
+    token_digest: Option<[u8; 32]>,
 }
 
 impl ApiServer {
     pub async fn bind(listen_addr: SocketAddr, handle: HyphaNodeHandle) -> Result<Self> {
         let listener = TcpListener::bind(listen_addr).await?;
-        Ok(Self { listener, handle })
+        let token_digest = handle
+            .api_token()
+            .await?
+            .map(|token| Sha256::digest(token.as_bytes()).into());
+        Ok(Self {
+            listener,
+            handle,
+            token_digest,
+        })
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -87,12 +99,13 @@ impl ApiServer {
                     }
                 }
                 _ = clients.join_next(), if !clients.is_empty() => {},
-                res = self.listener.accept() => {
+                res = self.listener.accept(), if clients.len() < 64 => {
                     let Ok((stream, peer_addr)) = res else { continue };
                     let local_port = self.listener.local_addr().map(|a| a.port()).unwrap_or(8081);
                     let h = self.handle.clone();
+                    let token_digest = self.token_digest;
                     clients.spawn(async move {
-                        let _ = handle_api_connection(stream, peer_addr, local_port, h).await;
+                        let _ = handle_api_connection(stream, peer_addr, local_port, h, token_digest).await;
                     });
                 }
             }
@@ -100,36 +113,139 @@ impl ApiServer {
     }
 }
 
+const MAX_HEADER: usize = 16 * 1024;
+const MAX_BODY: usize = 64 * 1024;
+const BAD_REQUEST: &str = "400 Bad Request";
+
+struct RequestHead {
+    method: String,
+    target: String,
+    authorization: Option<String>,
+    body_len: usize,
+    buffered_body: Vec<u8>,
+}
+
+async fn read_request_head(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<Option<RequestHead>, &'static str> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0; 4096];
+    let end = loop {
+        let start = buffer.len().saturating_sub(3);
+        let n = stream.read(&mut chunk).await.map_err(|_| BAD_REQUEST)?;
+        if n == 0 {
+            return if buffer.is_empty() {
+                Ok(None)
+            } else {
+                Err(BAD_REQUEST)
+            };
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+        if let Some(offset) = buffer[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break start + offset;
+        }
+        if buffer.len() >= MAX_HEADER {
+            return Err("431 Request Header Fields Too Large");
+        }
+    };
+    if end + 4 > MAX_HEADER {
+        return Err("431 Request Header Fields Too Large");
+    }
+    let mut lines = std::str::from_utf8(&buffer[..end])
+        .map_err(|_| BAD_REQUEST)?
+        .split("\r\n");
+    let mut request_line = lines.next().ok_or(BAD_REQUEST)?.split(' ');
+    let method = request_line
+        .next()
+        .filter(|s| is_http_token(s))
+        .ok_or(BAD_REQUEST)?;
+    let target = request_line
+        .next()
+        .filter(|s| s.starts_with('/') && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or(BAD_REQUEST)?;
+    if !matches!(request_line.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+        || request_line.next().is_some()
+    {
+        return Err(BAD_REQUEST);
+    }
+    let mut body_len = None;
+    let mut authorization = None;
+    for line in lines {
+        let (name, value) = line
+            .split_once(':')
+            .filter(|(name, value)| {
+                is_http_token(name)
+                    && value
+                        .bytes()
+                        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+            })
+            .ok_or(BAD_REQUEST)?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(BAD_REQUEST);
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if body_len.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(BAD_REQUEST);
+            }
+            let length: usize = value.parse().map_err(|_| "413 Content Too Large")?;
+            if length > MAX_BODY {
+                return Err("413 Content Too Large");
+            }
+            body_len = Some(length);
+        }
+        if name.eq_ignore_ascii_case("authorization")
+            && authorization.replace(value.to_owned()).is_some()
+        {
+            return Err(BAD_REQUEST);
+        }
+    }
+    let body_len = body_len.unwrap_or(0);
+    let buffered_body = &buffer[end + 4..];
+    if buffered_body.len() > body_len {
+        return Err(BAD_REQUEST);
+    }
+    Ok(Some(RequestHead {
+        method: method.into(),
+        target: target.into(),
+        authorization,
+        body_len,
+        buffered_body: buffered_body.to_vec(),
+    }))
+}
+
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_|~".contains(&b) || b == 96)
+}
+
 async fn handle_api_connection(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     local_port: u16,
     handle: HyphaNodeHandle,
+    token_digest: Option<[u8; 32]>,
 ) -> Result<()> {
-    let mut buf = vec![0u8; 16384];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(0);
-    if n == 0 {
-        return Ok(());
-    }
-
-    let req_bytes = &buf[..n];
-    let header_end = req_bytes
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .unwrap_or(n);
-    let header_str = String::from_utf8_lossy(&req_bytes[..header_end]);
-    let mut lines = header_str.lines();
-    let Some(request_line) = lines.next() else {
-        return Ok(());
-    };
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_path = parts.next().unwrap_or("/");
+    let request =
+        match tokio::time::timeout(Duration::from_secs(5), read_request_head(&mut stream)).await {
+            Ok(Ok(Some(request))) => request,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(status)) => {
+                return write_response(&mut stream, status, "text/plain", &[])
+                    .await
+                    .map_err(Into::into)
+            }
+            Err(_) => {
+                return write_response(&mut stream, "408 Request Timeout", "text/plain", &[])
+                    .await
+                    .map_err(Into::into)
+            }
+        };
+    let method = request.method.as_str();
+    let raw_path = request.target.as_str();
     let (path, query) = match raw_path.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (raw_path, None),
@@ -150,28 +266,16 @@ async fn handle_api_connection(
         return Ok(());
     }
 
-    let mut content_length: usize = 0;
-    let mut auth_header: Option<String> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            } else if k.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(v.trim().to_string());
-            }
-        }
-    }
-
     if path != "/health" {
-        if let Some(expected_token) = handle.api_token().await {
-            let provided = auth_header
+        if let Some(expected_digest) = token_digest {
+            let provided = request
+                .authorization
                 .as_deref()
-                .and_then(|h| {
-                    h.strip_prefix("Bearer ")
-                        .or_else(|| h.strip_prefix("bearer "))
-                })
-                .unwrap_or("");
-            if provided != expected_token {
+                .and_then(|header| header.split_once(' '))
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+                .map_or("", |(_, token)| token);
+            let provided_digest: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
+            if !bool::from(provided_digest.ct_eq(&expected_digest)) {
                 write_response(
                     &mut stream,
                     "401 Unauthorized",
@@ -194,13 +298,25 @@ async fn handle_api_connection(
         }
     }
 
-    let mut body = req_bytes[header_end..].to_vec();
-    while body.len() < content_length && body.len() < 65536 {
-        let mut tmp = [0u8; 4096];
-        match tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut tmp)).await {
-            Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(m)) => body.extend_from_slice(&tmp[..m]),
-            Ok(Err(_)) => break,
+    let mut body = request.buffered_body;
+    let read_from = body.len();
+    body.resize(request.body_len, 0);
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.read_exact(&mut body[read_from..]),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => {
+            return write_response(&mut stream, "400 Bad Request", "text/plain", &[])
+                .await
+                .map_err(Into::into)
+        }
+        Err(_) => {
+            return write_response(&mut stream, "408 Request Timeout", "text/plain", &[])
+                .await
+                .map_err(Into::into)
         }
     }
 
@@ -529,4 +645,42 @@ async fn write_response(
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn request_head_handles_fragmentation_and_rejects_ambiguous_framing() {
+        let (mut sender, mut reader) = tokio::io::duplex(128);
+        let writer = tokio::spawn(async move {
+            sender
+                .write_all(b"POST /api/ping HTTP/1.1\r\nContent-Length: 2\r\n\r")
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            sender.write_all(b"\n{}").await.unwrap();
+        });
+        let request = read_request_head(&mut reader).await.unwrap().unwrap();
+        assert_eq!(request.body_len, 2);
+        assert_eq!(request.target, "/api/ping");
+        writer.await.unwrap();
+        for input in [
+            &b"POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"[..],
+            &b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\n{}"[..],
+            &b"POST / HTTP/1.1\r\nAuthorization: Bearer one\r\nAuthorization: Bearer two\r\n\r\n"[..],
+        ] {
+            assert_eq!(
+                read_request_head(&mut &input[..]).await.err(),
+                Some(BAD_REQUEST)
+            );
+        }
+        let input = b"POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n";
+        assert_eq!(
+            read_request_head(&mut &input[..]).await.err(),
+            Some("413 Content Too Large")
+        );
+    }
 }

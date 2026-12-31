@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use hypha_config::{
     default_stun_servers, encode_cert_b64, normalize_dns_domain, now_unix_secs,
     BootstrapPeerConfig, NodeConfig, DEFAULT_DNS_DOMAIN, DEFAULT_MTU,
@@ -27,7 +27,7 @@ pub async fn join_network(
     override_name: Option<String>,
     tcp_fallback: Vec<SocketAddr>,
 ) -> Result<NodeConfig> {
-    verify_invite_token(token, now_unix_secs())?;
+    verify_join_invite(token)?;
     let mut endpoints = tcp_fallback;
     endpoints.extend(token.tcp_bootstrap_addrs.iter().copied());
     endpoints.sort_unstable();
@@ -54,7 +54,7 @@ pub async fn perform_join(
     transport: Arc<dyn Transport>,
     override_name: Option<String>,
 ) -> Result<NodeConfig> {
-    verify_invite_token(token, now_unix_secs())?;
+    verify_join_invite(token)?;
     perform_join_to(
         token,
         listen_addr,
@@ -64,6 +64,17 @@ pub async fn perform_join(
         None,
     )
     .await
+}
+
+fn verify_join_invite(token: &InviteToken) -> Result<()> {
+    let now = now_unix_secs();
+    verify_invite_token(token, now).with_context(|| {
+        if token.expires_at != 0 && token.expires_at < now {
+            "invite expired; ask the network administrator for a new invitation"
+        } else {
+            "invite validation failed; ask the network administrator to verify the invitation"
+        }
+    })
 }
 
 async fn perform_join_to(
@@ -181,7 +192,7 @@ async fn perform_join_to(
     }
 
     let (resp, settings, from) = joined_resp
-        .ok_or_else(|| anyhow!("join timed out: check that the inviter is running and reachable over one of the invite's endpoints"))?;
+        .ok_or_else(|| anyhow!("join timed out without a reply: confirm the inviter is online and the invite endpoints are reachable, allow UDP through the firewall or use --tcp-fallback. If the inviter restarted, request a fresh invitation"))?;
     if let Some(err) = resp.error {
         return Err(anyhow!("inviter rejected join request: {err}"));
     }
@@ -222,6 +233,7 @@ async fn perform_join_to(
     }
 
     Ok(NodeConfig {
+        schema_version: hypha_config::CURRENT_SCHEMA_VERSION,
         network_name: resp.network_name,
         cidr: resp.cidr,
         dns_domain: match settings {

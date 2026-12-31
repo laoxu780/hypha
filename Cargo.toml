@@ -20,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.3.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -57,3 +57,7 @@ getifaddrs = "0.6"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

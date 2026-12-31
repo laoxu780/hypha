@@ -52,6 +52,7 @@ $folder | Add-Member ScriptMethod GetTask {
 $folder | Add-Member ScriptMethod RegisterTaskDefinition {
     param($name, $task, $flags, $user, $password, $logon, $sddl)
     Assert ($flags -eq $(if ($null -eq $script:Current) { 34 } else { 36 })) 'wrong creation/update flags'
+    Assert ($task.Settings.RestartCount -eq 999 -and $task.Settings.RestartInterval -ceq 'PT1M') 'daemon restart policy is missing or invalid'
     if ($script:Failure -eq 'before') { throw 'failed before registration' }
     $running = if ($null -ne $script:Current) { $script:Current.Running }
     $script:Current = Make-Task $task.RegistrationInfo.Description $task.Actions.First.Path $task.Actions.First.Arguments 'candidate XML' 'candidate SDDL' $running
@@ -84,7 +85,7 @@ $scheduler | Add-Member ScriptMethod NewTask {
         Actions = $actions; Triggers = $triggers
         RegistrationInfo = [pscustomobject]@{ Description = $null }
         Principal = [pscustomobject]@{ UserId = $null; LogonType = $null; RunLevel = $null }
-        Settings = [pscustomobject]@{ ExecutionTimeLimit = $null; DisallowStartIfOnBatteries = $null; StopIfGoingOnBatteries = $null }
+        Settings = [pscustomobject]@{ ExecutionTimeLimit = $null; RestartCount = $null; RestartInterval = $null; DisallowStartIfOnBatteries = $null; StopIfGoingOnBatteries = $null }
     }
 }
 

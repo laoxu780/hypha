@@ -1,3 +1,4 @@
+use hypha_config::same_path;
 use std::fs;
 #[cfg(unix)]
 use std::io;
@@ -25,122 +26,10 @@ use macos as platform;
 #[cfg(windows)]
 use windows as platform;
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+use macos::{managed_resolvers, reconcile_resolvers, restore_resolvers};
+#[cfg(any(target_os = "macos", windows))]
 pub use platform::configure_dns;
-
-#[cfg(target_os = "macos")]
-pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
-    let domain = hypha_config::normalize_dns_domain(&params.dns_domain)?;
-    reconcile_resolvers(
-        Path::new("/etc/resolver"),
-        params.dns_listen.map(|address| (domain.as_str(), address)),
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn reconcile_resolvers(dir: &std::path::Path, target: Option<(&str, SocketAddr)>) -> Result<()> {
-    if let Some((domain, address)) = target {
-        let contents = format!(
-            "{RESOLVER_MARKER}\nnameserver {}\nport {}\n",
-            address.ip(),
-            address.port()
-        );
-        write_resolver(dir, domain, contents.as_bytes())?;
-    }
-    for (domain, _) in managed_resolvers(dir)? {
-        if Some(domain.as_str()) != target.map(|(domain, _)| domain) {
-            fs::remove_file(dir.join(domain))?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-const RESOLVER_MARKER: &str = "# Managed by Hypha Mesh VPN";
-
-#[cfg(target_os = "macos")]
-fn is_managed_resolver(contents: &[u8]) -> bool {
-    contents.split(|byte| *byte == b'\n').next() == Some(RESOLVER_MARKER.as_bytes())
-}
-
-#[cfg(target_os = "macos")]
-fn managed_resolvers(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(error) => return Err(error.into()),
-    };
-    let mut managed = vec![];
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            let bytes = fs::read(entry.path())?;
-            if is_managed_resolver(&bytes) {
-                managed.push((
-                    entry
-                        .file_name()
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("invalid managed resolver name"))?,
-                    bytes,
-                ));
-            }
-        }
-    }
-    managed.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(managed)
-}
-
-#[cfg(target_os = "macos")]
-fn write_resolver(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    ensure!(
-        Path::new(name)
-            .file_name()
-            .is_some_and(|value| value == name),
-        "invalid resolver file name"
-    );
-    fs::create_dir_all(dir)?;
-    let destination = dir.join(name);
-    match fs::symlink_metadata(&destination) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_file() && is_managed_resolver(&fs::read(&destination)?),
-                "user resolver already exists at {}",
-                destination.display()
-            );
-            return write_definition(&destination, bytes, 0o644);
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
-    }
-    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-    temporary.write_all(bytes)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o644))?;
-    temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(&destination).with_context(|| {
-        format!(
-            "could not create managed resolver at {}",
-            destination.display()
-        )
-    })?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn restore_resolvers(dir: &Path, snapshot: &[(String, Vec<u8>)]) -> Result<()> {
-    for (name, contents) in snapshot {
-        write_resolver(dir, name, contents)?;
-    }
-    for (name, _) in managed_resolvers(dir)? {
-        if !snapshot.iter().any(|(old, _)| *old == name) {
-            fs::remove_file(dir.join(name))?;
-        }
-    }
-    Ok(())
-}
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct DnsSnapshot {
@@ -227,6 +116,7 @@ fn build_daemon_args(p: &ServiceInstallParams) -> Vec<String> {
         p.config_path.display().to_string(),
         "--socket".into(),
         p.socket_path.display().to_string(),
+        "--profiles".into(),
     ];
     if let Some(api) = p.api_listen {
         args.push("--api-listen".into());
@@ -290,13 +180,6 @@ impl Registration {
         }
         Ok(())
     }
-}
-
-fn same_path(left: &Path, right: &Path) -> bool {
-    left == right
-        || matches!((left.canonicalize(), right.canonicalize()), (Ok(a), Ok(b)) if a == b)
-        || matches!((left.parent(), right.parent()), (Some(a), Some(b)) if left.file_name() == right.file_name()
-            && matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b))
 }
 
 fn argument<'a>(command: &'a [String], flag: &str) -> Option<&'a str> {
@@ -899,6 +782,8 @@ impl SystemService {
                     "system service removal could not be verified"
                 );
                 clear_dns()?;
+                #[cfg(any(target_os = "macos", windows))]
+                platform::clear_profile_dns()?;
                 Ok(())
             })();
             if let Err(error) = removal {

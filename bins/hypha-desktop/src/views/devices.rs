@@ -107,7 +107,7 @@ impl MainWindow {
                 true,
                 can_invite,
                 cx.listener(|view, _, _, cx| {
-                    view.invite_token = None;
+                    view.invitation.invite_token = None;
                     view.app.update(cx, |app, cx| {
                         app.invite = true;
                         cx.notify();
@@ -179,12 +179,12 @@ impl MainWindow {
             .iter()
             .filter(|node| DeviceFilter::Outdated.matches(node, "", latest.as_ref()))
             .count();
-        let query = self.search.read(cx).value().trim().to_lowercase();
+        let query = self.devices.search.read(cx).value().trim().to_lowercase();
         let mut rows: Vec<_> = peers
             .iter()
-            .filter(|node| self.filter.matches(node, &query, latest.as_ref()))
+            .filter(|node| self.devices.filter.matches(node, &query, latest.as_ref()))
             .collect();
-        match self.sort {
+        match self.devices.sort {
             DeviceSort::Status => {
                 rows.sort_by_key(|node| (!node.online, !node.direct, node.name.as_str()))
             }
@@ -202,7 +202,7 @@ impl MainWindow {
             (DeviceSort::Latency, "按延迟排序"),
             (DeviceSort::Name, "按名称排序"),
         ];
-        let sort = self.sort;
+        let sort = self.devices.sort;
         let view = cx.entity();
         let sort_menu = Button::new("device-sort")
             .small()
@@ -221,7 +221,7 @@ impl MainWindow {
                             .checked(sort == sort_option)
                             .on_click(move |_, _, cx| {
                                 view.update(cx, |view, cx| {
-                                    view.sort = sort_option;
+                                    view.devices.sort = sort_option;
                                     cx.notify();
                                 })
                             }),
@@ -356,7 +356,7 @@ impl MainWindow {
                                             palette,
                                         ))
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.filter = DeviceFilter::Outdated;
+                                            view.devices.filter = DeviceFilter::Outdated;
                                             cx.notify();
                                         }))
                                 })),
@@ -411,10 +411,10 @@ impl MainWindow {
                                             .count()
                                     ),
                                     palette,
-                                    selection(self.filter == filter),
+                                    selection(self.devices.filter == filter),
                                     true,
                                     cx.listener(move |view, _, _, cx| {
-                                        view.filter = filter;
+                                        view.devices.filter = filter;
                                         cx.notify();
                                     }),
                                 )
@@ -428,7 +428,7 @@ impl MainWindow {
                         .items_center()
                         .gap_2()
                         .child(sort_menu)
-                        .child(div().w(px(156.)).child(Input::new(&self.search))),
+                        .child(div().w(px(156.)).child(Input::new(&self.devices.search))),
                 ),
         );
         if rows.is_empty() {
@@ -440,7 +440,7 @@ impl MainWindow {
             card(palette).gap_0().p_0(),
             |list, (index, peer)| {
                 let id = peer.id as usize;
-                let expanded = self.expanded == Some(peer.id);
+                let expanded = self.devices.expanded == Some(peer.id);
                 let app = self.app.clone();
                 let ip = peer.virtual_ip.to_string();
                 let target = ip.clone();
@@ -473,7 +473,7 @@ impl MainWindow {
                     .cursor_pointer()
                     .hover(move |row| row.bg(palette.subtle))
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.expanded = if expanded { None } else { Some(id as u32) };
+                        view.devices.expanded = if expanded { None } else { Some(id as u32) };
                         cx.notify();
                     }))
                     .child(dot(color))
@@ -685,7 +685,7 @@ impl MainWindow {
     }
 
     pub fn ping_card(&self, palette: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let results = self.ping.clone()?;
+        let results = self.devices.ping.clone()?;
         Some(
             card(palette)
                 .child(
@@ -700,7 +700,7 @@ impl MainWindow {
                             false,
                             true,
                             cx.listener(|view, _, _, cx| {
-                                view.ping = None;
+                                view.devices.ping = None;
                                 cx.notify();
                             }),
                         )),

@@ -1,8 +1,10 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use arc_swap::ArcSwap;
+use hypha_protocol::recover_lock;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use hypha_crypto::SessionManager;
@@ -30,7 +32,7 @@ pub(crate) struct FastRouteEntry {
     pub(crate) direct: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FastSubnetRoute {
     pub(crate) network_u32: u32,
     pub(crate) mask: u32,
@@ -45,12 +47,9 @@ pub(crate) enum ExitRouting {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code)]
 pub(crate) struct PeerTrafficStats {
     pub(crate) rx_bytes: u64,
     pub(crate) tx_bytes: u64,
-    pub(crate) rx_packets: u64,
-    pub(crate) tx_packets: u64,
 }
 
 /// Lock-free per-peer atomic counters updated on every hot-path packet without taking a write lock!
@@ -58,8 +57,6 @@ pub(crate) struct PeerTrafficStats {
 pub(crate) struct AtomicPeerStats {
     pub(crate) rx_bytes: AtomicU64,
     pub(crate) tx_bytes: AtomicU64,
-    pub(crate) rx_packets: AtomicU64,
-    pub(crate) tx_packets: AtomicU64,
 }
 
 impl AtomicPeerStats {
@@ -67,8 +64,6 @@ impl AtomicPeerStats {
         PeerTrafficStats {
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
             tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
-            rx_packets: self.rx_packets.load(Ordering::Relaxed),
-            tx_packets: self.tx_packets.load(Ordering::Relaxed),
         }
     }
 }
@@ -77,7 +72,8 @@ impl AtomicPeerStats {
 pub(crate) struct AtomicTrafficCounters {
     pub(crate) total_rx_bytes: AtomicU64,
     pub(crate) total_tx_bytes: AtomicU64,
-    peers: StdRwLock<HashMap<NodeId, Arc<AtomicPeerStats>>>,
+    peers: ArcSwap<HashMap<NodeId, Arc<AtomicPeerStats>>>,
+    register_peer: StdMutex<()>,
 }
 
 impl AtomicTrafficCounters {
@@ -85,38 +81,50 @@ impl AtomicTrafficCounters {
         Self {
             total_rx_bytes: AtomicU64::new(0),
             total_tx_bytes: AtomicU64::new(0),
-            peers: StdRwLock::new(HashMap::new()),
+            peers: ArcSwap::default(),
+            register_peer: StdMutex::new(()),
         }
     }
 
-    fn peer_entry(&self, peer_id: NodeId) -> Arc<AtomicPeerStats> {
-        if let Some(st) = self.peers.read().unwrap().get(&peer_id).cloned() {
-            return st;
+    fn register_peer(&self, peer_id: NodeId) -> Arc<AtomicPeerStats> {
+        let _register = recover_lock(self.register_peer.lock());
+        let current = self.peers.load();
+        if let Some(stats) = current.get(&peer_id) {
+            return stats.clone();
         }
-        let mut map = self.peers.write().unwrap();
-        map.entry(peer_id)
-            .or_insert_with(|| Arc::new(AtomicPeerStats::default()))
-            .clone()
+        let stats = Arc::new(AtomicPeerStats::default());
+        let mut next = (**current).clone();
+        next.insert(peer_id, stats.clone());
+        self.peers.store(Arc::new(next));
+        stats
     }
 
     pub(crate) fn record_tx(&self, peer_id: NodeId, bytes: u64) {
         self.total_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
-        let st = self.peer_entry(peer_id);
-        st.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
-        st.tx_packets.fetch_add(1, Ordering::Relaxed);
+        if let Some(stats) = self.peers.load().get(&peer_id) {
+            stats.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.register_peer(peer_id)
+                .tx_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn record_rx(&self, peer_id: NodeId, bytes: u64) {
         self.total_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
-        let st = self.peer_entry(peer_id);
-        st.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
-        st.rx_packets.fetch_add(1, Ordering::Relaxed);
+        if let Some(stats) = self.peers.load().get(&peer_id) {
+            stats.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.register_peer(peer_id)
+                .rx_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn snapshot(&self) -> (u64, u64, HashMap<NodeId, PeerTrafficStats>) {
         let total_rx = self.total_rx_bytes.load(Ordering::Relaxed);
         let total_tx = self.total_tx_bytes.load(Ordering::Relaxed);
-        let map = self.peers.read().unwrap();
+        let map = self.peers.load();
         let peer_snap = map.iter().map(|(&id, st)| (id, st.snapshot())).collect();
         (total_rx, total_tx, peer_snap)
     }
@@ -124,14 +132,11 @@ impl AtomicTrafficCounters {
 
 pub use hypha_protocol::TrafficSample;
 
-/// Read-mostly hot-path data plane routing snapshot.
-/// Hot-path TUN egress, UDP ingress, and multi-hop forwarding acquire ONLY `data.read().await`,
-/// while Noise sessions (per-peer sharded), ACL/Conntrack, and traffic counters update without
-/// blocking other peers!
+/// Read-mostly routing state published atomically to packet handlers.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DataPlaneState {
     pub(crate) local_id: NodeId,
     pub(crate) local_ip: Ipv4Addr,
-    pub(crate) local_ed25519_secret: [u8; 32],
     pub(crate) paused: bool,
     pub(crate) tun_mtu: u16,
     pub(crate) ip_to_route: HashMap<Ipv4Addr, FastRouteEntry>,
@@ -149,16 +154,10 @@ pub(crate) struct DataPlaneState {
 }
 
 impl DataPlaneState {
-    pub(crate) fn new(
-        local_id: NodeId,
-        local_ip: Ipv4Addr,
-        local_ed25519_secret: [u8; 32],
-        tun_mtu: u16,
-    ) -> Self {
+    pub(crate) fn new(local_id: NodeId, local_ip: Ipv4Addr, tun_mtu: u16) -> Self {
         Self {
             local_id,
             local_ip,
-            local_ed25519_secret,
             paused: false,
             tun_mtu,
             ip_to_route: HashMap::new(),
@@ -298,34 +297,6 @@ impl DataPlaneState {
         self.exit_peers = routes.iter().map(|route| route.dst_id).collect();
         self.id_to_route = routes.iter().map(|route| (route.dst_id, *route)).collect();
     }
-
-    /// Updates a directly connected peer's hot-path `SocketAddr` in-place upon authenticated
-    /// Noise `Data` roaming (Wi-Fi <-> 5G or NAT port change) with zero packet drop.
-    pub(crate) fn roam_peer_endpoint(&mut self, peer_id: NodeId, new_addr: SocketAddr) -> bool {
-        let Some(entry) = self.id_to_route.get_mut(&peer_id) else {
-            return false;
-        };
-        if !entry.direct || entry.next_addr == new_addr {
-            return false;
-        }
-        entry.next_addr = new_addr;
-        for route in self.ip_to_route.values_mut() {
-            if route.dst_id == peer_id && route.direct {
-                route.next_addr = new_addr;
-            }
-        }
-        for sub in &mut self.subnet_routes {
-            if sub.route.dst_id == peer_id && sub.route.direct {
-                sub.route.next_addr = new_addr;
-            }
-        }
-        if let Some(exit) = self.exit_route.as_mut() {
-            if exit.dst_id == peer_id && exit.direct {
-                exit.next_addr = new_addr;
-            }
-        }
-        true
-    }
 }
 
 /// Cold-path control plane state: owns the MeshRouter, Gossip state, NAT hole-puncher,
@@ -364,8 +335,10 @@ pub(crate) struct ControlPlaneState {
     pub(crate) udp_missed_probes: HashMap<SocketAddr, u32>,
     /// Endpoints temporarily using TCP after missed UDP probes.
     pub(crate) automatic_tcp_fallback: HashSet<SocketAddr>,
-    /// Counts gossip ticks so Digest sync runs every tick and legacy full-chunk fallback runs periodically.
-    pub(crate) gossip_tick_counter: u64,
+    /// Direct endpoints that have spoken the digest protocol.
+    pub(crate) digest_peers: HashMap<NodeId, SocketAddr>,
+    /// Last full gossip sent to each legacy endpoint.
+    pub(crate) legacy_gossip: HashMap<NodeId, (SocketAddr, Instant)>,
     /// Latest UPnP / NAT-PMP mapped external endpoint (if discovered).
     pub(crate) upnp_external_addr: Option<SocketAddr>,
 }
@@ -379,16 +352,10 @@ impl ControlPlaneState {
 
     pub(crate) fn persist_settings(
         &self,
-        update: impl FnOnce(&mut NodeConfig),
+        update: impl FnOnce(&mut hypha_config::NodeRuntimeState, &NodeConfig) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if let Some(path) = &self.config_path {
-            let mut config = NodeConfig::load(path)?;
-            anyhow::ensure!(
-                config.cert_b64 == self.config.cert_b64,
-                "node configuration has changed; restart the daemon before updating settings"
-            );
-            update(&mut config);
-            config.save(path)?;
+            hypha_config::NodeRuntimeState::update(path, &self.config.cert_b64, update)?;
         }
         Ok(())
     }
@@ -420,7 +387,7 @@ impl ControlPlaneState {
 }
 
 /// Decoupled shared state handle separating:
-/// - `data` (read-mostly route snapshot, read-locked on every packet)
+/// - `data` (read-mostly route snapshot, atomically loaded)
 /// - `sessions` (per-peer sharded Noise IK session manager, zero cross-peer contention)
 /// - `acl` (decentralized CA-signed ACL & Stateful Conntrack engine)
 /// - `traffic` (lock-free atomic byte/packet counters)
@@ -429,7 +396,9 @@ impl ControlPlaneState {
 /// Invariant: never hold `control` and `data` write locks simultaneously.
 #[derive(Clone)]
 pub(crate) struct SharedNode {
-    pub(crate) data: Arc<RwLock<DataPlaneState>>,
+    pub(crate) data: Arc<ArcSwap<DataPlaneState>>,
+    pub(crate) data_writer: Arc<StdMutex<()>>,
+    pub(crate) roam: tokio::sync::mpsc::Sender<(NodeId, SocketAddr, SocketAddr)>,
     pub(crate) sessions: Arc<SessionManager>,
     pub(crate) acl: Arc<AclEngine>,
     pub(crate) traffic: Arc<AtomicTrafficCounters>,
@@ -438,10 +407,26 @@ pub(crate) struct SharedNode {
     pub(crate) route_publish: Arc<Mutex<()>>,
     pub(crate) os_routes: watch::Sender<DesiredOsRoutes>,
     pub(crate) exit_routing: ExitRouting,
+    pub(crate) profile_routes: Option<crate::profile_routes::ProfileRoutes>,
     pub(crate) virtual_dns: Option<Arc<crate::virtual_dns::VirtualDns>>,
 }
 
 impl SharedNode {
+    /// Serialize publishers, including acknowledgements from the OS route worker.
+    pub(crate) fn update_data(&self, update: impl FnOnce(&mut DataPlaneState)) {
+        let _writer = recover_lock(self.data_writer.lock());
+        self.update_data_locked(update);
+    }
+
+    fn update_data_locked(&self, update: impl FnOnce(&mut DataPlaneState)) {
+        let current = self.data.load();
+        let mut next = (**current).clone();
+        update(&mut next);
+        if next != **current {
+            self.data.store(Arc::new(next));
+        }
+    }
+
     pub(crate) fn acl_persist_path(
         config_path: Option<&PathBuf>,
         ca_pub: &[u8; 32],
@@ -507,24 +492,38 @@ impl SharedNode {
                 }
             }
 
+            exit_peers.sort_unstable();
             let is_paused = ctrl.paused;
             let mut fast_subnets = Vec::new();
             let mut os_desired = Vec::new();
-            if ctrl.accept_routes && !is_paused {
-                for sub in ctrl.router.subnet_routes() {
-                    if !ctrl.subnet_enabled(sub.network, sub.prefix) {
-                        continue;
-                    }
-                    if let Some(&gw_entry) = id_map.get(&sub.gateway_id) {
-                        fast_subnets.push(FastSubnetRoute {
-                            network_u32: u32::from(sub.network),
-                            mask: sub.mask,
-                            route: gw_entry,
-                        });
-                        if ctrl.config.manage_system_routes {
-                            os_desired.push((sub.network, sub.prefix));
-                        }
-                    }
+            let candidates = ctrl.router.subnet_routes().iter().filter(|sub| {
+                ctrl.accept_routes
+                    && !is_paused
+                    && ctrl.subnet_enabled(sub.network, sub.prefix)
+                    && id_map.contains_key(&sub.gateway_id)
+            });
+            let allowed = self.profile_routes.as_ref().map(|registry| {
+                registry.publish_remote(
+                    candidates
+                        .clone()
+                        .map(|sub| (sub.network, sub.prefix, sub.mask)),
+                    self.exit_routing == ExitRouting::System && ctrl.config.manage_system_routes,
+                )
+            });
+            for sub in candidates {
+                if allowed
+                    .as_ref()
+                    .is_some_and(|routes| !routes.contains(&(sub.network, sub.prefix)))
+                {
+                    continue;
+                }
+                fast_subnets.push(FastSubnetRoute {
+                    network_u32: u32::from(sub.network),
+                    mask: sub.mask,
+                    route: id_map[&sub.gateway_id],
+                });
+                if ctrl.config.manage_system_routes {
+                    os_desired.push((sub.network, sub.prefix));
                 }
             }
 
@@ -536,25 +535,31 @@ impl SharedNode {
                 .filter(|exit_id| exit_peers.contains(exit_id))
                 .and_then(|exit_id| id_map.get(&exit_id).copied());
 
-            // Collect physical bypass IPv4 addresses for all direct/bootstrap peers when Exit Node is active
-            let mut bypass_ips = Vec::new();
-            if let Some(exit) = resolved_exit.filter(|_| ctrl.config.manage_system_routes) {
-                if let IpAddr::V4(v4) = exit.next_addr.ip() {
-                    bypass_ips.push(v4);
-                }
-                for link in ctrl.router.direct_links().values() {
-                    if let IpAddr::V4(v4) = link.addr.ip() {
-                        bypass_ips.push(v4);
-                    }
-                }
-                for bp in &ctrl.config.bootstrap_peers {
-                    for ep in &bp.endpoints {
-                        if let IpAddr::V4(v4) = ep.ip() {
-                            bypass_ips.push(v4);
-                        }
-                    }
-                }
+            let system_exit = resolved_exit.filter(|_| ctrl.config.manage_system_routes);
+            let mut bypass_ips = BTreeSet::new();
+            if self.profile_routes.is_some() || system_exit.is_some() {
+                let addresses = ctrl
+                    .router
+                    .direct_links()
+                    .values()
+                    .map(|link| link.addr)
+                    .chain(
+                        ctrl.config
+                            .bootstrap_peers
+                            .iter()
+                            .flat_map(|peer| peer.endpoints.iter().copied()),
+                    )
+                    .chain(ctrl.config.tcp_fallback.iter().copied())
+                    .chain(system_exit.map(|exit| exit.next_addr));
+                bypass_ips.extend(addresses.filter_map(|addr| match addr.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
+                }));
             }
+            let bypass_ips = match &self.profile_routes {
+                Some(registry) => registry.publish_underlay(bypass_ips, system_exit.is_some()),
+                None => bypass_ips.into_iter().collect(),
+            };
 
             if is_paused {
                 ip_map.clear();
@@ -586,25 +591,50 @@ impl SharedNode {
         } else {
             DesiredOsRoutes::manual(desired.tunnel_exit)
         };
+        if self.exit_routing != ExitRouting::System {
+            if let Some(registry) = &self.profile_routes {
+                registry.exit_cleaned();
+            }
+        }
         self.acl.update_peers(acl_peers);
         for &id in &revoked_ids {
             self.sessions.reset_session(id);
         }
 
-        let mut dp = self.data.write().await;
-        dp.ip_to_route = ip_to_route;
-        dp.subnet_routes = subnet_routes;
-        dp.id_to_route = id_to_route;
-        dp.exit_peers = exit_peers;
-        dp.peer_x25519_pubs = peer_x_pubs;
-        dp.peer_ed25519_pubs = peer_ed_pubs;
-        if !self.os_routes.borrow().same_exit(&desired) {
-            dp.system_exit.ready = false;
-            dp.system_exit.cleaning |=
-                dp.system_exit.installing || dp.system_exit.splits != SplitDefaults::default();
-            dp.system_exit.error = None;
+        let _writer = recover_lock(self.data_writer.lock());
+        let current = self.data.load();
+        let desired_changed = *self.os_routes.borrow() != desired;
+        if !desired_changed
+            && current.ip_to_route == ip_to_route
+            && current.subnet_routes == subnet_routes
+            && current.id_to_route == id_to_route
+            && current.exit_peers == exit_peers
+            && current.peer_x25519_pubs == peer_x_pubs
+            && current.peer_ed25519_pubs == peer_ed_pubs
+        {
+            return;
         }
-        dp.update_exit_route(self.exit_routing, &desired);
+        let mut next = DataPlaneState {
+            ip_to_route,
+            subnet_routes,
+            id_to_route,
+            exit_peers,
+            peer_x25519_pubs: peer_x_pubs,
+            peer_ed25519_pubs: peer_ed_pubs,
+            installed_subnets: current.installed_subnets.clone(),
+            system_exit: current.system_exit.clone(),
+            ..**current
+        };
+        if !self.os_routes.borrow().same_exit(&desired) {
+            next.system_exit.ready = false;
+            next.system_exit.cleaning |=
+                next.system_exit.installing || next.system_exit.splits != SplitDefaults::default();
+            next.system_exit.error = None;
+        }
+        next.update_exit_route(self.exit_routing, &desired);
+        if next != **current {
+            self.data.store(Arc::new(next));
+        }
         self.os_routes.send_if_modified(|current| {
             if *current == desired {
                 return false;
@@ -618,16 +648,17 @@ impl SharedNode {
     /// changes which traffic reaches the TUN, but only the current request may be ready.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) fn publish_system_exit(&self, applied: &DesiredOsRoutes, routes: SystemExitRoutes) {
-        let mut dp = self.data.blocking_write();
-        let desired = self.os_routes.borrow();
-        dp.apply_system_exit(&desired, applied, routes);
+        self.update_data(|dp| {
+            let desired = self.os_routes.borrow();
+            dp.apply_system_exit(&desired, applied, routes);
+        });
     }
 
     pub(crate) async fn exit_status(
         &self,
         ctrl: &ControlPlaneState,
     ) -> (Option<String>, ExitNodeStatus) {
-        let dp = self.data.read().await;
+        let dp = self.data.load();
         let mode = if self.exit_routing == ExitRouting::System
             && !ctrl.config.manage_system_routes
             && !dp.system_exit.cleaning

@@ -21,3 +21,6 @@ pub fn is_windows_administrator() -> bool {
 
 #[cfg(test)]
 mod fault_tests;
+
+mod error;
+pub use error::{update_error_kind, UpdateErrorKind};

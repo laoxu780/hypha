@@ -63,6 +63,20 @@ fn bind_socket(
             ));
         }
     }
+    for (direction, set_size) in [
+        (
+            "receive",
+            Socket::set_recv_buffer_size as fn(&Socket, usize) -> _,
+        ),
+        ("send", Socket::set_send_buffer_size),
+    ] {
+        if ![4, 2, 1]
+            .into_iter()
+            .any(|mib| set_size(&sock, mib * 1024 * 1024).is_ok())
+        {
+            tracing::debug!(%addr, direction, "could not increase UDP socket buffer");
+        }
+    }
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     UdpSocket::from_std(sock.into())

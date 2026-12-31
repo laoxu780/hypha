@@ -295,22 +295,11 @@ impl OfflineCaFile {
     fn load(path: &PathBuf) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read CA file {}", path.display()))?;
-        toml::from_str(&text).context("invalid CA TOML format")
+        toml::from_str(&text).map_err(|_| anyhow!("invalid CA TOML format"))
     }
 
     fn save(&self, path: &PathBuf) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        hypha_config::write_private_file(path, toml::to_string_pretty(self)?.as_bytes(), true, None)
     }
 
     fn ca_secret(&self) -> Result<[u8; 32]> {
@@ -359,10 +348,13 @@ fn main() -> Result<()> {
             out,
             strip_source,
         } => {
-            let mut node_cfg = NodeConfig::load(&from)?;
+            let _lock = strip_source
+                .then(|| hypha_config::lock_config(&from))
+                .transpose()?;
+            let mut node_cfg = NodeConfig::load_raw(&from)?;
             let ca_secret_hex = node_cfg
-                .ca_secret_hex
-                .clone()
+                .ca_secret()?
+                .map(hex::encode)
                 .ok_or_else(|| anyhow!("{} does not contain ca_secret_hex", from.display()))?;
             let ca = OfflineCaFile {
                 network_name: node_cfg.network_name.clone(),
@@ -415,18 +407,18 @@ fn main() -> Result<()> {
                 });
             }
 
-            let mut cfg = NodeConfig::create_signed_peer(
-                ca_file.network_name,
-                ca_file.cidr,
-                &ca_secret,
-                &ca_pub,
-                name.clone(),
-                ip,
-                listen,
+            let mut cfg = NodeConfig::create_signed_peer(hypha_config::SignedPeerParams {
+                network_name: ca_file.network_name,
+                cidr: ca_file.cidr,
+                ca_secret: &ca_secret,
+                ca_pub: &ca_pub,
+                node_name: name.clone(),
+                virtual_ip: ip,
+                listen_addr: listen,
                 public_endpoints,
-                relay,
+                is_relay: relay,
                 bootstrap_peers,
-            )?;
+            })?;
             if let Some(domain) = domain {
                 cfg.dns_domain = normalize_dns_domain(&domain)?;
             }

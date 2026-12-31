@@ -4,6 +4,7 @@ mod main_window;
 mod routes;
 mod security;
 mod settings;
+mod settings_logs;
 mod setup;
 mod topology;
 #[cfg(not(target_os = "linux"))]
@@ -43,7 +44,14 @@ impl Page {
 #[derive(Clone, Copy)]
 pub enum WindowKind {
     Main,
-    Setup { switching: bool },
+    Setup(SetupPurpose),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupPurpose {
+    Default,
+    ReplaceDefault,
+    AddProfile,
 }
 
 actions!(
@@ -86,9 +94,24 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
     let state = cx.entity();
     cx.defer(move |cx| {
         state.update(cx, |state, cx| {
+            if let WindowKind::Setup(purpose) = kind {
+                if state.setup_opening {
+                    return;
+                }
+                if state.setup_purpose != Some(purpose) {
+                    if state.busy {
+                        state.toast("请等待当前操作完成", false, cx);
+                        return;
+                    }
+                    if let Some(previous) = state.setup.take() {
+                        let _ = previous.update(cx, |_, window, _| window.remove_window());
+                    }
+                    state.setup_purpose = Some(purpose);
+                }
+            }
             let (handle, opening) = match kind {
                 WindowKind::Main => (&mut state.main, &mut state.main_opening),
-                WindowKind::Setup { .. } => (&mut state.setup, &mut state.setup_opening),
+                WindowKind::Setup(_) => (&mut state.setup, &mut state.setup_opening),
             };
             if let Some(window) = *handle {
                 if window
@@ -105,7 +128,7 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
                 return;
             }
             *opening = true;
-            if matches!(kind, WindowKind::Setup { .. }) {
+            if matches!(kind, WindowKind::Setup(_)) {
                 state.setup_result = None;
                 state.setup_error = None;
             }
@@ -113,7 +136,15 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
             let view_state = state.clone();
             let (title, width, height) = match kind {
                 WindowKind::Main => ("Hypha", 980., 680.),
-                WindowKind::Setup { .. } => ("设置 Hypha 网络", 500., 640.),
+                WindowKind::Setup(purpose) => (
+                    match purpose {
+                        SetupPurpose::Default => "设置 Hypha 网络",
+                        SetupPurpose::ReplaceDefault => "切换默认网络",
+                        SetupPurpose::AddProfile => "添加独立网络",
+                    },
+                    500.,
+                    640.,
+                ),
             };
             let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
             let task = cx.open_window(
@@ -130,7 +161,7 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
                     app_owns_titlebar_drag: matches!(kind, WindowKind::Main),
                     window_min_size: Some(match kind {
                         WindowKind::Main => size(px(760.), px(560.)),
-                        WindowKind::Setup { .. } => size(px(500.), px(460.)),
+                        WindowKind::Setup(_) => size(px(500.), px(460.)),
                     }),
                     ..Default::default()
                 },
@@ -139,7 +170,7 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
                     window.on_window_should_close(cx, move |_, cx| {
                         close_state.update(cx, |state, cx| {
                             if state.setup_progress.is_some()
-                                && matches!(kind, WindowKind::Setup { .. })
+                                && matches!(kind, WindowKind::Setup(_))
                             {
                                 state.toast("后台服务正在启用，请等待当前步骤完成", false, cx);
                                 false
@@ -154,10 +185,9 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
                                 cx.new(|cx| main_window::MainWindow::new(view_state, window, cx));
                             cx.new(|cx| Root::new(root, window, cx))
                         }
-                        WindowKind::Setup { switching } => {
-                            let root = cx.new(|cx| {
-                                setup::SetupWindow::new(view_state, switching, window, cx)
-                            });
+                        WindowKind::Setup(purpose) => {
+                            let root = cx
+                                .new(|cx| setup::SetupWindow::new(view_state, purpose, window, cx));
                             cx.new(|cx| Root::new(root, window, cx))
                         }
                     }
@@ -168,7 +198,7 @@ pub fn open(cx: &mut Context<AppState>, kind: WindowKind) {
                 state.update(cx, |state, cx| {
                     let (slot, pending) = match kind {
                         WindowKind::Main => (&mut state.main, &mut state.main_opening),
-                        WindowKind::Setup { .. } => (&mut state.setup, &mut state.setup_opening),
+                        WindowKind::Setup(_) => (&mut state.setup, &mut state.setup_opening),
                     };
                     *pending = false;
                     match result {

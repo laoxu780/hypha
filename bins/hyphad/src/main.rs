@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use hypha_node::{run_node, RunArgs};
+use hypha_node::{run_node, run_profiles, RunArgs};
 use tracing_subscriber::EnvFilter;
 
 /// Headless Hypha Mesh VPN daemon.
@@ -12,6 +12,9 @@ struct Args {
     /// Path to the node configuration file.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Enable multiple profiles with the selected config as the default.
+    #[arg(long)]
+    profiles: bool,
     /// Path to the local IPC socket or endpoint file.
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -37,7 +40,11 @@ async fn main() -> Result<()> {
     } else {
         subscriber.init();
     }
-    let result = run_node(args.config, args.socket, args.run).await;
+    let result = if args.profiles || args.config.is_none() {
+        run_profiles(args.config, args.socket, args.run).await
+    } else {
+        run_node(args.config, args.socket, args.run).await
+    };
     if let Err(error) = &result {
         tracing::error!(error = %format!("{error:#}"), "Hypha daemon stopped");
     }

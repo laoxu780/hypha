@@ -1,5 +1,6 @@
 use gpui::{div, prelude::*, px, Context, Div};
 use gpui_component::input::Input;
+use hypha_protocol::manual_route_command;
 use hypha_protocol::{AcceptRoutesMode, ControlRequest};
 
 use super::{main_window::MainWindow, widgets::*};
@@ -34,43 +35,12 @@ fn toggle_subnet(cidr: String, current: bool) -> ControlRequest {
     }
 }
 
-fn manual_route_command(
-    os: &str,
-    cidr: &str,
-    name: &str,
-    local: std::net::Ipv4Addr,
-) -> Option<String> {
-    let (network, prefix, mask) = hypha_router::parse_ipv4_cidr(cidr)?;
-    if prefix == 0 {
-        return None;
-    }
-    match os {
-        "windows" => Some(format!(
-            "route add {network} mask {} {local}",
-            std::net::Ipv4Addr::from(mask)
-        )),
-        "macos" | "linux"
-            if !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) =>
-        {
-            Some(if os == "macos" {
-                format!("sudo route -n add -net {network}/{prefix} -interface {name}")
-            } else {
-                format!("sudo ip route replace {network}/{prefix} dev {name}")
-            })
-        }
-        _ => None,
-    }
-}
-
 impl MainWindow {
     pub fn routes(&self, state: &State, palette: Palette, cx: &mut Context<Self>) -> Div {
         let status = state.status.as_ref().unwrap();
         let selected = status.requested_exit().map(str::to_owned);
         let advertised = status.advertised_routes.clone();
-        let input = self.routes.read(cx).value();
+        let input = self.route_editor.routes.read(cx).value();
         let routes = parse_routes(&input);
         let dirty = routes.as_ref().map_or(true, |routes| *routes != advertised);
         let busy = self.app.read(cx).busy;
@@ -350,9 +320,12 @@ impl MainWindow {
                                     .filter(|_| {
                                         accept
                                             && enabled
+                                            && !route.os_route_installed
                                             && !route.local_lan_conflict
-                                            && status.accept_routes_mode
-                                                == Some(AcceptRoutesMode::TunnelOnly)
+                                            && route.conflicting_profile.is_none()
+                                            && (cfg!(any(target_os = "macos", windows))
+                                                || status.accept_routes_mode
+                                                    == Some(AcceptRoutesMode::TunnelOnly))
                                     })
                                     .and_then(|name| {
                                         manual_route_command(
@@ -415,7 +388,7 @@ impl MainWindow {
                     .when(routes.is_err(), |field| {
                         field.border_1().border_color(palette.danger)
                     })
-                    .child(Input::new(&self.routes)),
+                    .child(Input::new(&self.route_editor.routes)),
             )
             .children(
                 routes
@@ -454,7 +427,7 @@ impl MainWindow {
                             ButtonStyle::Ghost,
                             !busy,
                             cx.listener(move |view, _, window, cx| {
-                                view.routes.update(cx, |field, cx| {
+                                view.route_editor.routes.update(cx, |field, cx| {
                                     field.set_value(advertised.join(", "), window, cx)
                                 });
                             }),
@@ -483,6 +456,10 @@ impl MainWindow {
                         palette,
                     )),
             )
+            .children(cfg!(any(target_os = "macos", windows)).then(|| muted(
+                "系统路由仅支持 IPv4。Hypha 会保留宿主机已有路由，出口接管需通过系统路由与旁路检查。",
+                palette,
+            )))
             .child(exits)
             .child(advertise)
             .child(remote)
@@ -518,7 +495,7 @@ mod tests {
             (
                 "linux",
                 "hypha0",
-                "sudo ip route replace 192.0.2.0/24 dev hypha0",
+                "sudo ip route add 192.0.2.0/24 dev hypha0",
             ),
         ] {
             assert_eq!(

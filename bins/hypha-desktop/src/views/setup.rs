@@ -4,7 +4,7 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use hypha_config::{NodeConfig, DEFAULT_CIDR};
 
-use super::{open, widgets::*, WindowKind};
+use super::{open, widgets::*, SetupPurpose, WindowKind};
 use crate::{
     app_state::{choose_file, AppState},
     desktop::{self, CreateNetwork, SetupInput, State},
@@ -18,8 +18,34 @@ enum SetupMode {
     Create,
 }
 
-fn initial_mode(state: &State, switching: bool) -> SetupMode {
-    if !switching && (state.has_config || state.has_pending || state.recovery_needed) {
+enum SetupSubmission {
+    ActivateDefault(SetupInput),
+    SaveProfile { name: String, input: SetupInput },
+}
+
+fn submission(purpose: SetupPurpose, name: String, mut input: SetupInput) -> SetupSubmission {
+    input.switching = purpose == SetupPurpose::ReplaceDefault;
+    match purpose {
+        SetupPurpose::AddProfile => SetupSubmission::SaveProfile { name, input },
+        SetupPurpose::Default | SetupPurpose::ReplaceDefault => {
+            SetupSubmission::ActivateDefault(input)
+        }
+    }
+}
+
+fn default_activation_state(app: &AppState) -> State {
+    let mut state = State {
+        has_config: app.paths.config.is_file(),
+        ..State::default()
+    };
+    state.read_activation(&app.paths);
+    state
+}
+
+fn initial_mode(state: &State, purpose: SetupPurpose) -> SetupMode {
+    if purpose == SetupPurpose::Default
+        && (state.has_config || state.has_pending || state.recovery_needed)
+    {
         SetupMode::Saved
     } else {
         SetupMode::Join
@@ -29,7 +55,8 @@ fn initial_mode(state: &State, switching: bool) -> SetupMode {
 pub struct SetupWindow {
     app: Entity<AppState>,
     mode: SetupMode,
-    switching: bool,
+    purpose: SetupPurpose,
+    profile_name: Entity<InputState>,
     advanced: bool,
     token: Entity<TextareaState>,
     join_name: Entity<InputState>,
@@ -46,30 +73,32 @@ pub struct SetupWindow {
 impl SetupWindow {
     pub fn new(
         app: Entity<AppState>,
-        switching: bool,
+        purpose: SetupPurpose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         watch(&app, cx);
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
-        let mode = initial_mode(&app.read(cx).state, switching);
+        let mode = initial_mode(&default_activation_state(app.read(cx)), purpose);
         let token =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("邀请码或 hyphactl join 命令"));
         watch(&token, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let join_name = entry(window, cx, "设备名（选填）", "");
+        let profile_name = entry(window, cx, "例如 office 或 home", "");
         let network = entry(window, cx, "网络名称", "my-mesh");
         let name = entry(window, cx, "本机设备名称", default_name());
         let cidr = entry(window, cx, "IPv4 网段", DEFAULT_CIDR);
         let domain = entry(window, cx, "MagicDNS 后缀", "hypha");
-        for field in [&join_name, &network, &name, &cidr, &domain] {
+        for field in [&join_name, &network, &name, &cidr, &domain, &profile_name] {
             watch(field, cx);
         }
         Self {
             app,
             mode,
-            switching,
+            purpose,
+            profile_name,
             advanced: false,
             token,
             join_name,
@@ -95,7 +124,6 @@ impl SetupWindow {
 
     fn activate(&mut self, cx: &mut Context<Self>) {
         let use_saved = self.mode == SetupMode::Saved;
-        let switching = self.switching;
         let input = SetupInput {
             input: (self.mode == SetupMode::Join).then(|| self.token.read(cx).value().to_string()),
             name: (self.mode == SetupMode::Join)
@@ -107,10 +135,26 @@ impl SetupWindow {
                 .map(|(toml, _)| toml.clone()),
             create: (self.mode == SetupMode::Create).then(|| self.create(cx)),
             use_saved,
-            switching,
-            recover: use_saved && self.app.read(cx).state.recovery_needed,
+            switching: false,
+            recover: use_saved && default_activation_state(self.app.read(cx)).recovery_needed,
         };
-        self.app.update(cx, |app, cx| app.activate(input, cx));
+        let profile = self.profile_name.read(cx).value().trim().to_string();
+        match submission(self.purpose, profile, input) {
+            SetupSubmission::SaveProfile { name, input } => self
+                .app
+                .update(cx, |app, cx| app.add_profile(name, input, cx)),
+            SetupSubmission::ActivateDefault(input) => {
+                self.app.update(cx, |app, cx| app.activate(input, cx))
+            }
+        }
+    }
+
+    fn set_purpose(&mut self, purpose: SetupPurpose, mode: SetupMode, cx: &mut Context<Self>) {
+        self.purpose = purpose;
+        self.mode = mode;
+        self.app
+            .update(cx, |app, _| app.setup_purpose = Some(purpose));
+        cx.notify();
     }
 
     fn import(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
@@ -120,7 +164,7 @@ impl SetupWindow {
                 "配置文件过大"
             );
             let text = std::fs::read_to_string(path)?;
-            let config: NodeConfig = toml::from_str(&text)?;
+            let config = NodeConfig::from_toml(&text)?;
             config.validate_identity()?;
             Ok((text, config))
         })();
@@ -162,7 +206,7 @@ impl SetupWindow {
 
     fn saved(&self, palette: Palette, cx: &mut Context<Self>) -> Div {
         let app = self.app.read(cx);
-        let state = &app.state;
+        let state = default_activation_state(app);
         let identity = NodeConfig::load(&app.paths.config).ok().and_then(|cfg| {
             let cert = cfg.cert().ok()?;
             Some(format!(
@@ -222,14 +266,12 @@ impl SetupWindow {
             }))
             .child(button(
                 "switch-network",
-                "切换或加入其他网络",
+                "切换默认网络",
                 palette,
                 false,
                 !busy && !recover,
                 cx.listener(|view, _, _, cx| {
-                    view.switching = true;
-                    view.mode = SetupMode::Join;
-                    cx.notify();
+                    view.set_purpose(SetupPurpose::ReplaceDefault, SetupMode::Join, cx);
                 }),
             ))
     }
@@ -371,7 +413,11 @@ impl SetupWindow {
             )
             .child(button(
                 "join-start",
-                "入网并启用后台服务",
+                match self.purpose {
+                    SetupPurpose::AddProfile => "保存网络配置",
+                    SetupPurpose::ReplaceDefault => "入网并替换默认网络",
+                    SetupPurpose::Default => "入网并启用后台服务",
+                },
                 palette,
                 true,
                 input_valid && !busy,
@@ -428,7 +474,11 @@ impl SetupWindow {
             }))
             .child(button(
                 "create-start",
-                "创建网络并启用后台服务",
+                match self.purpose {
+                    SetupPurpose::AddProfile => "创建并保存网络",
+                    SetupPurpose::ReplaceDefault => "创建并替换默认网络",
+                    SetupPurpose::Default => "创建网络并启用后台服务",
+                },
                 palette,
                 true,
                 !busy && valid.is_ok(),
@@ -537,6 +587,11 @@ impl gpui::Render for SetupWindow {
                             .flex_1(),
                         ),
                 )
+                .children((self.purpose == SetupPurpose::AddProfile).then(|| {
+                    card(palette)
+                        .child(title("配置名称"))
+                        .child(Input::new(&self.profile_name).disabled(busy))
+                }))
                 .child(if self.mode == SetupMode::Join {
                     self.join(palette, cx)
                 } else {
@@ -577,10 +632,26 @@ impl gpui::Render for SetupWindow {
                             .items_center()
                             .child(brand(palette))
                             .child(
-                                div().child(heading("欢迎使用 Hypha")).child(muted(
-                                    "加入已有网络，或创建自己的 Mesh 网络。",
-                                    palette,
-                                )),
+                                div()
+                                    .child(heading(match self.purpose {
+                                        SetupPurpose::Default => "欢迎使用 Hypha",
+                                        SetupPurpose::ReplaceDefault => "切换默认网络",
+                                        SetupPurpose::AddProfile => "添加独立网络",
+                                    }))
+                                    .child(muted(
+                                        match self.purpose {
+                                            SetupPurpose::Default => {
+                                                "加入已有网络，或创建自己的 Mesh 网络。"
+                                            }
+                                            SetupPurpose::ReplaceDefault => {
+                                                "启用新身份会重启后台服务，并替换默认网络。"
+                                            }
+                                            SetupPurpose::AddProfile => {
+                                                "保存后可在侧栏独立连接此网络。"
+                                            }
+                                        },
+                                        palette,
+                                    )),
                             ),
                     )
                     .children(progress.map(|stage| {
@@ -619,8 +690,7 @@ impl gpui::Render for SetupWindow {
                                 false,
                                 !busy,
                                 cx.listener(|view, _, _, cx| {
-                                    view.mode = SetupMode::Saved;
-                                    cx.notify();
+                                    view.set_purpose(SetupPurpose::Default, SetupMode::Saved, cx);
                                 }),
                             ))
                     }))
@@ -670,14 +740,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_and_switching_have_distinct_entry_points() {
+    fn default_setup_replacement_and_named_add_have_distinct_entry_points() {
         let state = State {
             has_config: true,
             ..State::default()
         };
-        assert_eq!(initial_mode(&state, false), SetupMode::Saved);
-        assert_eq!(initial_mode(&state, true), SetupMode::Join);
-        assert_eq!(initial_mode(&State::default(), false), SetupMode::Join);
+        assert_eq!(
+            initial_mode(&state, SetupPurpose::Default),
+            SetupMode::Saved
+        );
+        assert_eq!(
+            initial_mode(&state, SetupPurpose::ReplaceDefault),
+            SetupMode::Join
+        );
+        assert_eq!(
+            initial_mode(&State::default(), SetupPurpose::Default),
+            SetupMode::Join
+        );
+        assert_eq!(
+            initial_mode(&state, SetupPurpose::AddProfile),
+            SetupMode::Join
+        );
+        let input = || SetupInput {
+            input: None,
+            name: None,
+            config_toml: None,
+            create: None,
+            use_saved: false,
+            switching: false,
+            recover: false,
+        };
+        assert!(matches!(
+            submission(SetupPurpose::Default, String::new(), input()),
+            SetupSubmission::ActivateDefault(SetupInput {
+                switching: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            submission(SetupPurpose::ReplaceDefault, String::new(), input()),
+            SetupSubmission::ActivateDefault(SetupInput {
+                switching: true,
+                ..
+            })
+        ));
+        assert!(
+            matches!(submission(SetupPurpose::AddProfile, "office".into(), input()),
+            SetupSubmission::SaveProfile { name, input: SetupInput { switching: false, .. } } if name == "office")
+        );
         let mut input = CreateNetwork {
             network: "test".into(),
             name: "mac".into(),

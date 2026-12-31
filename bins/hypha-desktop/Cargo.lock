@@ -3694,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-client"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3712,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-config"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3722,13 +3722,16 @@ dependencies = [
  "hypha-crypto",
  "hypha-protocol",
  "serde",
+ "sha2 0.10.9",
  "tempfile",
+ "time",
  "toml 0.8.23",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "hypha-crypto"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "chacha20poly1305 0.10.1",
@@ -3743,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-desktop"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3761,7 +3764,6 @@ dependencies = [
  "hypha-protocol",
  "hypha-router",
  "hypha-updater",
- "jiff 0.2.46",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -3778,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-protocol"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -3789,7 +3791,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-router"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "hypha-crypto",
@@ -3800,9 +3802,10 @@ dependencies = [
 
 [[package]]
 name = "hypha-transport"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "async-trait",
+ "hypha-protocol",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -3811,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "hypha-updater"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

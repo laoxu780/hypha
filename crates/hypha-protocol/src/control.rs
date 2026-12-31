@@ -60,6 +60,32 @@ pub enum ControlRequest {
         cidr: String,
         enabled: bool,
     },
+    Profile {
+        #[serde(default)]
+        profile: Option<String>,
+        request: Box<ControlRequest>,
+    },
+    ListProfiles,
+    ProfilesStatus,
+    StartProfile {
+        profile: String,
+    },
+    StopProfile {
+        profile: String,
+    },
+    RemoveProfile {
+        profile: String,
+    },
+    ShowConfig,
+    DnsRecords,
+    SetProfileDnsDomain {
+        profile: String,
+        domain: String,
+    },
+    SetDnsRecord {
+        name: String,
+        address: Option<Ipv4Addr>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +99,8 @@ pub struct SubnetRouteStatusInfo {
     pub enabled: bool,
     #[serde(default)]
     pub local_lan_conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting_profile: Option<String>,
     #[serde(default)]
     pub os_route_installed: bool,
 }
@@ -156,6 +184,34 @@ pub enum AcceptRoutesMode {
     Unavailable,
     TunnelOnly,
     System,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileStatus {
+    pub profile: String,
+    pub active: bool,
+    #[serde(default)]
+    pub reconnecting: bool,
+    #[serde(default)]
+    pub network_name: Option<String>,
+    #[serde(default)]
+    pub cidr: Option<String>,
+    #[serde(default)]
+    pub dns_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Box<ControlResponse>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileConflictKind {
+    Cidr,
+    DnsDomain,
+    UdpPort,
+    TcpPort,
+    ExitNode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +306,24 @@ pub enum ControlResponse {
         mode: Option<AclMode>,
         policy: Option<AclPolicy>,
         stats: AclStatusSnapshot,
+    },
+    Profiles {
+        profiles: Vec<ProfileStatus>,
+    },
+    ProfileConflict {
+        kind: ProfileConflictKind,
+        profile: String,
+        conflicting_profile: String,
+        resource: String,
+        existing_resource: String,
+        message: String,
+    },
+    RedactedConfig {
+        toml: String,
+    },
+    DnsRecords {
+        domain: String,
+        records: std::collections::BTreeMap<String, Ipv4Addr>,
     },
 }
 
@@ -499,6 +573,27 @@ mod route_compatibility_tests {
             };
             assert_eq!(manage_system_routes, enabled);
             assert_eq!(subnet_routes[0].enabled, enabled);
+        }
+    }
+}
+
+impl ControlRequest {
+    pub fn for_profile(self, profile: Option<&str>) -> Self {
+        match profile {
+            None => self,
+            Some(profile) => Self::Profile {
+                profile: Some(profile.into()),
+                request: Box::new(self),
+            },
+        }
+    }
+}
+
+impl ControlResponse {
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Error { message } | Self::ProfileConflict { message, .. } => Some(message),
+            _ => None,
         }
     }
 }

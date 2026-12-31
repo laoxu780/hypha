@@ -128,6 +128,9 @@ impl OsRouteInstaller {
             let target = desired.borrow_and_update().clone();
             if target == DesiredOsRoutes::default() && self.is_clean() && self.exit_error.is_none()
             {
+                if let Some(registry) = &shared.profile_routes {
+                    registry.exit_cleaned();
+                }
                 continue;
             }
             let latest = desired.clone();
@@ -139,8 +142,20 @@ impl OsRouteInstaller {
                     || !*stopping.borrow() && *latest.borrow() == target,
                     |state| worker_shared.publish_system_exit(&target, state),
                 );
+                if target.exit.is_none() && self.splits.is_empty() && self.bypass.is_empty() {
+                    if let Some(registry) = &worker_shared.profile_routes {
+                        registry.exit_cleaned();
+                    }
+                }
                 let installed = self.observe_subnets();
-                worker_shared.data.blocking_write().installed_subnets = installed;
+                if let Some(registry) = &worker_shared.profile_routes {
+                    // Serialize with route publication so old ownership is never released early.
+                    let _publish = worker_shared.route_publish.blocking_lock();
+                    if *latest.borrow() == target {
+                        registry.reconciled_subnets(self.subnets.keys().copied());
+                    }
+                }
+                worker_shared.update_data(|dp| dp.installed_subnets = installed);
                 self
             })
             .await?;
@@ -148,7 +163,7 @@ impl OsRouteInstaller {
         tokio::task::spawn_blocking(move || {
             let result = self.shutdown_cleanup();
             let installed = self.observe_subnets();
-            shared.data.blocking_write().installed_subnets = installed;
+            shared.update_data(|dp| dp.installed_subnets = installed);
             shared.publish_system_exit(&DesiredOsRoutes::default(), self.exit_state());
             result
         })

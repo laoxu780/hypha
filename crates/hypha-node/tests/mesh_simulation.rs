@@ -795,18 +795,18 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
         endpoints: vec![r1_addr],
     };
 
-    let r2_cfg = NodeConfig::create_signed_peer(
-        "failover".into(),
-        DEFAULT_CIDR.into(),
-        &ca_sec,
-        &ca_pub,
-        "relay2".into(),
-        "100.64.0.2".parse().unwrap(),
-        r2_addr,
-        vec![r2_addr],
-        true,
-        vec![r1_bp.clone()],
-    )
+    let r2_cfg = NodeConfig::create_signed_peer(hypha_config::SignedPeerParams {
+        network_name: "failover".into(),
+        cidr: DEFAULT_CIDR.into(),
+        ca_secret: &ca_sec,
+        ca_pub: &ca_pub,
+        node_name: "relay2".into(),
+        virtual_ip: "100.64.0.2".parse().unwrap(),
+        listen_addr: r2_addr,
+        public_endpoints: vec![r2_addr],
+        is_relay: true,
+        bootstrap_peers: vec![r1_bp.clone()],
+    })
     .unwrap();
     let r2_cert = r2_cfg.cert().unwrap();
     let r2_bp = BootstrapPeerConfig {
@@ -817,32 +817,32 @@ async fn test_self_healing_failover_when_primary_relay_dies() {
     let alice_ip = "100.64.0.3".parse().unwrap();
     let bob_ip = "100.64.0.4".parse().unwrap();
 
-    let alice_cfg = NodeConfig::create_signed_peer(
-        "failover".into(),
-        DEFAULT_CIDR.into(),
-        &ca_sec,
-        &ca_pub,
-        "alice".into(),
-        alice_ip,
-        alice_addr,
-        vec![],
-        false,
-        vec![r1_bp.clone(), r2_bp.clone()],
-    )
+    let alice_cfg = NodeConfig::create_signed_peer(hypha_config::SignedPeerParams {
+        network_name: "failover".into(),
+        cidr: DEFAULT_CIDR.into(),
+        ca_secret: &ca_sec,
+        ca_pub: &ca_pub,
+        node_name: "alice".into(),
+        virtual_ip: alice_ip,
+        listen_addr: alice_addr,
+        public_endpoints: vec![],
+        is_relay: false,
+        bootstrap_peers: vec![r1_bp.clone(), r2_bp.clone()],
+    })
     .unwrap();
 
-    let bob_cfg = NodeConfig::create_signed_peer(
-        "failover".into(),
-        DEFAULT_CIDR.into(),
-        &ca_sec,
-        &ca_pub,
-        "bob".into(),
-        bob_ip,
-        bob_addr,
-        vec![],
-        false,
-        vec![r1_bp, r2_bp],
-    )
+    let bob_cfg = NodeConfig::create_signed_peer(hypha_config::SignedPeerParams {
+        network_name: "failover".into(),
+        cidr: DEFAULT_CIDR.into(),
+        ca_secret: &ca_sec,
+        ca_pub: &ca_pub,
+        node_name: "bob".into(),
+        virtual_ip: bob_ip,
+        listen_addr: bob_addr,
+        public_endpoints: vec![],
+        is_relay: false,
+        bootstrap_peers: vec![r1_bp, r2_bp],
+    })
     .unwrap();
 
     let r1_node = HyphaNode::new(

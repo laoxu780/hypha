@@ -213,3 +213,54 @@ fn remote_ping_json_and_crl_status_use_local_ipc() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["CrlStatus"]["revoked_ids"][0], "0000000a");
 }
+
+#[test]
+fn named_profiles_preserve_default_identity_and_support_offline_dns() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("node.toml");
+    let socket = dir.path().join("hypha.sock");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_hyphactl"))
+            .arg("--config")
+            .arg(&config)
+            .arg("--socket")
+            .arg(&socket)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let expect = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    expect(&["init", "--name", "home"]);
+    let original = std::fs::read(&config).unwrap();
+    expect(&[
+        "--profile",
+        "lab",
+        "init",
+        "--name",
+        "lab",
+        "--cidr",
+        "10.66.0.0/16",
+        "--domain",
+        "lab.test",
+    ]);
+    expect(&[
+        "--profile",
+        "lab",
+        "dns",
+        "add",
+        "printer.lab.test",
+        "192.0.2.55",
+    ]);
+    assert!(expect(&["--profile", "lab", "dns", "list"]).contains("192.0.2.55"));
+    assert!(expect(&["profile", "list"]).contains("lab.test"));
+    expect(&["--profile", "lab", "dns", "domain", "new.test"]);
+    assert!(expect(&["--profile", "lab", "dns", "list"]).contains("new.test"));
+    expect(&["profile", "remove", "lab"]);
+    assert_eq!(std::fs::read(&config).unwrap(), original);
+    assert!(!dir.path().join("profiles/lab.toml").exists());
+    assert!(!run(&["--profile", "../other", "status"]).status.success());
+}

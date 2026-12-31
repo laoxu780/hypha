@@ -494,7 +494,7 @@ fn reconcile_exit(
 #[test]
 fn disabling_keeps_only_the_remaining_split_on_the_verified_exit() {
     let mut installer = installer();
-    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, 1380));
     dp.borrow_mut().set_exit_peers(&[exit(PEER)]);
     reconcile_exit(&mut installer, &dp, Some(PEER));
     assert_eq!(
@@ -526,7 +526,7 @@ fn disabling_keeps_only_the_remaining_split_on_the_verified_exit() {
 #[test]
 fn switching_with_a_residual_split_drops_an_unusable_old_exit_and_retries() {
     let mut installer = installer();
-    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, 1380));
     dp.borrow_mut()
         .set_exit_peers(&[exit(PEER), exit(NEW_PEER)]);
     reconcile_exit(&mut installer, &dp, Some(PEER));
@@ -578,7 +578,7 @@ fn switching_with_a_residual_split_drops_an_unusable_old_exit_and_retries() {
 #[test]
 fn failed_bypass_is_reported_without_claiming_system_takeover() {
     let mut installer = installer();
-    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, 1380));
     dp.borrow_mut().set_exit_peers(&[exit(PEER)]);
     assert_eq!(
         dp.borrow().exit_status(ExitRouting::System, true).1.state,
@@ -606,7 +606,7 @@ fn cancelled_takeover_never_reports_direct_while_a_split_can_still_land() {
 
     let mut worker = installer();
     let out = exit(PEER);
-    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, 1380));
     dp.borrow_mut().set_exit_peers(&[out]);
     let initial = DesiredOsRoutes::new(Vec::new(), Some(out), vec![PEER]);
     let off = DesiredOsRoutes::default();
@@ -647,7 +647,7 @@ fn cancelled_takeover_never_reports_direct_while_a_split_can_still_land() {
 #[test]
 fn failed_first_takeover_drains_a_residual_split_until_the_endpoint_disappears() {
     let mut installer = installer();
-    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, [0; 32], 1380));
+    let dp = RefCell::new(DataPlaneState::new(1, LOCAL, 1380));
     let out = exit(PEER);
     dp.borrow_mut().set_exit_peers(&[out]);
     installer.backend.failed_add = Some(SPLIT_DEFAULTS[1]);
@@ -681,7 +681,7 @@ fn failed_first_takeover_drains_a_residual_split_until_the_endpoint_disappears()
 #[test]
 fn manual_mode_withdraws_system_routes_and_preserves_tunnel_forwarding() {
     let mut installer = installer();
-    let mut dataplane = DataPlaneState::new(1, "10.66.0.10".parse().unwrap(), [0; 32], 1380);
+    let mut dataplane = DataPlaneState::new(1, "10.66.0.10".parse().unwrap(), 1380);
     let out = exit(PEER);
     dataplane.set_exit_peers(&[out]);
     let automatic = DesiredOsRoutes::new(vec![SUBNET], Some(out), vec![PEER]);

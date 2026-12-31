@@ -79,6 +79,11 @@ async fn reserves_outstanding_invites_and_requires_explicit_replacement() {
         .await
         .unwrap();
     assert_eq!(config.dns_domain, "home.lan");
+    let duplicate = joiner(5);
+    let rejected = perform_join(&first, duplicate.local_addr(), duplicate, None)
+        .await
+        .unwrap_err();
+    assert!(rejected.to_string().contains("already redeemed"));
     let client = joiner(3);
     perform_join(&second, client.local_addr(), client, None)
         .await
@@ -211,21 +216,21 @@ async fn relay_recovers_over_udp_after_automatic_tcp_fallback() {
             .await
             .unwrap(),
     );
-    let client_config = NodeConfig::create_signed_peer(
-        relay_config.network_name.clone(),
-        relay_config.cidr.clone(),
-        &relay_config.ca_secret().unwrap().unwrap(),
-        &relay_config.ca_pub().unwrap(),
-        "client".into(),
-        "10.66.0.2".parse().unwrap(),
-        client_transport.local_addr(),
-        Vec::new(),
-        false,
-        vec![BootstrapPeerConfig {
+    let client_config = NodeConfig::create_signed_peer(hypha_config::SignedPeerParams {
+        network_name: relay_config.network_name.clone(),
+        cidr: relay_config.cidr.clone(),
+        ca_secret: &relay_config.ca_secret().unwrap().unwrap(),
+        ca_pub: &relay_config.ca_pub().unwrap(),
+        node_name: "client".into(),
+        virtual_ip: "10.66.0.2".parse().unwrap(),
+        listen_addr: client_transport.local_addr(),
+        public_endpoints: Vec::new(),
+        is_relay: false,
+        bootstrap_peers: vec![BootstrapPeerConfig {
             cert_b64: encode_cert_b64(&relay_cert).unwrap(),
             endpoints: vec![relay_addr],
         }],
-    )
+    })
     .unwrap();
     let options = NodeOptions {
         stale_link_timeout: Duration::from_millis(300),
@@ -236,16 +241,11 @@ async fn relay_recovers_over_udp_after_automatic_tcp_fallback() {
         .spawn()
         .await
         .unwrap();
-    let client = HyphaNode::new(
-        client_config,
-        client_transport.clone(),
-        None,
-        options,
-    )
-    .unwrap()
-    .spawn()
-    .await
-    .unwrap();
+    let client = HyphaNode::new(client_config, client_transport.clone(), None, options)
+        .unwrap()
+        .spawn()
+        .await
+        .unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), async {
         while client.route_to(relay_cert.node_id).await.is_none() {

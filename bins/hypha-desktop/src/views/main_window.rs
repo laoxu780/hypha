@@ -3,8 +3,8 @@ use gpui_component::input::InputState;
 use hypha_protocol::{MatrixSnapshot, MeshSnapshot, PingResult};
 
 use super::{
-    open, widgets::*, ClosePanel, FocusSearch, Page, ShowDevices, ShowRoutes, ShowSecurity,
-    ShowSettings, ShowTopology, WindowKind,
+    open, widgets::*, ClosePanel, FocusSearch, Page, SetupPurpose, ShowDevices, ShowRoutes,
+    ShowSecurity, ShowSettings, ShowTopology, WindowKind,
 };
 use crate::{
     app_state::AppState,
@@ -14,43 +14,67 @@ use crate::{
 
 pub struct MainWindow {
     pub app: Entity<AppState>,
-    pub search: Entity<InputState>,
-    pub routes: Entity<InputState>,
-    route_baseline: String,
+    pub(super) log_view: LogViewState,
+    pub(super) settings: SettingsState,
+    pub(super) invitation: InvitationState,
+    pub(super) topology: TopologyState,
+    pub(super) route_editor: RouteEditorState,
+    pub(super) devices: DevicesState,
     identity: Option<u32>,
-    pub invite_name: Entity<InputState>,
-    pub invite_hours: Entity<InputState>,
-    pub invite_relay: bool,
-    pub invite_generation: u64,
-    pub invite_ip: Entity<InputState>,
     pub security: super::security::SecurityEditor,
-    pub sort: super::devices::DeviceSort,
-    pub diagnosis_tab: usize,
-    pub hide_offline: bool,
-    pub offline_import: bool,
-    pub clear_identity: bool,
-    pub log_search: Entity<InputState>,
-    pub filter: super::devices::DeviceFilter,
-    pub expanded: Option<u32>,
-    pub ping: Option<Vec<PingResult>>,
-    pub perspective: Option<Box<MeshSnapshot>>,
-    pub graph_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
-    pub matrix: Option<(MatrixSnapshot, std::time::SystemTime)>,
-    pub log_polling: bool,
-    pub log_reading: bool,
-    pub logs: Option<String>,
-    pub log_level: &'static str,
-    pub log_autoscroll: bool,
-    pub log_scroll: gpui::ScrollHandle,
-    pub log_anchor: gpui::ScrollAnchor,
     pub content_scroll: gpui::ScrollHandle,
     pub crl: Option<(u64, Vec<String>)>,
-    pub invite_token: Option<super::invite_modal::Invitation>,
-    pub invite_replace: bool,
-    pub confirm: Option<super::settings::Confirmation>,
     pub working: Option<&'static str>,
     focus: FocusHandle,
     _appearance: Subscription,
+}
+
+pub(super) struct DevicesState {
+    pub(super) search: Entity<InputState>,
+    pub(super) sort: super::devices::DeviceSort,
+    pub(super) hide_offline: bool,
+    pub(super) filter: super::devices::DeviceFilter,
+    pub(super) expanded: Option<u32>,
+    pub(super) ping: Option<Vec<PingResult>>,
+}
+
+pub(super) struct RouteEditorState {
+    pub(super) routes: Entity<InputState>,
+    pub(super) route_baseline: String,
+}
+
+pub(super) struct TopologyState {
+    pub(super) perspective: Option<Box<MeshSnapshot>>,
+    pub(super) graph_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub(super) matrix: Option<(MatrixSnapshot, std::time::SystemTime)>,
+}
+
+pub(super) struct InvitationState {
+    pub(super) invite_name: Entity<InputState>,
+    pub(super) invite_hours: Entity<InputState>,
+    pub(super) invite_relay: bool,
+    pub(super) invite_generation: u64,
+    pub(super) invite_ip: Entity<InputState>,
+    pub(super) invite_token: Option<super::invite_modal::Invitation>,
+    pub(super) invite_replace: bool,
+}
+
+pub(super) struct SettingsState {
+    pub(super) diagnosis_tab: usize,
+    pub(super) offline_import: bool,
+    pub(super) clear_identity: bool,
+    pub(super) confirm: Option<super::settings::Confirmation>,
+}
+
+pub(super) struct LogViewState {
+    pub(super) log_search: Entity<InputState>,
+    pub(super) log_polling: bool,
+    pub(super) log_reading: bool,
+    pub(super) logs: Option<String>,
+    pub(super) log_level: &'static str,
+    pub(super) log_autoscroll: bool,
+    pub(super) log_scroll: gpui::ScrollHandle,
+    pub(super) log_anchor: gpui::ScrollAnchor,
 }
 
 impl MainWindow {
@@ -96,41 +120,53 @@ impl MainWindow {
         }
         let content_scroll = gpui::ScrollHandle::new();
         Self {
-            log_anchor: gpui::ScrollAnchor::for_handle(content_scroll.clone()),
+            log_view: LogViewState {
+                log_search,
+                log_polling: false,
+                log_reading: false,
+                logs: None,
+                log_level: "全部",
+                log_autoscroll: true,
+                log_scroll: gpui::ScrollHandle::new(),
+                log_anchor: gpui::ScrollAnchor::for_handle(content_scroll.clone()),
+            },
+            settings: SettingsState {
+                diagnosis_tab: 0,
+                offline_import: false,
+                clear_identity: false,
+                confirm: None,
+            },
+            invitation: InvitationState {
+                invite_name,
+                invite_hours,
+                invite_relay: false,
+                invite_generation: 0,
+                invite_ip,
+                invite_token: None,
+                invite_replace: false,
+            },
+            topology: TopologyState {
+                perspective: None,
+                graph_bounds: Default::default(),
+                matrix: None,
+            },
+            route_editor: RouteEditorState {
+                routes,
+                route_baseline,
+            },
+            devices: DevicesState {
+                search,
+                sort: Default::default(),
+                hide_offline: false,
+                filter: Default::default(),
+                expanded: None,
+                ping: None,
+            },
             content_scroll,
             security: super::security::SecurityEditor::new(window, cx),
-            sort: Default::default(),
-            diagnosis_tab: 0,
-            hide_offline: false,
-            offline_import: false,
-            clear_identity: false,
             app,
-            search,
-            routes,
-            route_baseline,
             identity,
-            invite_name,
-            invite_ip,
-            invite_hours,
-            invite_relay: false,
-            invite_generation: 0,
-            log_search,
-            filter: Default::default(),
-            expanded: None,
-            ping: None,
-            perspective: None,
-            graph_bounds: Default::default(),
-            matrix: None,
-            log_polling: false,
-            log_reading: false,
-            logs: None,
-            log_level: "全部",
-            log_autoscroll: true,
-            log_scroll: gpui::ScrollHandle::new(),
             crl: None,
-            invite_token: None,
-            invite_replace: false,
-            confirm: None,
             working: None,
             focus,
             _appearance: appearance,
@@ -177,7 +213,7 @@ impl MainWindow {
             hypha_protocol::ControlRequest::Ping { target, count: 4 },
             |view, response, cx| {
                 if let hypha_protocol::ControlResponse::Ping { results } = response {
-                    view.ping = Some(results);
+                    view.devices.ping = Some(results);
                 } else {
                     view.toast("后台未返回 Ping 结果", true, cx);
                 }
@@ -200,12 +236,101 @@ impl MainWindow {
         if page == Page::Security {
             self.load_acl(cx);
         }
-        if page == Page::Settings && self.app.read(cx).settings_logs && !self.log_polling {
+        if page == Page::Settings && self.app.read(cx).settings_logs && !self.log_view.log_polling {
             self.start_log_polling(cx);
         }
     }
 
+    fn profile_list(&self, palette: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let app = self.app.read(cx);
+        let selected = app
+            .profile
+            .as_deref()
+            .unwrap_or(hypha_config::DEFAULT_PROFILE);
+        let ready = app.state.profiles_supported;
+        let enabled = !app.busy && self.working.is_none();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(title("网络"))
+                    .child(action(
+                        "add-network",
+                        "添加",
+                        palette,
+                        ButtonStyle::Ghost,
+                        enabled,
+                        cx.listener(|view, _, _, cx| {
+                            view.app.update(cx, |_, cx| {
+                                open(cx, WindowKind::Setup(SetupPurpose::AddProfile))
+                            })
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .id("network-list")
+                    .max_h(px(170.))
+                    .overflow_y_scroll()
+                    .children(app.state.profiles.iter().enumerate().map(|(i, profile)| {
+                        let name = profile.profile.clone();
+                        let toggle = name.clone();
+                        let active = profile.active || profile.reconnecting;
+                        let title = profile.network_name.clone().unwrap_or_else(|| name.clone());
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(6.))
+                            .children(profile.error.as_ref().map(|_| dot(palette.danger)))
+                            .child(
+                                segment_item(
+                                    ("select-network", i),
+                                    title,
+                                    palette,
+                                    selected == name,
+                                    enabled,
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.app.update(cx, |app, cx| {
+                                            app.select_profile(name.clone(), cx)
+                                        })
+                                    }),
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            )
+                            .child(button(
+                                ("toggle-network", i),
+                                if profile.reconnecting {
+                                    "取消重连"
+                                } else if active {
+                                    "断开"
+                                } else {
+                                    "连接"
+                                },
+                                palette,
+                                false,
+                                enabled
+                                    && ready
+                                    && (profile.error.is_none() || profile.reconnecting),
+                                cx.listener(move |view, _, _, cx| {
+                                    view.app.update(cx, |app, cx| {
+                                        app.toggle_profile(toggle.clone(), active, cx)
+                                    })
+                                }),
+                            ))
+                    })),
+            )
+    }
+
     fn sidebar(&self, palette: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let profiles =
+            (!self.app.read(cx).state.profiles.is_empty()).then(|| self.profile_list(palette, cx));
         let app = self.app.read(cx);
         let status = app.state.status.as_ref();
         let mesh = app.state.mesh.as_deref();
@@ -349,6 +474,7 @@ impl MainWindow {
                         }),
                 ),
             )
+            .children(profiles)
             .child(div().flex_1())
             .child(
                 card(palette)
@@ -438,6 +564,15 @@ impl gpui::Render for MainWindow {
             app.page
         };
         let state = app.state.clone();
+        let selected_profile = app
+            .profile
+            .as_deref()
+            .unwrap_or(hypha_config::DEFAULT_PROFILE);
+        let profile_offline = state.profiles_supported
+            && state
+                .profiles
+                .iter()
+                .any(|profile| profile.profile == selected_profile && !profile.active);
         let jump_to_logs = app.jump_to_logs && page == Page::Settings;
         let invite = app.invite && app.state.can_invite;
         let busy = app.busy;
@@ -447,27 +582,29 @@ impl gpui::Render for MainWindow {
             let changed_identity = self.identity != Some(status.self_id);
             let advertised = status.advertised_routes.join(", ");
             if changed_identity
-                || (self.routes.read(cx).value().as_str() == self.route_baseline
-                    && self.route_baseline != advertised)
+                || (self.route_editor.routes.read(cx).value().as_str()
+                    == self.route_editor.route_baseline
+                    && self.route_editor.route_baseline != advertised)
             {
-                self.routes.update(cx, |field, cx| {
+                self.route_editor.routes.update(cx, |field, cx| {
                     field.set_value(advertised.clone(), window, cx)
                 });
             }
-            self.route_baseline = advertised;
+            self.route_editor.route_baseline = advertised;
             if changed_identity {
                 self.identity = Some(status.self_id);
-                self.expanded = None;
-                self.perspective = None;
-                self.matrix = None;
-                self.ping = None;
+                self.devices.expanded = None;
+                self.topology.perspective = None;
+                self.topology.matrix = None;
+                self.devices.ping = None;
                 self.security.revoke = None;
-                self.invite_token = None;
-                self.invite_generation = self.invite_generation.wrapping_add(1);
+                self.invitation.invite_token = None;
+                self.invitation.invite_generation =
+                    self.invitation.invite_generation.wrapping_add(1);
             }
         }
         if jump_to_logs {
-            self.log_anchor.scroll_to(window, cx);
+            self.log_view.log_anchor.scroll_to(window, cx);
             let app = self.app.clone();
             window.on_next_frame(move |_, cx| app.update(cx, |app, _| app.jump_to_logs = false));
         }
@@ -477,11 +614,15 @@ impl gpui::Render for MainWindow {
                 .child(line_icon("network", palette.quiet, 22.))
                 .child(heading(if state.initial {
                     "正在连接后台服务…"
+                } else if profile_offline {
+                    "网络未连接"
                 } else {
                     "后台服务离线"
                 }))
                 .child(muted(
-                    if state.has_config {
+                    if profile_offline {
+                        "在网络列表中启用后，可查看此网络的设备、路由和安全策略。"
+                    } else if state.has_config {
                         "启动已保存的网络以恢复设备连接。"
                     } else {
                         "创建网络或使用邀请码连接设备。"
@@ -493,31 +634,33 @@ impl gpui::Render for MainWindow {
                         .flex()
                         .gap_2()
                         .flex_wrap()
-                        .child(button(
-                            "offline-setup",
-                            if state.has_config {
-                                "启动后台服务"
-                            } else {
-                                "设置 Hypha 网络"
-                            },
-                            palette,
-                            true,
-                            !busy,
-                            move |_, _, cx| {
-                                app.update(cx, |_, cx| {
-                                    open(cx, WindowKind::Setup { switching: false })
-                                })
-                            },
-                        ))
+                        .children((!profile_offline).then(|| {
+                            button(
+                                "offline-setup",
+                                if state.has_config {
+                                    "启动后台服务"
+                                } else {
+                                    "设置 Hypha 网络"
+                                },
+                                palette,
+                                true,
+                                !busy,
+                                move |_, _, cx| {
+                                    app.update(cx, |_, cx| {
+                                        open(cx, WindowKind::Setup(SetupPurpose::Default))
+                                    })
+                                },
+                            )
+                        }))
                         .child(action(
                             "offline-switch",
-                            "切换或加入网络",
+                            "添加网络",
                             palette,
                             ButtonStyle::Secondary,
                             !busy,
                             cx.listener(|view, _, _, cx| {
                                 view.app.update(cx, |_, cx| {
-                                    open(cx, WindowKind::Setup { switching: true })
+                                    open(cx, WindowKind::Setup(SetupPurpose::AddProfile))
                                 })
                             }),
                         )),
@@ -621,7 +764,9 @@ impl gpui::Render for MainWindow {
         let overlay = invite.then(|| self.invite_modal(palette, cx));
         let revoke = self.revoke_confirmation(palette, cx);
         let confirmation = self
+            .settings
             .confirm
+            .clone()
             .map(|action| self.confirmation(action, palette, cx));
         div()
             .track_focus(&self.focus)
@@ -647,14 +792,15 @@ impl gpui::Render for MainWindow {
             .on_action(cx.listener(|view, _: &ShowSettings, _, cx| view.go(Page::Settings, cx)))
             .on_action(cx.listener(|view, _: &FocusSearch, window, cx| {
                 view.go(Page::Devices, cx);
-                view.search
+                view.devices
+                    .search
                     .update(cx, |search, cx| search.focus(window, cx));
             }))
             .on_action(cx.listener(|view, _: &ClosePanel, _, cx| {
-                view.confirm = None;
+                view.settings.confirm = None;
                 view.security.revoke = None;
                 view.dismiss_invite(cx);
-                view.ping = None;
+                view.devices.ping = None;
                 cx.notify();
             }))
             .children(cfg!(windows).then(|| {
@@ -793,13 +939,13 @@ mod tests {
         });
         let scroll = visual.update(|_, cx| {
             main.update(cx, |main, cx| {
-                main.logs = Some(format!(
+                main.log_view.logs = Some(format!(
                     "INFO {}\n{}",
                     "x".repeat(8192),
                     "WARN sample\n".repeat(32)
                 ));
                 cx.notify();
-                main.log_scroll.clone()
+                main.log_view.log_scroll.clone()
             })
         });
         for expanded in [true, false] {

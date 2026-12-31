@@ -9,6 +9,7 @@
 - [组件与快速开始](#1-核心特性与组件架构)
 - [安装与升级](#3-多平台客户端安装与使用)
 - [子网、出口节点、MagicDNS 与设备安全](#4-核心进阶功能)
+- [同时连接多个网络](#46-同时连接多个网络)
 - [配置文件参考](#5-配置文件-nodetoml-参考)
 - [命令行速查](#6-命令行速查表)
 - [常见问题](#7-常见问题排查faq)
@@ -253,7 +254,7 @@ dns:
 - **IPv4 NAT**使用公网对端反射和节点配置中的 `stun_servers`。默认探测小米和哔哩哔哩的 STUN 服务器。将 `stun_servers` 设为 `[]` 可仅使用公网对端反射。一个探测目标可确认是否观察到地址或端口转换。不同公网 IP 的探测结果可区分端点无关与端点相关映射。探测结果不足时会显示“未知”或“类型待确认”。节点发布自己的探测结果，支持此功能的节点会沿 Mesh 传播，供设备列表和 `hyphactl status` 显示。
 - **路由与出口**可热切换全局出口和 `accept-routes`，查看远端子网并编辑本机通告。全局出口启用时会显示关闭按钮。
 - **拓扑与诊断**可从下拉框或拓扑节点切换视角，查看连线和 Dijkstra 路径。全网矩阵由用户按需加载，点击可达单元格可从行设备发起实测 Ping。
-- **设置与安全**可管理登录自启和托盘复制偏好，导入 CA 签名 ACL 文件、查看后台日志和复制诊断包。切换网络会先把当前配置备份为 `node.toml.bak`。
+- **设置与安全**可管理登录自启和托盘复制偏好，导入 CA 签名 ACL 文件、查看后台日志和复制诊断包。在侧栏「网络」中选择一个配置，即可查看该网络的设备、路由、拓扑和安全策略；连接或断开某个配置时，其他网络继续运行。
 
 ---
 
@@ -290,7 +291,64 @@ hyphactl acl apply acl.b64
 hyphactl acl status --json
 ```
 
+### 4.6 同时连接多个网络
+
+桌面端与系统服务升级后，原有 `node.toml` 会作为 `default` 网络继续使用。额外配置保存在同一目录下的 `profiles/<名称>.toml`。每个启用的网络都由同一个 `hyphad` 进程管理，并拥有独立的隧道、传输端口、路由和网络身份。后台启动时自动连接 `default`，并恢复上次主动启用的命名网络。主动断开或删除的命名配置会从自动恢复列表移除。
+
+在桌面主界面的「网络」列表选择「添加」，可以粘贴邀请码、导入节点配置，或创建新网络。填写独立的配置名称后保存，再点击该行的「连接」。点击名称可切换查看的网络，点击「断开」只关闭该行对应的隧道。旧后台若只支持单网，请先更新并重新注册系统服务。
+
+要替换默认网络，在「系统设置」中选择「切换默认网络」。后台服务会在启用新身份时重启，激活失败时会恢复原配置。要删除命名网络，先在侧栏断开并选中该网络，再到「系统设置」选择「删除网络」并确认。删除后会切回默认网络。
+
+以下示例假设默认网络已完成服务安装，且新网络使用独立的虚拟网段与 MagicDNS 后缀。
+
+```bash
+hyphactl profile add office ~/Downloads/office-node.toml
+# 也可以直接用邀请码保存一个新配置
+hyphactl --profile lab join '<邀请码>' --domain lab.internal
+
+hyphactl profile list
+hyphactl profile up office
+hyphactl profile up lab
+hyphactl --profile office status
+hyphactl --profile lab ping gateway
+hyphactl profile status --json
+hyphactl profile down office
+hyphactl profile remove office
+```
+
+也可用 `hyphactl --profile lab init --name gateway --network lab --cidr 10.66.0.0/16 --domain lab.internal` 创建命名网络。若默认网络使用自定义路径或 IPC 地址，各命令统一传入 `--config <默认配置>` 和 `--socket <IPC 路径>`。直接运行 `hyphad --config node.toml` 仍以旧单网模式启动，加上 `--profiles` 即可在前台托管多个配置。
+
+切换 Wi-Fi、热点或从休眠唤醒后，后台会检测地址变化，刷新传输和打洞状态，并重新寻找对端。TCP 回退会关闭长时间收不到帧的连接，在后台按退避间隔重拨。仍处于启用状态的隧道若意外退出，后台会先清理旧资源再尝试恢复。可在桌面网络列表点「取消重连」，或用 CLI 停止该配置。Windows 后台计划任务也会在进程崩溃后按一分钟间隔尝试重启。
+
+**并行连接规则**
+
+- 虚拟 CIDR、通告子网及已启用的远端子网不能与另一条活跃隧道的网段重叠。启动时发现重叠会拒绝启动。运行中通过 Gossip 新发现的冲突子网会跳过，并在路由状态中标出冲突配置。
+- 不同网络须采用不同的 MagicDNS 后缀。macOS 为新增网络分配独立的本地端口和 `/etc/resolver/<后缀>` 配置，Linux 的 systemd-resolved 按隧道接口设置后缀，Windows 使用按后缀配置的 NRPT 规则。若系统 DNS 配置失败，后台会报告原因，仍可用虚拟 IP 访问已连接的设备。
+- 固定 UDP 或 TCP 监听地址不能与另一条隧道抢占同一个端口。普通客户端可使用默认的 `0.0.0.0:0`，由操作系统分配端口。需要固定入口的中继可显式设置 `--listen` 或 `tcp_listen`。
+- 同一时刻只有一个 Profile 可以选用 Exit Node。切换前，在原网络运行 `hyphactl --profile <名称> set --exit-node none`，待系统确认拆分路由和 underlay 旁路清理完成，再在新网络启用出口。macOS 和 Windows 的自动路由管理限于 IPv4，「路由与出口」和 `hyphactl status` 会为可手动添加的远端子网提供参考命令。
+
+静态记录可以在网络连接时即时修改。修改命名网络的 DNS 后缀前，先断开该网络。
+
+```bash
+hyphactl --profile lab dns list
+hyphactl --profile lab dns add printer 192.168.16.25
+hyphactl --profile lab dns remove printer
+hyphactl profile down lab
+hyphactl --profile lab dns domain lab.example.test
+hyphactl profile up lab
+```
+
+使用管理员权限运行 `hyphactl init --name gateway --install` 或 `hyphactl join '<邀请码>' --install`，可以在创建或保存默认网络后直接安装并激活系统服务。后台支持签发邀请时，`hyphactl invite --name phone --qr` 会在终端显示可供 Android 客户端扫描的二维码。入网超时请核对邀请方是否在线、UDP 防火墙和入口地址，必要时使用 `--tcp-fallback`。邀请码明确过期或已被兑换时，请向管理员索取新邀请码。若邀请方已经重启，尚未兑换的旧邀请码也可能需要重新签发。
+
+---
+
 ## 5. 配置文件 `node.toml` 参考
+
+主 TOML 保存节点身份和基础配置。旧文件缺省的 schema 版本按 1 处理，仍可作为单文件导入。接收路由、通告、出口和静态 DNS 等运行偏好单独写入 `node.state.toml`，命名网络使用 `profiles/<名称>.state.toml`。后台加载主文件后只应用证书指纹匹配的旁路配置。替换身份时会忽略旧偏好，回滚恢复旧身份时可继续读取。备份当前网络及其偏好时，请同时保留这两份文件。
+
+`hyphactl config show` 可查看生效配置，支持 `--profile <名称>` 和 `--json`。节点私钥、CA 私钥和 HTTP Bearer Token 均显示为 `<redacted>`。桌面诊断报告使用同样的脱敏规则，原始后台日志可在日志页单独查看。
+
+Windows 新保存的身份文件和新建的命名配置目录使用受限 DACL。可显式运行 `hyphactl config seal`，使用本机 DPAPI 封装密钥，SYSTEM 后台服务可在用户未登录时读取。封装后的配置只能在原机器解密，跨机器迁移前可在原机器运行 `hyphactl config unseal`，再通过安全渠道拷贝恢复为明文的备份。其他平台依赖文件权限和离线 CA 存储。
 
 ```toml
 network_name = "main"                     # Mesh 网络名称
@@ -340,7 +398,9 @@ endpoints = ["203.0.113.10:51820"]
 | 用途 | 命令 |
 |---|---|
 | 建网、入网 | `hyphactl init --name gateway`、`hyphactl join <邀请码> --name laptop` |
-| 邀请设备 | `hyphactl invite --name laptop --token-only` |
+| 邀请设备 | `hyphactl invite --name laptop --token-only`、`hyphactl invite --name phone --qr` |
+| 多网络 | `hyphactl profile list`、`hyphactl profile add office office.toml`、`hyphactl profile up office`、`hyphactl profile down office`、`hyphactl --profile office status` |
+| 静态 DNS | `hyphactl dns list`、`hyphactl dns add printer 192.168.16.25`、`hyphactl dns remove printer` |
 | 查看身份与状态 | `hyphactl whoami --json`、`hyphactl status -v --watch 2` |
 | 路由与连通矩阵 | `hyphactl routes --json`、`hyphactl matrix` |
 | 本机或跨节点 Ping | `hyphactl ping laptop -c 4`、`hyphactl ping laptop --from gateway --json` |

@@ -33,6 +33,15 @@ pub struct RealTunDevice {
 #[cfg(not(target_os = "android"))]
 impl RealTunDevice {
     pub fn create(virtual_ip: Ipv4Addr, prefix: u8, mtu: u16) -> Result<Self> {
+        Self::create_for_profile(virtual_ip, prefix, mtu, None)
+    }
+
+    pub(crate) fn create_for_profile(
+        virtual_ip: Ipv4Addr,
+        prefix: u8,
+        mtu: u16,
+        _profile: Option<&str>,
+    ) -> Result<Self> {
         let builder = tun_rs::DeviceBuilder::new()
             .ipv4(virtual_ip, prefix, None)
             .mtu(mtu);
@@ -42,8 +51,16 @@ impl RealTunDevice {
         let dev = builder.build_async()?;
         // Rename the newly created adapter. Naming it in the builder can open an existing Wintun adapter.
         #[cfg(target_os = "windows")]
-        if let Err(error) = dev.set_name("Hypha") {
-            tracing::warn!(%error, "could not rename the Wintun adapter to Hypha; using its assigned name");
+        {
+            let name = match _profile {
+                Some(profile) if profile != hypha_config::DEFAULT_PROFILE => {
+                    format!("Hypha - {profile}")
+                }
+                _ => "Hypha".into(),
+            };
+            if let Err(error) = dev.set_name(&name) {
+                tracing::warn!(%error, %name, "could not rename the Wintun adapter; using its assigned name");
+            }
         }
         Ok(Self {
             dev: Arc::new(dev),

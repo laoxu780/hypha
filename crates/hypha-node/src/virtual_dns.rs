@@ -1,3 +1,5 @@
+use hypha_protocol::recover_lock;
+
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, RwLock},
@@ -43,7 +45,7 @@ impl VirtualDns {
                 IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             ]);
         }
-        *self.upstreams.write().unwrap() = upstreams;
+        *recover_lock(self.upstreams.write()) = upstreams;
     }
 
     pub(crate) fn intercept(
@@ -65,7 +67,7 @@ impl VirtualDns {
             return true;
         };
         let request = bytes.to_vec();
-        let upstreams = self.upstreams.read().unwrap().clone();
+        let upstreams = recover_lock(self.upstreams.read()).clone();
         let control = shared.control.clone();
         let tun = Arc::downgrade(tun);
         tokio::spawn(async move {

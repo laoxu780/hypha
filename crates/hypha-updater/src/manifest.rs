@@ -1,3 +1,4 @@
+use crate::error::{error, UpdateErrorKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -165,10 +166,18 @@ pub fn verify_with_key(
         envelope.schema_version == SCHEMA_VERSION && envelope.algorithm == "ed25519",
         "unsupported update signature envelope"
     );
-    let key = VerifyingKey::from_bytes(key)?;
-    let signature = Signature::from_slice(&STANDARD.decode(&envelope.signature_b64)?)?;
-    key.verify_strict(&signing_payload(bytes), &signature)
-        .context("release manifest signature verification failed")?;
+    let verify = || -> Result<()> {
+        let key = VerifyingKey::from_bytes(key)?;
+        let signature = Signature::from_slice(&STANDARD.decode(&envelope.signature_b64)?)?;
+        key.verify_strict(&signing_payload(bytes), &signature)?;
+        Ok(())
+    };
+    verify().map_err(|cause| {
+        error(
+            UpdateErrorKind::Integrity,
+            format!("release manifest signature verification failed: {cause:#}"),
+        )
+    })?;
     let manifest: Manifest =
         serde_json::from_slice(bytes).context("invalid v2 release manifest")?;
     manifest.validate(now)?;
@@ -238,11 +247,18 @@ impl Manifest {
         let signed = OffsetDateTime::parse(&self.published_at, &Rfc3339)?;
         let expiry = OffsetDateTime::parse(&self.expires_at, &Rfc3339)?;
         ensure!(expiry > signed, "invalid update publication interval");
-        ensure!(now < expiry, "update manifest has expired");
-        ensure!(
-            signed <= now + time::Duration::minutes(5),
-            "update publication time is in the future"
-        );
+        if now >= expiry {
+            return Err(error(
+                UpdateErrorKind::Expired,
+                "update manifest has expired",
+            ));
+        }
+        if signed > now + time::Duration::minutes(5) {
+            return Err(error(
+                UpdateErrorKind::PublicationInFuture,
+                "update publication time is in the future",
+            ));
+        }
         ensure!(
             !self.mirrors.is_empty() && !self.targets.is_empty(),
             "release must include mirrors and targets"
@@ -434,10 +450,12 @@ impl ReleaseTarget {
     pub fn verify_archive(&self, path: &Path) -> Result<()> {
         let (hash, size) = hash_file(path)?;
         ensure!(size == self.size, "archive size mismatch");
-        ensure!(
-            hash.eq_ignore_ascii_case(&self.sha256),
-            "archive SHA-256 mismatch"
-        );
+        if !hash.eq_ignore_ascii_case(&self.sha256) {
+            return Err(error(
+                UpdateErrorKind::Integrity,
+                "archive SHA-256 mismatch",
+            ));
+        }
         Ok(())
     }
 
@@ -459,10 +477,12 @@ impl ReleaseTarget {
             private_copy.write_all(&buf[..count])?;
         }
         ensure!(total == self.size, "archive size mismatch");
-        ensure!(
-            hex::encode(hash.finalize()).eq_ignore_ascii_case(&self.sha256),
-            "archive SHA-256 mismatch"
-        );
+        if !hex::encode(hash.finalize()).eq_ignore_ascii_case(&self.sha256) {
+            return Err(error(
+                UpdateErrorKind::Integrity,
+                "archive SHA-256 mismatch",
+            ));
+        }
         private_copy.sync_all()?;
         Ok(())
     }

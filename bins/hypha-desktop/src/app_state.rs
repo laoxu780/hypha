@@ -1,6 +1,8 @@
+use hypha_protocol::recover_lock;
+
 use std::future::Future;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, AnyWindowHandle, App, Context};
@@ -13,7 +15,7 @@ use tray_icon::TrayIconEvent;
 use crate::desktop::{self, Paths, Preferences, SetupInput, State, UpdateState};
 use crate::platform;
 use crate::tray::{Tray, TrayAction};
-use crate::views::{self, Page, WindowKind};
+use crate::views::{self, Page, SetupPurpose, WindowKind};
 
 pub struct Toast {
     pub id: u64,
@@ -41,6 +43,7 @@ struct TrayRefresh {
 
 pub struct AppState {
     pub paths: Paths,
+    pub profile: Option<String>,
     pub preferences: Preferences,
     pub state: State,
     pub update: UpdateState,
@@ -53,6 +56,7 @@ pub struct AppState {
     pub busy: bool,
     pub main: Option<AnyWindowHandle>,
     pub setup: Option<AnyWindowHandle>,
+    pub setup_purpose: Option<SetupPurpose>,
     #[cfg(not(target_os = "linux"))]
     pub popover: Option<AnyWindowHandle>,
     #[cfg(not(target_os = "linux"))]
@@ -187,6 +191,7 @@ fn observe_window_closes(state: &gpui::Entity<AppState>, cx: &mut App) {
                 }
                 if state.setup.is_some_and(|window| window.window_id() == id) {
                     state.setup = None;
+                    state.setup_purpose = None;
                 }
                 #[cfg(not(target_os = "linux"))]
                 if state.popover.is_some_and(|window| window.window_id() == id) {
@@ -214,6 +219,7 @@ impl AppState {
         Self {
             preferences: Preferences::load(&paths),
             paths,
+            profile: None,
             runtime,
             tray,
             state: State {
@@ -230,6 +236,7 @@ impl AppState {
             busy: false,
             main: None,
             setup: None,
+            setup_purpose: None,
             #[cfg(not(target_os = "linux"))]
             popover: None,
             #[cfg(not(target_os = "linux"))]
@@ -286,7 +293,7 @@ impl AppState {
                 self.page = Page::Settings;
                 views::open(cx, WindowKind::Main);
             }
-            Some(TrayAction::Setup) => views::open(cx, WindowKind::Setup { switching: false }),
+            Some(TrayAction::Setup) => views::open(cx, WindowKind::Setup(SetupPurpose::Default)),
             Some(TrayAction::Copy(text)) => self.copy(text, true, cx),
             #[cfg(not(target_os = "macos"))]
             Some(TrayAction::Invite) => {
@@ -416,11 +423,12 @@ impl AppState {
     fn poll_loop(&mut self, mut open: bool, cx: &mut Context<Self>) {
         let timer = cx.background_executor().clone();
         cx.spawn(async move |entity, cx| loop {
-            let Ok((runtime, paths, visible, generation, probe, busy)) =
+            let Ok((runtime, paths, profile, visible, generation, probe, busy)) =
                 entity.update(cx, |state, _| {
                     (
                         state.runtime.handle().clone(),
                         state.paths.clone(),
+                        state.profile.clone(),
                         state.panel_visible() || open,
                         state.generation,
                         state.dns_probe.clone(),
@@ -433,7 +441,8 @@ impl AppState {
             if !busy {
                 let result = runtime
                     .spawn(async move {
-                        let mut state = desktop::query_with_mesh(&paths, visible).await;
+                        let mut state =
+                            desktop::query_profile(&paths, profile.as_deref(), visible).await;
                         let mut probe = probe;
                         if let Some(status) = state
                             .status
@@ -488,7 +497,7 @@ impl AppState {
                                 || (!state.preferences.offered_setup
                                     && state.state.status.is_none()))
                         {
-                            views::open(cx, WindowKind::Setup { switching: false });
+                            views::open(cx, WindowKind::Setup(SetupPurpose::Default));
                         }
                         if state.preferences.auto_check_updates
                             && Instant::now() >= state.next_update
@@ -514,6 +523,147 @@ impl AppState {
         self.runtime.spawn(job)
     }
 
+    pub fn select_profile(&mut self, profile: String, cx: &mut Context<Self>) {
+        let profile = (profile != hypha_config::DEFAULT_PROFILE).then_some(profile);
+        if self.profile == profile || self.busy {
+            return;
+        }
+        self.profile = profile;
+        self.invite = false;
+        let profiles = self.state.profiles.clone();
+        self.state.status = None;
+        self.state.mesh = None;
+        self.state.has_ca_key = false;
+        self.state.can_invite = false;
+        let paths = self.paths.clone();
+        let selected = self.profile.clone();
+        let query = self
+            .runtime
+            .spawn(async move { desktop::query_profile(&paths, selected.as_deref(), true).await });
+        self.state.profiles = profiles;
+        self.run(
+            async move { Ok(query.await?) },
+            |app, snapshot, _| app.state = snapshot,
+            cx,
+        );
+    }
+
+    pub fn profile_config(&self) -> PathBuf {
+        let id = self
+            .profile
+            .as_deref()
+            .and_then(|name| hypha_config::ProfileId::new(name).ok())
+            .unwrap_or_default();
+        hypha_config::ProfileStore::new(self.paths.config.clone()).path(&id)
+    }
+
+    pub fn toggle_profile(&mut self, profile: String, active: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let socket = self
+            .state
+            .socket
+            .clone()
+            .unwrap_or_else(|| self.paths.socket());
+        let request = if active {
+            ControlRequest::StopProfile { profile }
+        } else {
+            ControlRequest::StartProfile { profile }
+        };
+        let paths = self.paths.clone();
+        let selected = self.profile.clone();
+        let job = self.runtime.spawn(async move {
+            desktop::request(&socket, request).await?;
+            Ok(desktop::query_profile(&paths, selected.as_deref(), true).await)
+        });
+        self.run(
+            async move { job.await? },
+            move |app, snapshot, cx| {
+                app.state = snapshot;
+                app.toast(
+                    if active {
+                        "网络已断开"
+                    } else {
+                        "网络已连接"
+                    },
+                    false,
+                    cx,
+                );
+            },
+            cx,
+        );
+    }
+
+    pub fn remove_profile(&mut self, id: hypha_config::ProfileId, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.state.profiles.iter().any(|profile| {
+            profile.profile == id.as_str() && (profile.active || profile.reconnecting)
+        }) {
+            self.toast("请先断开此网络，再删除配置", true, cx);
+            return;
+        }
+        let paths = self.paths.clone();
+        let socket = self.state.socket.clone();
+        let job = self
+            .runtime
+            .spawn(async move { desktop::remove_profile(&paths, socket, &id).await });
+        self.run(
+            async move { job.await? },
+            |app, snapshot, cx| {
+                app.profile = None;
+                app.invite = false;
+                app.state = snapshot;
+                app.toast("网络已删除", false, cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn add_profile(&mut self, name: String, setup: SetupInput, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let id = match hypha_config::ProfileId::new(&name) {
+            Ok(id) if !id.is_default() => id,
+            _ => {
+                self.toast(
+                    "请输入以小写字母开头的配置名称，可用小写字母、数字、短横线和下划线。",
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
+        let paths = self.paths.clone();
+        let store = hypha_config::ProfileStore::new(paths.config.clone());
+        let job = self.runtime.spawn(async move {
+            anyhow::ensure!(
+                !store.path(&id).exists(),
+                "配置「{id}」已存在，请换一个名称"
+            );
+            let config = desktop::build_identity(setup, None).await?;
+            store.add(&id, &config).context("无法保存网络配置")?;
+            let snapshot = desktop::query_profile(&paths, Some(id.as_str()), true).await;
+            Ok((id.to_string(), snapshot))
+        });
+        self.run(
+            async move { job.await? },
+            |app, (id, snapshot), cx| {
+                app.profile = Some(id);
+                app.state = snapshot;
+                if let Some(window) = app.setup.take() {
+                    app.setup_purpose = None;
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+                app.toast("网络已保存，可在网络列表中启用。", false, cx);
+            },
+            cx,
+        );
+    }
+
     pub fn control(
         &self,
         request: ControlRequest,
@@ -523,6 +673,7 @@ impl AppState {
             .socket
             .clone()
             .unwrap_or_else(|| self.paths.socket());
+        let request = request.for_profile(self.profile.as_deref());
         self.runtime
             .spawn(async move { desktop::request(&socket, request).await })
     }
@@ -535,12 +686,16 @@ impl AppState {
         let job = self.control(request);
         let paths = self.paths.clone();
         let runtime = self.runtime.handle().clone();
+        let profile = self.profile.clone();
         self.run(
             async move {
                 job.await??;
-                let state = runtime
-                    .spawn(async move { desktop::query(&paths).await })
-                    .await?;
+                let state =
+                    runtime
+                        .spawn(async move {
+                            desktop::query_profile(&paths, profile.as_deref(), true).await
+                        })
+                        .await?;
                 Ok(state)
             },
             |state, state_after, cx| {
@@ -610,6 +765,7 @@ impl AppState {
                 state.busy = false;
                 match result {
                     Ok((result, snapshot)) => {
+                        state.profile = None;
                         state.state = snapshot;
                         match result {
                             Ok(status) => {
@@ -648,12 +804,7 @@ impl AppState {
                 .and_then(|result| result);
             let _ = entity.update(cx, |state, cx| {
                 state.update.checking = false;
-                state.update.last_checked_at = Some(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                );
+                state.update.last_checked_at = Some(hypha_config::now_unix_secs());
                 match result {
                     Ok((info, cached)) => {
                         let message =
@@ -715,7 +866,7 @@ impl AppState {
         let worker_progress = progress.clone();
         let job = self.runtime.spawn_blocking(move || {
             hypha_updater::stage(&info, &hypha_updater::stage::cache_dir()?, &mut |sample| {
-                *worker_progress.lock().unwrap() = Some(sample);
+                *recover_lock(worker_progress.lock()) = Some(sample);
                 !cancel.load(Ordering::Relaxed)
             })
         });
@@ -723,7 +874,7 @@ impl AppState {
         cx.spawn(async move |entity, cx| {
             while !job.is_finished() {
                 timer.timer(Duration::from_millis(100)).await;
-                let sample = *progress.lock().unwrap();
+                let sample = *recover_lock(progress.lock());
                 let _ = entity.update(cx, |state, cx| {
                     state.update.progress = sample;
                     state.refresh(cx);

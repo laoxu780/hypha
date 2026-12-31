@@ -15,10 +15,10 @@ pub(super) struct Invitation {
 
 impl MainWindow {
     pub(super) fn dismiss_invite(&mut self, cx: &mut Context<Self>) {
-        self.invite_generation = self.invite_generation.wrapping_add(1);
-        self.invite_token = None;
-        self.invite_replace = false;
-        self.invite_relay = false;
+        self.invitation.invite_generation = self.invitation.invite_generation.wrapping_add(1);
+        self.invitation.invite_token = None;
+        self.invitation.invite_replace = false;
+        self.invitation.invite_relay = false;
         self.app.update(cx, |app, cx| {
             app.invite = false;
             cx.notify();
@@ -26,15 +26,21 @@ impl MainWindow {
     }
 
     pub fn invite_modal(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let name = self.invite_name.read(cx).value().trim().to_lowercase();
-        let ip = self.invite_ip.read(cx).value().trim().to_owned();
+        let name = self
+            .invitation
+            .invite_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let ip = self.invitation.invite_ip.read(cx).value().trim().to_owned();
         let ip_value = (!ip.is_empty())
             .then(|| ip.parse::<std::net::Ipv4Addr>())
             .transpose();
         if ip_value.as_ref().ok().and_then(|ip| *ip).is_none() {
-            self.invite_replace = false;
+            self.invitation.invite_replace = false;
         }
-        let hours = self.invite_hours.read(cx).value();
+        let hours = self.invitation.invite_hours.read(cx).value();
         let ttl = hours
             .trim()
             .parse::<u64>()
@@ -43,12 +49,16 @@ impl MainWindow {
             .and_then(|hours| hours.checked_mul(3600))
             .filter(|ttl| hypha_config::now_unix_secs().checked_add(*ttl).is_some());
         let name_valid = desktop::validate_name(&name).is_ok();
-        let replace = self.invite_replace;
-        let relay = self.invite_relay;
-        let generation = self.invite_generation;
+        let replace = self.invitation.invite_replace;
+        let relay = self.invitation.invite_relay;
+        let generation = self.invitation.invite_generation;
         let app = self.app.read(cx);
         let enabled = app.state.can_invite && self.working.is_none() && !app.busy;
-        let result = self.invite_token.clone().filter(|_| app.state.can_invite);
+        let result = self
+            .invitation
+            .invite_token
+            .clone()
+            .filter(|_| app.state.can_invite);
         let field = |label, input: Input| {
             div()
                 .flex()
@@ -85,7 +95,7 @@ impl MainWindow {
                                 cx.listener(|view, _, _, cx| view.dismiss_invite(cx)),
                             )),
                     )
-                    .child(field("设备名称", Input::new(&self.invite_name)))
+                    .child(field("设备名称", Input::new(&self.invitation.invite_name)))
                     .children(
                         (!name.is_empty() && !name_valid).then(|| {
                             callout("设备名称须为合法的 DNS 标签。", p.danger, p.danger_soft)
@@ -96,10 +106,15 @@ impl MainWindow {
                             .flex()
                             .gap_2()
                             .child(
-                                field("固定虚拟 IP（选填）", Input::new(&self.invite_ip)).flex_1(),
+                                field(
+                                    "固定虚拟 IP（选填）",
+                                    Input::new(&self.invitation.invite_ip),
+                                )
+                                .flex_1(),
                             )
                             .child(
-                                field("有效期（小时）", Input::new(&self.invite_hours)).w(px(110.)),
+                                field("有效期（小时）", Input::new(&self.invitation.invite_hours))
+                                    .w(px(110.)),
                             ),
                     )
                     .children(
@@ -126,7 +141,8 @@ impl MainWindow {
                                         replace,
                                         enabled && !ip.is_empty() && ip_value.is_ok(),
                                         cx.listener(|view, _, _, cx| {
-                                            view.invite_replace = !view.invite_replace;
+                                            view.invitation.invite_replace =
+                                                !view.invitation.invite_replace;
                                             cx.notify();
                                         }),
                                     ),
@@ -143,7 +159,8 @@ impl MainWindow {
                                         relay,
                                         enabled,
                                         cx.listener(|view, _, _, cx| {
-                                            view.invite_relay = !view.invite_relay;
+                                            view.invitation.invite_relay =
+                                                !view.invitation.invite_relay;
                                             cx.notify();
                                         }),
                                     ),
@@ -162,7 +179,7 @@ impl MainWindow {
                             let (Ok(ip), Some(ttl_secs)) = (ip_value.as_ref(), ttl) else {
                                 return;
                             };
-                            view.invite_token = None;
+                            view.invitation.invite_token = None;
                             view.perform(
                                 "正在签发邀请…",
                                 ControlRequest::CreateInvite {
@@ -173,7 +190,7 @@ impl MainWindow {
                                     replace,
                                 },
                                 move |view, response, cx| {
-                                    if view.invite_generation != generation
+                                    if view.invitation.invite_generation != generation
                                         || !view.app.read(cx).invite
                                     {
                                         return;
@@ -184,7 +201,7 @@ impl MainWindow {
                                             assigned_ip,
                                             expires_at,
                                         } => {
-                                            view.invite_token = Some(Invitation {
+                                            view.invitation.invite_token = Some(Invitation {
                                                 token,
                                                 ip: assigned_ip,
                                                 expires_at,

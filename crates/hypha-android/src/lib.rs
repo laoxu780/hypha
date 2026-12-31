@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+use hypha_protocol::recover_lock;
+
 use std::{
     collections::VecDeque,
     io::{self, Write},
@@ -143,7 +145,7 @@ impl HyphaAndroidEngine {
         device_name: Option<String>,
     ) -> std::result::Result<String, AndroidError> {
         let token = validated_invite(&input)?;
-        let active = self.active.lock().unwrap();
+        let active = recover_lock(self.active.lock());
         if active.is_some() {
             return Err(anyhow::anyhow!("stop VPN before joining another network").into());
         }
@@ -182,7 +184,7 @@ impl HyphaAndroidEngine {
         initial_tun_fd: i32,
         upstream_dns: Vec<String>,
     ) -> std::result::Result<(), AndroidError> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = recover_lock(self.active.lock());
         let _runtime = self.runtime.enter();
         // Always consume a detached fd, including a repeated start or failed config load.
         let initial_tun = if initial_tun_fd >= 0 {
@@ -239,7 +241,7 @@ impl HyphaAndroidEngine {
     }
 
     pub fn stop(&self) {
-        let mut active = self.active.lock().unwrap();
+        let mut active = recover_lock(self.active.lock());
         if let Some(service) = active.take() {
             self.runtime.block_on(service.stop());
         }
@@ -248,7 +250,7 @@ impl HyphaAndroidEngine {
     }
 
     pub fn rebuild_routes(&self) {
-        if let Some(active) = self.active.lock().unwrap().as_ref() {
+        if let Some(active) = recover_lock(self.active.lock()).as_ref() {
             active.rebuild.notify_one();
         }
     }
@@ -272,7 +274,7 @@ impl HyphaAndroidEngine {
     }
 
     pub fn recent_logs(&self, max_lines: u32) -> String {
-        let ring = LOGS.lock().unwrap();
+        let ring = recover_lock(LOGS.lock());
         ring.iter()
             .skip(ring.len().saturating_sub(max_lines as usize))
             .cloned()
@@ -299,7 +301,7 @@ impl HyphaAndroidEngine {
     }
 
     pub fn forget_identity(&self) -> std::result::Result<(), AndroidError> {
-        let active = self.active.lock().unwrap();
+        let active = recover_lock(self.active.lock());
         if active.is_some() {
             return Err(anyhow::anyhow!("stop VPN before forgetting the identity").into());
         }
@@ -313,9 +315,7 @@ impl HyphaAndroidEngine {
 
 impl HyphaAndroidEngine {
     fn node(&self) -> Option<HyphaNodeHandle> {
-        self.active
-            .lock()
-            .unwrap()
+        recover_lock(self.active.lock())
             .as_ref()
             .map(|active| active.node.clone())
     }
@@ -416,7 +416,7 @@ impl Write for LineBuffer {
 
 impl Drop for LineBuffer {
     fn drop(&mut self) {
-        let mut log = LOGS.lock().unwrap();
+        let mut log = recover_lock(LOGS.lock());
         if log.len() == 256 {
             log.pop_front();
         }

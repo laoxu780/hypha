@@ -9,6 +9,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use ureq::http::Uri;
 
+use crate::error::{attempts_failed, error, UpdateErrorKind};
 use crate::manifest::{ReleaseTarget, MAX_METADATA_BYTES};
 
 pub(crate) fn validate_url(url: &str) -> Result<Uri> {
@@ -95,11 +96,14 @@ fn get(
 
 pub(crate) fn fetch_metadata(url: &str) -> Result<Vec<u8>> {
     let response = get(url, None, Duration::from_secs(30))?;
-    ensure!(
-        response.status() == 200,
-        "update metadata HTTP {}",
-        response.status()
-    );
+    let status = response.status();
+    if status == 404 {
+        return Err(error(
+            UpdateErrorKind::MetadataUnavailable,
+            format!("update metadata HTTP {status}"),
+        ));
+    }
+    ensure!(status == 200, "update metadata HTTP {status}");
     let mut bytes = Vec::new();
     response
         .into_body()
@@ -162,10 +166,10 @@ pub(crate) fn download(
         match outcome {
             Ok(()) => return Ok(()),
             Err(error) if error.is::<DownloadCancelled>() => return Err(error),
-            Err(error) => errors.push(format!("mirror {}: {error:#}", index + 1)),
+            Err(error) => errors.push(error.context(format!("mirror {}", index + 1))),
         }
     }
-    bail!("all update mirrors failed: {}", errors.join("; "))
+    Err(attempts_failed("all update mirrors failed", errors))
 }
 
 fn download_from(

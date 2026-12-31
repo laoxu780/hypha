@@ -11,6 +11,7 @@ use hypha_transport::Transport;
 use crate::{config::now_unix_secs, state::SharedNode};
 
 const REPORT_LIFETIME: u64 = 90;
+const REPORT_RENEWAL: Duration = Duration::from_secs(45);
 const SAMPLE_LIFETIME: Duration = Duration::from_secs(45);
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -33,6 +34,7 @@ pub(crate) struct NatStatus {
     pings: HashMap<u64, (NodeId, SocketAddr, Instant)>,
     pub(crate) stun_requests: HashMap<[u8; 12], (SocketAddr, Instant)>,
     reports: HashMap<NodeId, NatReport>,
+    local_report: Option<(NatReport, Instant)>,
 }
 
 impl NatStatus {
@@ -146,26 +148,78 @@ impl NatStatus {
     }
 }
 
+pub(crate) async fn send_cached_nat_reports(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    target: (NodeId, SocketAddr),
+    wanted: Option<&[NodeId]>,
+) {
+    let (local, reports) = {
+        let ctrl = shared.control.read().await;
+        let now = now_unix_secs();
+        let reports: Vec<_> = ctrl
+            .nat
+            .reports
+            .values()
+            .chain(ctrl.nat.local_report.iter().map(|(report, _)| report))
+            .filter(|report| {
+                report.node_id != target.0
+                    && !ctrl.router.is_revoked(report.node_id)
+                    && wanted.is_none_or(|ids| ids.contains(&report.node_id))
+                    && report_is_current(report, now)
+            })
+            .cloned()
+            .collect();
+        (ctrl.router.local_id(), reports)
+    };
+    for report in reports {
+        send_report(transport, &report, local, target).await;
+    }
+}
+
+async fn send_report(
+    transport: &Arc<dyn Transport>,
+    report: &NatReport,
+    local: NodeId,
+    (id, addr): (NodeId, SocketAddr),
+) {
+    if let Ok(payload) = bincode::serialize(report) {
+        let packet = Packet::new(PacketHeader::new(MsgType::NatReport, local, id, 0), payload);
+        let _ = transport.send_to(&packet.encode(), addr).await;
+    }
+}
+
 fn report_is_current(report: &NatReport, now: u64) -> bool {
     report.timestamp <= now.saturating_add(30)
         && now.saturating_sub(report.timestamp) <= REPORT_LIFETIME
 }
 
 pub(crate) async fn publish_nat_report(shared: &SharedNode, transport: &Arc<dyn Transport>) {
-    let mut report = {
-        let ctrl = shared.control.read().await;
+    let report = {
+        let mut ctrl = shared.control.write().await;
         if ctrl.router.direct_links().is_empty() {
             return;
         }
-        NatReport {
-            node_id: ctrl.router.local_id(),
-            timestamp: now_unix_secs(),
-            nat_type: ctrl.nat.local_type(),
-            signature: Vec::new(),
+        let now = now_unix_secs();
+        let nat_type = ctrl.nat.local_type();
+        if ctrl.nat.local_report.as_ref().is_some_and(|(last, sent)| {
+            last.timestamp == now
+                || (report_is_current(last, now)
+                    && last.nat_type == nat_type
+                    && sent.elapsed() < REPORT_RENEWAL)
+        }) {
+            return;
         }
+        let mut report = NatReport {
+            node_id: ctrl.router.local_id(),
+            timestamp: now,
+            nat_type,
+            signature: Vec::new(),
+        };
+        sign_nat_report(ctrl.router.local_ed25519_secret(), &mut report);
+        ctrl.nat.local_report = Some((report.clone(), Instant::now()));
+        report
     };
-    let secret = shared.data.read().await.local_ed25519_secret;
-    sign_nat_report(&secret, &mut report);
     flood_nat_report(shared, transport, &report, None).await;
 }
 

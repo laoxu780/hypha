@@ -1,9 +1,13 @@
+use arc_swap::{ArcSwap, ArcSwapOption};
+use hypha_protocol::recover_lock;
+
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -12,7 +16,8 @@ use hypha_protocol::{
     compile_policy, eval_compiled, AclAction, AclMode, CompiledPolicy, NodeId, SignedAclPolicy,
 };
 
-const MAX_CONNTRACK_ENTRIES: usize = 16_384;
+const CONNTRACK_SHARDS: usize = 16;
+const MAX_CONNTRACK_ENTRIES: usize = 16_384 / CONNTRACK_SHARDS;
 const TCP_CONNTRACK_TTL: Duration = Duration::from_secs(300);
 const UDP_CONNTRACK_TTL: Duration = Duration::from_secs(60);
 const ICMP_CONNTRACK_TTL: Duration = Duration::from_secs(15);
@@ -127,7 +132,7 @@ impl ConntrackTable {
         }
     }
 
-    fn record_outbound(&mut self, pkt: &ParsedIpPacket) {
+    fn record_outbound(&mut self, key: FlowKey) {
         let now = Instant::now();
         if self.entries.len() >= MAX_CONNTRACK_ENTRIES
             || self.last_sweep.elapsed() >= Duration::from_secs(30)
@@ -143,30 +148,16 @@ impl ConntrackTable {
                 }
             }
         }
-        let key = FlowKey {
-            proto: pkt.proto,
-            local_ip: pkt.src_ip,
-            local_port: pkt.src_port,
-            remote_ip: pkt.dst_ip,
-            remote_port: pkt.dst_port,
-        };
         self.entries
-            .insert(key, now + Self::ttl_for_proto(pkt.proto));
+            .insert(key, now + Self::ttl_for_proto(key.proto));
     }
 
     /// Checks whether an incoming packet matches a previously allowed outbound flow (reverse 5-tuple).
-    fn check_return_traffic(&mut self, pkt: &ParsedIpPacket) -> bool {
-        let rev_key = FlowKey {
-            proto: pkt.proto,
-            local_ip: pkt.dst_ip,
-            local_port: pkt.dst_port,
-            remote_ip: pkt.src_ip,
-            remote_port: pkt.src_port,
-        };
+    fn check_return_traffic(&mut self, rev_key: FlowKey) -> bool {
         let now = Instant::now();
         if let Some(exp) = self.entries.get_mut(&rev_key) {
             if *exp > now {
-                *exp = now + Self::ttl_for_proto(pkt.proto);
+                *exp = now + Self::ttl_for_proto(rev_key.proto);
                 return true;
             }
             self.entries.remove(&rev_key);
@@ -179,7 +170,50 @@ impl ConntrackTable {
     }
 }
 
-#[derive(Debug, Clone)]
+struct Conntrack([Mutex<ConntrackTable>; CONNTRACK_SHARDS]);
+
+impl Conntrack {
+    fn new() -> Self {
+        Self(std::array::from_fn(|_| Mutex::new(ConntrackTable::new())))
+    }
+
+    fn shard(&self, key: &FlowKey) -> &Mutex<ConntrackTable> {
+        let mut hash = DefaultHasher::new();
+        key.hash(&mut hash);
+        &self.0[hash.finish() as usize % CONNTRACK_SHARDS]
+    }
+
+    fn record_outbound(&self, pkt: &ParsedIpPacket) {
+        let key = FlowKey {
+            proto: pkt.proto,
+            local_ip: pkt.src_ip,
+            local_port: pkt.src_port,
+            remote_ip: pkt.dst_ip,
+            remote_port: pkt.dst_port,
+        };
+        recover_lock(self.shard(&key).lock()).record_outbound(key);
+    }
+
+    fn check_return_traffic(&self, pkt: &ParsedIpPacket) -> bool {
+        let key = FlowKey {
+            proto: pkt.proto,
+            local_ip: pkt.dst_ip,
+            local_port: pkt.dst_port,
+            remote_ip: pkt.src_ip,
+            remote_port: pkt.src_port,
+        };
+        recover_lock(self.shard(&key).lock()).check_return_traffic(key)
+    }
+
+    fn len(&self) -> usize {
+        self.0
+            .iter()
+            .map(|shard| recover_lock(shard.lock()).len())
+            .sum()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerAclIdentity {
     pub node_id: NodeId,
     pub name: String,
@@ -190,21 +224,28 @@ pub struct PeerAclIdentity {
 
 pub use hypha_protocol::AclStatusSnapshot;
 
+#[derive(PartialEq, Eq)]
+struct IndexedPeer {
+    identity: PeerAclIdentity,
+    name_lower: String,
+}
+
 struct PeerDirectory {
     local_id: NodeId,
     local_name_lower: String,
     local_ip: Ipv4Addr,
-    by_id: HashMap<NodeId, PeerAclIdentity>,
+    by_id: HashMap<NodeId, IndexedPeer>,
     ip_to_name_lower: HashMap<Ipv4Addr, String>,
     mesh_ips: HashSet<Ipv4Addr>,
 }
 
 /// Thread-safe, lock-minimized Mesh ACL & Stateful Conntrack Engine.
-/// Hot-path dataplane calls use read-locks for policy & peer metadata and atomic counters!
+/// Packet checks read policy and peer metadata from atomic snapshots.
 pub struct AclEngine {
-    policy: RwLock<Option<CompiledPolicy>>,
-    peers: RwLock<PeerDirectory>,
-    conntrack: Mutex<ConntrackTable>,
+    policy: ArcSwapOption<CompiledPolicy>,
+    policy_writer: Mutex<()>,
+    peers: ArcSwap<PeerDirectory>,
+    conntrack: Conntrack,
     allowed_packets: AtomicU64,
     denied_packets: AtomicU64,
     spoof_dropped: AtomicU64,
@@ -224,9 +265,10 @@ impl AclEngine {
             .insert(local_ip, dir.local_name_lower.clone());
         dir.mesh_ips.insert(local_ip);
         Self {
-            policy: RwLock::new(None),
-            peers: RwLock::new(dir),
-            conntrack: Mutex::new(ConntrackTable::new()),
+            policy: ArcSwapOption::empty(),
+            policy_writer: Mutex::new(()),
+            peers: ArcSwap::from_pointee(dir),
+            conntrack: Conntrack::new(),
             allowed_packets: AtomicU64::new(0),
             denied_packets: AtomicU64::new(0),
             spoof_dropped: AtomicU64::new(0),
@@ -234,37 +276,54 @@ impl AclEngine {
     }
 
     pub fn update_peers(&self, list: Vec<PeerAclIdentity>) {
-        let mut dir = self.peers.write().unwrap();
-        let local_ip = dir.local_ip;
-        let local_name = dir.local_name_lower.clone();
-        dir.by_id.clear();
-        dir.ip_to_name_lower.clear();
-        dir.mesh_ips.clear();
-        dir.ip_to_name_lower.insert(local_ip, local_name);
-        dir.mesh_ips.insert(local_ip);
-        for p in list {
-            let lower = p.name.to_lowercase();
-            dir.ip_to_name_lower.insert(p.virtual_ip, lower);
-            dir.mesh_ips.insert(p.virtual_ip);
-            dir.by_id.insert(p.node_id, p);
+        let current = self.peers.load();
+        if list.len() == current.by_id.len()
+            && list.iter().all(|p| {
+                current
+                    .by_id
+                    .get(&p.node_id)
+                    .is_some_and(|old| old.identity == *p)
+            })
+        {
+            return;
         }
+        let mut dir = PeerDirectory {
+            local_id: current.local_id,
+            local_ip: current.local_ip,
+            local_name_lower: current.local_name_lower.clone(),
+            by_id: HashMap::with_capacity(list.len()),
+            ip_to_name_lower: HashMap::with_capacity(list.len() + 1),
+            mesh_ips: HashSet::with_capacity(list.len() + 1),
+        };
+        dir.ip_to_name_lower
+            .insert(dir.local_ip, dir.local_name_lower.clone());
+        dir.mesh_ips.insert(dir.local_ip);
+        for identity in list {
+            let name_lower = identity.name.to_lowercase();
+            dir.ip_to_name_lower
+                .insert(identity.virtual_ip, name_lower.clone());
+            dir.mesh_ips.insert(identity.virtual_ip);
+            dir.by_id.insert(
+                identity.node_id,
+                IndexedPeer {
+                    identity,
+                    name_lower,
+                },
+            );
+        }
+        self.peers.store(Arc::new(dir));
     }
 
     pub fn current_seq(&self) -> u64 {
         self.policy
-            .read()
-            .unwrap()
+            .load()
             .as_ref()
             .map(|p| p.signed.seq)
             .unwrap_or(0)
     }
 
     pub fn signed_policy(&self) -> Option<SignedAclPolicy> {
-        self.policy
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|p| p.signed.clone())
+        self.policy.load().as_ref().map(|p| p.signed.clone())
     }
 
     /// Verifies CA signature + monotonic `seq`, installs the policy atomically, and optionally
@@ -277,7 +336,8 @@ impl AclEngine {
     ) -> Result<bool> {
         verify_acl_policy(ca_pub, &signed)
             .map_err(|e| anyhow!("ACL CA signature verification failed: {e}"))?;
-        let mut policy = self.policy.write().unwrap();
+        let _writer = recover_lock(self.policy_writer.lock());
+        let policy = self.policy.load();
         if signed.seq <= policy.as_ref().map_or(0, |current| current.signed.seq) {
             return Ok(false);
         }
@@ -294,7 +354,7 @@ impl AclEngine {
             "installed CA-signed Mesh ACL policy"
         );
         let compiled = compile_policy(signed);
-        *policy = Some(compiled);
+        self.policy.store(Some(Arc::new(compiled)));
         Ok(true)
     }
 
@@ -335,17 +395,17 @@ impl AclEngine {
         let Some(pkt) = ParsedIpPacket::parse(raw_ip) else {
             return true;
         };
-        let dir = self.peers.read().unwrap();
-        let policy_guard = self.policy.read().unwrap();
+        let dir = self.peers.load();
+        let policy_guard = self.policy.load();
         let Some(ref compiled) = *policy_guard else {
             // No ACL loaded yet: still track outbound flows so hot-applying an ACL doesn't break active sessions!
-            self.conntrack.lock().unwrap().record_outbound(&pkt);
+            self.conntrack.record_outbound(&pkt);
             self.allowed_packets.fetch_add(1, Ordering::Relaxed);
             return true;
         };
 
         // Check if this outbound packet is itself return traffic for an inbound session we accepted
-        if !is_exit_traffic && self.conntrack.lock().unwrap().check_return_traffic(&pkt) {
+        if !is_exit_traffic && self.conntrack.check_return_traffic(&pkt) {
             self.allowed_packets.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -354,7 +414,7 @@ impl AclEngine {
 
         match action {
             AclAction::Allow => {
-                self.conntrack.lock().unwrap().record_outbound(&pkt);
+                self.conntrack.record_outbound(&pkt);
                 self.allowed_packets.fetch_add(1, Ordering::Relaxed);
                 true
             }
@@ -368,7 +428,7 @@ impl AclEngine {
                         dst_port = pkt.dst_port,
                         "ACL audit: would deny egress packet"
                     );
-                    self.conntrack.lock().unwrap().record_outbound(&pkt);
+                    self.conntrack.record_outbound(&pkt);
                     true
                 } else {
                     tracing::debug!(
@@ -388,8 +448,8 @@ impl AclEngine {
         let Some(pkt) = ParsedIpPacket::parse(raw_ip) else {
             return false;
         };
-        let dir = self.peers.read().unwrap();
-        self.policy.read().unwrap().as_ref().is_none_or(|compiled| {
+        let dir = self.peers.load();
+        self.policy.load().as_ref().is_none_or(|compiled| {
             compiled.signed.mode == AclMode::Audit
                 || Self::egress_action(compiled, &dir, &pkt, dst_peer_id, true) == AclAction::Allow
         })
@@ -405,7 +465,7 @@ impl AclEngine {
         let exit_name = is_exit_traffic.then(|| {
             dir.by_id
                 .get(&dst_peer_id)
-                .map(|peer| peer.name.to_lowercase())
+                .map(|peer| peer.name_lower.as_str())
                 .unwrap_or_default()
         });
         let dst_name = dir
@@ -422,7 +482,7 @@ impl AclEngine {
             pkt.proto,
             pkt.dst_port,
             is_exit_traffic,
-            exit_name.as_deref(),
+            exit_name,
         )
         .0
     }
@@ -435,7 +495,7 @@ impl AclEngine {
         let Some(pkt) = ParsedIpPacket::parse(raw_ip) else {
             return true;
         };
-        let dir = self.peers.read().unwrap();
+        let dir = self.peers.load();
         let Some(src_peer) = dir.by_id.get(&src_id) else {
             self.spoof_dropped.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -447,17 +507,18 @@ impl AclEngine {
         //    - If `src_peer` is an Exit Node, any non-mesh IP is valid (external internet return traffic),
         //      but it may NEVER spoof another mesh peer's virtual IP!
         let src_u32 = u32::from(pkt.src_ip);
-        let valid_src = pkt.src_ip == src_peer.virtual_ip
+        let valid_src = pkt.src_ip == src_peer.identity.virtual_ip
             || src_peer
+                .identity
                 .advertised_cidrs
                 .iter()
                 .any(|&(net, mask)| (src_u32 & mask) == net)
-            || (src_peer.is_exit_node && !dir.mesh_ips.contains(&pkt.src_ip));
+            || (src_peer.identity.is_exit_node && !dir.mesh_ips.contains(&pkt.src_ip));
 
         if !valid_src {
             self.spoof_dropped.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
-                src_node = %src_peer.name,
+                src_node = %src_peer.identity.name,
                 spoofed_src_ip = %pkt.src_ip,
                 "ACL anti-spoofing dropped packet with unauthorized source IP"
             );
@@ -465,12 +526,12 @@ impl AclEngine {
         }
 
         // 2. Stateful Conntrack check (return traffic for an outbound connection we initiated)
-        if self.conntrack.lock().unwrap().check_return_traffic(&pkt) {
+        if self.conntrack.check_return_traffic(&pkt) {
             self.allowed_packets.fetch_add(1, Ordering::Relaxed);
             return true;
         }
 
-        let policy_guard = self.policy.read().unwrap();
+        let policy_guard = self.policy.load();
         let Some(ref compiled) = *policy_guard else {
             self.allowed_packets.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -494,10 +555,9 @@ impl AclEngine {
             None
         };
 
-        let src_name_lower = src_peer.name.to_lowercase();
         let (action, _) = eval_compiled(
             compiled,
-            &src_name_lower,
+            &src_peer.name_lower,
             pkt.src_ip,
             dst_name,
             pkt.dst_ip,
@@ -511,7 +571,7 @@ impl AclEngine {
             AclAction::Allow => {
                 // Record the accepted inbound flow `(src -> dst)` verbatim so our outbound replies
                 // `(dst -> src)` match `check_return_traffic` symmetrically in `check_egress`!
-                self.conntrack.lock().unwrap().record_outbound(&pkt);
+                self.conntrack.record_outbound(&pkt);
                 self.allowed_packets.fetch_add(1, Ordering::Relaxed);
                 true
             }
@@ -519,7 +579,7 @@ impl AclEngine {
                 self.denied_packets.fetch_add(1, Ordering::Relaxed);
                 if compiled.signed.mode == AclMode::Audit {
                     tracing::info!(
-                        src_node = %src_peer.name,
+                        src_node = %src_peer.identity.name,
                         dst_ip = %pkt.dst_ip,
                         proto = pkt.proto,
                         dst_port = pkt.dst_port,
@@ -528,7 +588,7 @@ impl AclEngine {
                     true
                 } else {
                     tracing::debug!(
-                        src_node = %src_peer.name,
+                        src_node = %src_peer.identity.name,
                         dst_ip = %pkt.dst_ip,
                         proto = pkt.proto,
                         dst_port = pkt.dst_port,
@@ -542,8 +602,8 @@ impl AclEngine {
 
     /// Checks whether `src_id` is authorized to access this node's legacy HTTP API or diagnostic RPC (`tcp:8081` by default).
     pub fn check_control_access(&self, src_id: NodeId, api_port: u16) -> bool {
-        let dir = self.peers.read().unwrap();
-        let policy_guard = self.policy.read().unwrap();
+        let dir = self.peers.load();
+        let policy_guard = self.policy.load();
         let Some(ref compiled) = *policy_guard else {
             return true;
         };
@@ -555,8 +615,8 @@ impl AclEngine {
         };
         let (action, _) = eval_compiled(
             compiled,
-            &src_peer.name.to_lowercase(),
-            src_peer.virtual_ip,
+            &src_peer.name_lower,
+            src_peer.identity.virtual_ip,
             &dir.local_name_lower,
             dir.local_ip,
             IPPROTO_TCP,
@@ -571,13 +631,13 @@ impl AclEngine {
     }
 
     pub fn status_snapshot(&self) -> AclStatusSnapshot {
-        let policy_guard = self.policy.read().unwrap();
-        self.snapshot_for(policy_guard.as_ref())
+        let policy_guard = self.policy.load();
+        self.snapshot_for(policy_guard.as_deref())
     }
 
     pub fn detail(&self) -> hypha_protocol::ControlResponse {
-        let policy_guard = self.policy.read().unwrap();
-        let compiled = policy_guard.as_ref();
+        let policy_guard = self.policy.load();
+        let compiled = policy_guard.as_deref();
         hypha_protocol::ControlResponse::AclDetail {
             seq: compiled.map(|p| p.signed.seq),
             mode: compiled.map(|p| p.signed.mode),
@@ -604,7 +664,7 @@ impl AclEngine {
             allowed_packets: self.allowed_packets.load(Ordering::Relaxed),
             denied_packets: self.denied_packets.load(Ordering::Relaxed),
             spoof_dropped: self.spoof_dropped.load(Ordering::Relaxed),
-            conntrack_entries: self.conntrack.lock().unwrap().len(),
+            conntrack_entries: self.conntrack.len(),
         }
     }
 }

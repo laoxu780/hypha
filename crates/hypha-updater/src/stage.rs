@@ -89,10 +89,13 @@ pub fn check(options: &CheckOptions) -> Result<CheckResult> {
         })();
         match attempt {
             Ok(check) => return Ok(check),
-            Err(error) => failures.push(format!("{error:#}")),
+            Err(error) => failures.push(error),
         }
     }
-    anyhow::bail!("cannot verify release metadata: {}", failures.join("; "))
+    Err(crate::error::attempts_failed(
+        "cannot verify release metadata",
+        failures,
+    ))
 }
 
 pub(crate) fn finish_check(

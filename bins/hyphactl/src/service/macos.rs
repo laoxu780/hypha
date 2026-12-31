@@ -481,3 +481,133 @@ esac
         assert_eq!(fs::read(&plist).unwrap(), prior.raw);
     }
 }
+
+pub fn configure_dns(params: &ServiceInstallParams) -> Result<()> {
+    let domain = hypha_config::normalize_dns_domain(&params.dns_domain)?;
+    reconcile_resolvers(
+        Path::new("/etc/resolver"),
+        params.dns_listen.map(|address| (domain.as_str(), address)),
+    )
+}
+
+pub(super) fn reconcile_resolvers(
+    dir: &std::path::Path,
+    target: Option<(&str, SocketAddr)>,
+) -> Result<()> {
+    if let Some((domain, address)) = target {
+        let contents = format!(
+            "{RESOLVER_MARKER}\nnameserver {}\nport {}\n",
+            address.ip(),
+            address.port()
+        );
+        write_resolver(dir, domain, contents.as_bytes())?;
+    }
+    for (domain, _) in managed_resolvers(dir)? {
+        if Some(domain.as_str()) != target.map(|(domain, _)| domain) {
+            fs::remove_file(dir.join(domain))?;
+        }
+    }
+    Ok(())
+}
+
+const RESOLVER_MARKER: &str = "# Managed by Hypha Mesh VPN";
+
+fn is_managed_resolver(contents: &[u8]) -> bool {
+    contents.split(|byte| *byte == b'\n').next() == Some(RESOLVER_MARKER.as_bytes())
+}
+
+pub(super) fn managed_resolvers(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let mut managed = vec![];
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let bytes = fs::read(entry.path())?;
+            if is_managed_resolver(&bytes) {
+                managed.push((
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("invalid managed resolver name"))?,
+                    bytes,
+                ));
+            }
+        }
+    }
+    managed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(managed)
+}
+
+fn write_resolver(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    ensure!(
+        Path::new(name)
+            .file_name()
+            .is_some_and(|value| value == name),
+        "invalid resolver file name"
+    );
+    fs::create_dir_all(dir)?;
+    let destination = dir.join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file() && is_managed_resolver(&fs::read(&destination)?),
+                "user resolver already exists at {}",
+                destination.display()
+            );
+            if fs::read(&destination)? == bytes {
+                return Ok(());
+            }
+            return write_definition(&destination, bytes, 0o644);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(bytes)?;
+    temporary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(&destination).with_context(|| {
+        format!(
+            "could not create managed resolver at {}",
+            destination.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub(super) fn restore_resolvers(dir: &Path, snapshot: &[(String, Vec<u8>)]) -> Result<()> {
+    for (name, contents) in snapshot {
+        write_resolver(dir, name, contents)?;
+    }
+    for (name, _) in managed_resolvers(dir)? {
+        if !snapshot.iter().any(|(old, _)| *old == name) {
+            fs::remove_file(dir.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn clear_profile_dns() -> Result<()> {
+    let entries = match fs::read_dir("/etc/resolver") {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && fs::read(entry.path())?.starts_with(b"# Managed by Hypha Profile\n")
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}

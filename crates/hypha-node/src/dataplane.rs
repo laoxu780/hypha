@@ -1,34 +1,33 @@
+use hypha_protocol::recover_lock;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hypha_crypto::{verify_session_reset, CryptoError, EncryptOutcome};
-use hypha_protocol::{MsgType, NodeId, Packet, PacketHeader, SessionResetPayload};
+use hypha_crypto::{verify_session_reset, CryptoError, EncryptIntoOutcome};
+use hypha_protocol::{
+    MsgType, NodeId, Packet, PacketHeader, SessionResetPayload, FLAG_RELAYED, HEADER_LEN,
+};
 use hypha_transport::Transport;
 
 use crate::config::now_unix_secs;
-use crate::controlplane::initiate_hole_punch;
-use crate::state::{DataPlaneState, ExitRouting, SharedNode};
+use crate::state::{DataPlaneState, SharedNode};
 use crate::tcp_mss::clamp_ipv4_tcp_mss;
 use crate::tun_dev::{parse_ipv4_dst, TunDevice};
 
-/// Hot-path TUN egress:
-/// - Acquires ONLY `shared.data.read().await` (zero global write lock contention!)
-/// - Evaluates ACL + registers outbound Stateful Conntrack entry
-/// - Clamps TCP SYN MSS to avoid PMTUD black holes
-/// - Encrypts using per-peer sharded Noise IK (`shared.sessions`)
-/// - Updates lock-free atomic traffic counters (`shared.traffic`)
+/// Routes, checks and encrypts a TUN packet using reusable task buffers.
 pub(crate) async fn handle_outbound_tun_packet(
     shared: &SharedNode,
     transport: &Arc<dyn Transport>,
     tun: &dyn TunDevice,
-    ip_packet: &[u8],
+    ip_packet: &mut [u8],
+    wire: &mut [u8],
 ) {
     let Some(dst_ip) = parse_ipv4_dst(ip_packet) else {
         return;
     };
 
-    let dp = shared.data.read().await;
+    let dp = shared.data.load();
     if dst_ip == dp.local_ip {
         // Some point-to-point interfaces route their own address into the TUN.
         // Reinject it for local delivery, before considering mesh or exit routes.
@@ -56,72 +55,44 @@ pub(crate) async fn handle_outbound_tun_packet(
         return;
     }
 
-    // Only allocate a mutable copy for TCP SYN packets (protocol == 6 and SYN bit set)
-    let mut clamped_buf;
-    let payload_ref: &[u8] = if ip_packet.len() >= 40 && ip_packet[9] == 6 && {
-        let ihl = ((ip_packet[0] & 0x0F) as usize) * 4;
-        ihl >= 20 && ip_packet.len() > ihl + 13 && (ip_packet[ihl + 13] & 0x02) != 0
-    } {
-        clamped_buf = ip_packet.to_vec();
-        clamp_ipv4_tcp_mss(&mut clamped_buf, max_mss);
-        &clamped_buf
-    } else {
-        ip_packet
-    };
-
+    clamp_ipv4_tcp_mss(ip_packet, max_mss);
     let dst_id = route.dst_id;
-    let (wire_opt, payload_len) =
-        match shared
-            .sessions
-            .encrypt_or_queue(dst_id, &peer_pub, payload_ref)
-        {
-            Ok(EncryptOutcome::Encrypted {
-                session_id,
-                ciphertext,
-            }) => {
-                let pkt = Packet::new(
-                    PacketHeader::new(MsgType::Data, local_id, dst_id, session_id),
-                    ciphertext,
-                );
-                (Some(pkt.encode()), payload_ref.len())
-            }
-            Ok(EncryptOutcome::NeedHandshake {
-                session_id,
-                init_payload,
-            }) => {
-                let pkt = Packet::new(
-                    PacketHeader::new(MsgType::HandshakeInit, local_id, dst_id, session_id),
-                    init_payload,
-                );
-                (Some(pkt.encode()), 0)
-            }
-            Ok(EncryptOutcome::Queued) => (None, 0),
-            Err(e) => {
-                tracing::warn!(dst_id, error = %e, "failed to encrypt outbound TUN packet");
-                (None, 0)
-            }
-        };
-    // Handshake completion revalidates queued packets under the same routing lock.
+    let outcome = shared.sessions.encrypt_or_queue_into(
+        dst_id,
+        &peer_pub,
+        ip_packet,
+        &mut wire[HEADER_LEN..],
+    );
     drop(dp);
 
-    if let Some(wire) = wire_opt {
-        send_and_record_payload(
-            shared,
-            transport,
-            route.next_addr,
-            &wire,
-            dst_id,
-            payload_len,
-        )
-        .await;
-    }
-
-    // Relay-first, Upgrade-to-Direct: trigger background UDP hole punching off the data-plane lock!
-    if !route.direct {
-        let should_punch = shared.control.read().await.puncher.should_initiate(dst_id);
-        if should_punch {
-            initiate_hole_punch(shared, transport, dst_id).await;
+    match outcome {
+        Ok(EncryptIntoOutcome::Encrypted { session_id, len }) => {
+            let header = PacketHeader::new(MsgType::Data, local_id, dst_id, session_id);
+            if header.encode(wire).is_err() {
+                return;
+            }
+            send_and_record_payload(
+                shared,
+                transport,
+                route.next_addr,
+                &wire[..HEADER_LEN + len],
+                dst_id,
+                ip_packet.len(),
+            )
+            .await;
         }
+        Ok(EncryptIntoOutcome::NeedHandshake {
+            session_id,
+            init_payload,
+        }) => {
+            let packet = Packet::new(
+                PacketHeader::new(MsgType::HandshakeInit, local_id, dst_id, session_id),
+                init_payload,
+            );
+            let _ = transport.send_to(&packet.encode(), route.next_addr).await;
+        }
+        Ok(EncryptIntoOutcome::Queued) => {}
+        Err(error) => tracing::warn!(dst_id, %error, "failed to encrypt outbound TUN packet"),
     }
 }
 
@@ -143,93 +114,54 @@ async fn send_and_record_payload(
     }
 }
 
-/// Hot-path multi-hop Mesh forwarding: inspects only `dst_id` and `ttl` under `data.read()`,
-/// never contending with control-plane locks and never decrypting end-to-end payloads.
+/// Forwards the end-to-end payload unchanged in the receive buffer.
 pub(crate) async fn forward_multihop_packet(
-    shared: &SharedNode,
     transport: &Arc<dyn Transport>,
-    mut packet: Packet,
+    header: PacketHeader,
+    datagram: &mut [u8],
+    next_addr: Option<SocketAddr>,
 ) {
-    if packet.header.ttl <= 1 {
+    if header.ttl <= 1 {
         tracing::debug!(
-            src = packet.header.src_id,
-            dst = packet.header.dst_id,
+            src = header.src_id,
+            dst = header.dst_id,
             "dropped packet with expired TTL"
         );
         return;
     }
-    packet.header.ttl -= 1;
-    packet.header.mark_relayed();
-
-    let next_addr = {
-        let dp = shared.data.read().await;
-        dp.id_to_route
-            .get(&packet.header.dst_id)
-            .map(|r| r.next_addr)
-    };
     if let Some(addr) = next_addr {
-        let _ = transport.send_to(&packet.encode(), addr).await;
+        datagram[2] = header.ttl - 1;
+        datagram[3] = header.flags | FLAG_RELAYED;
+        let _ = transport.send_to(datagram, addr).await;
     }
 }
 
-/// Hot-path Noise Data ingress:
-/// - Acquires ONLY `shared.data.read().await` in steady state (write lock only on rare endpoint roaming!)
-/// - Decrypts via per-peer sharded `SessionManager` (with `previous` grace slot for zero-drop Rekey)
-/// - Handles empty Noise Keepalive frames silently without touching TUN
-/// - Enforces Zero-Trust Ingress ACL + Anti-Spoofing + Stateful Conntrack before TUN delivery
-/// - Starts an authenticated Noise IK handshake on stale session detection
 pub(crate) async fn handle_data_packet(
     shared: &SharedNode,
     transport: &Arc<dyn Transport>,
     tun: &Option<Arc<dyn TunDevice>>,
-    packet: Packet,
+    header: PacketHeader,
+    (payload, plain, dp): (&[u8], &mut [u8], &DataPlaneState),
     from: SocketAddr,
 ) {
-    let src_id = packet.header.src_id;
-    let is_relayed = packet.header.is_relayed();
-
-    let res = shared
+    let src_id = header.src_id;
+    let is_relayed = header.is_relayed();
+    match shared
         .sessions
-        .decrypt(src_id, packet.header.session_id, &packet.payload);
-
-    match res {
-        Ok(mut ip_pkt) => {
-            // Check if direct peer roamed to a new IP/port (read-lock fast check first!)
-            let (max_mss, need_roam) = {
-                let dp = shared.data.read().await;
-                let roamed = !is_relayed
-                    && dp
-                        .id_to_route
-                        .get(&src_id)
-                        .map(|r| r.direct && r.next_addr != from)
-                        .unwrap_or(false);
-                (dp.tun_mtu.saturating_sub(40), roamed)
-            };
-
-            if need_roam {
-                // Check the new underlay endpoint before activating the system exit fallback.
-                if shared.exit_routing != ExitRouting::TunnelOnly {
-                    let changed = shared
-                        .control
-                        .write()
-                        .await
-                        .router
-                        .roam_direct_link(src_id, from);
-                    if changed {
-                        shared.sync_fast_routes().await;
-                    }
-                } else {
-                    let did_roam = shared.data.write().await.roam_peer_endpoint(src_id, from);
-                    if did_roam {
-                        shared
-                            .control
-                            .write()
-                            .await
-                            .router
-                            .roam_direct_link(src_id, from);
-                    }
+        .decrypt_into(src_id, header.session_id, payload, plain)
+    {
+        Ok(len) => {
+            let ip_pkt = &mut plain[..len];
+            if !is_relayed {
+                if let Some(route) = dp
+                    .id_to_route
+                    .get(&src_id)
+                    .filter(|route| route.direct && route.next_addr != from)
+                {
+                    let _ = shared.roam.try_send((src_id, route.next_addr, from));
                 }
             }
+            let max_mss = dp.tun_mtu.saturating_sub(40);
 
             // Empty Noise plaintext = authenticated Keepalive frame (NAT pinhole & liveness only)
             if ip_pkt.is_empty() {
@@ -238,14 +170,14 @@ pub(crate) async fn handle_data_packet(
             }
 
             // Zero-Trust Ingress ACL + Anti-Spoofing + Stateful Conntrack enforcement
-            if !shared.acl.check_ingress(src_id, &ip_pkt) {
+            if !shared.acl.check_ingress(src_id, ip_pkt) {
                 return;
             }
 
-            clamp_ipv4_tcp_mss(&mut ip_pkt, max_mss);
+            clamp_ipv4_tcp_mss(ip_pkt, max_mss);
             if let Some(tun_dev) = tun {
                 if tun_dev
-                    .send(&ip_pkt)
+                    .send(ip_pkt)
                     .await
                     .is_ok_and(|sent| sent == ip_pkt.len())
                 {
@@ -255,7 +187,7 @@ pub(crate) async fn handle_data_packet(
         }
         Err(CryptoError::NoSession(_)) | Err(CryptoError::SessionMismatch { .. }) => {
             let allow = {
-                let mut map = shared.last_rehandshake.lock().unwrap();
+                let mut map = recover_lock(shared.last_rehandshake.lock());
                 let ok = map
                     .get(&src_id)
                     .map(|t| t.elapsed() >= Duration::from_secs(1))
@@ -267,7 +199,6 @@ pub(crate) async fn handle_data_packet(
             };
             if allow {
                 let (local_id, peer_pub_opt, reply_addr) = {
-                    let dp = shared.data.read().await;
                     let reply = if !is_relayed {
                         from
                     } else if let Some(route) = dp.id_to_route.get(&src_id) {
@@ -294,7 +225,7 @@ pub(crate) async fn handle_data_packet(
                         );
                         tracing::info!(
                             src_id,
-                            stale_sid = packet.header.session_id,
+                            stale_sid = header.session_id,
                             "stale Noise session detected; initiated re-handshake"
                         );
                         let _ = transport.send_to(&init_pkt.encode(), reply_addr).await;
@@ -329,7 +260,7 @@ pub(crate) async fn handle_session_reset(
     }
 
     let (local_id, ed_pub, x_pub, reply_addr) = {
-        let dp = shared.data.read().await;
+        let dp = shared.data.load();
         if dp.paused {
             return;
         }
@@ -385,7 +316,7 @@ pub(crate) async fn handle_handshake_init(
     from: SocketAddr,
 ) {
     let src_id = packet.header.src_id;
-    let dp = shared.data.read().await;
+    let dp = shared.data.load();
     let (local_id, expected_pub, reply_addr) = {
         if dp.paused {
             return;
@@ -457,7 +388,7 @@ pub(crate) async fn handle_handshake_resp(
     from: SocketAddr,
 ) {
     let src_id = packet.header.src_id;
-    let dp = shared.data.read().await;
+    let dp = shared.data.load();
     if dp.paused || !dp.peer_x25519_pubs.contains_key(&src_id) {
         return;
     }

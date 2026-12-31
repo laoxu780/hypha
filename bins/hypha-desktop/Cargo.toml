@@ -1,6 +1,6 @@
 [package]
 name = "hypha-desktop"
-version = "0.2.5"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight cross-platform native system tray / menu bar client for Hypha Mesh VPN"
 
@@ -15,7 +15,6 @@ path = "src/main.rs"
 hypha-protocol = { path = "../../crates/hypha-protocol" }
 hypha-config = { path = "../../crates/hypha-config" }
 hypha-client = { path = "../../crates/hypha-client" }
-jiff = { version = "0.2", default-features = false, features = ["std"] }
 hypha-crypto = { path = "../../crates/hypha-crypto" }
 hypha-router = { path = "../../crates/hypha-router" }
 hypha-updater = { path = "../../crates/hypha-updater" }
@@ -49,3 +48,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSButton", "NSEvent", "NSGraphics", "NSScreen", "NSStatusBarButton", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSDictionary", "NSString", "NSValue"] }
 raw-window-handle = "0.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -8,6 +8,7 @@ use hypha_transport::Transport;
 use crate::{config::now_unix_secs, state::SharedNode};
 
 const REPORT_LIFETIME: u64 = 30 * 60;
+const REPORT_RENEWAL: u64 = 10 * 60;
 
 pub(crate) struct NodeInfoState {
     local: NodeInfoReport,
@@ -85,17 +86,58 @@ fn is_current(report: &NodeInfoReport, now: u64) -> bool {
 }
 
 pub(crate) async fn publish_node_info(shared: &SharedNode, transport: &Arc<dyn Transport>) {
-    let mut report = {
-        let ctrl = shared.control.read().await;
-        if ctrl.router.direct_links().is_empty() {
+    let report = {
+        let mut ctrl = shared.control.write().await;
+        let now = now_unix_secs();
+        if ctrl.router.direct_links().is_empty()
+            || (!ctrl.node_info.local.signature.is_empty()
+                && is_current(&ctrl.node_info.local, now)
+                && now.saturating_sub(ctrl.node_info.local.timestamp) < REPORT_RENEWAL)
+        {
             return;
         }
-        ctrl.node_info.local.clone()
+        let mut report = ctrl.node_info.local.clone();
+        report.timestamp = now;
+        sign_node_info(ctrl.router.local_ed25519_secret(), &mut report);
+        ctrl.node_info.local = report.clone();
+        report
     };
-    report.timestamp = now_unix_secs();
-    let secret = shared.data.read().await.local_ed25519_secret;
-    sign_node_info(&secret, &mut report);
     flood(shared, transport, &report, None).await;
+}
+
+pub(crate) async fn send_cached_node_info(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    target: (NodeId, SocketAddr),
+    wanted: Option<&[NodeId]>,
+) {
+    let (local, reports) = {
+        let ctrl = shared.control.read().await;
+        let now = now_unix_secs();
+        let reports: Vec<_> = ctrl
+            .node_info
+            .peers
+            .values()
+            .chain(std::iter::once(&ctrl.node_info.local))
+            .filter(|report| {
+                report.node_id != target.0
+                    && !ctrl.router.is_revoked(report.node_id)
+                    && wanted.is_none_or(|ids| ids.contains(&report.node_id))
+                    && is_current(report, now)
+            })
+            .cloned()
+            .collect();
+        (ctrl.router.local_id(), reports)
+    };
+    for report in reports {
+        if let Ok(payload) = bincode::serialize(&report) {
+            let packet = Packet::new(
+                PacketHeader::new(MsgType::NodeInfo, local, target.0, 0),
+                payload,
+            );
+            let _ = transport.send_to(&packet.encode(), target.1).await;
+        }
+    }
 }
 
 pub(crate) async fn handle_node_info(

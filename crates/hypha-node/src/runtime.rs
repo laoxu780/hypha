@@ -12,7 +12,7 @@ use crate::RealTunDevice;
 use crate::{HyphaNode, NodeOptions, TunDevice};
 
 /// Shared options for foreground and system-service nodes.
-#[derive(Args)]
+#[derive(Args, Clone, Default)]
 pub struct RunArgs {
     /// Run as a relay without an OS TUN interface.
     #[arg(long)]
@@ -66,42 +66,91 @@ pub async fn run_node(
     socket: Option<PathBuf>,
     args: RunArgs,
 ) -> Result<()> {
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stopping = ShutdownSignal::new()?;
     let config_path =
         std::path::absolute(config_path.unwrap_or_else(|| default_config_dir().join("node.toml")))?;
     let mut config = NodeConfig::load(&config_path).context(
         "initialize with `hyphactl init` or import an invite with `hyphactl join` before starting",
     )?;
     config.control_socket = Some(resolve_socket_path(socket, Some(&config)));
-    if !args.stun_servers.is_empty() {
-        config.stun_servers = args.stun_servers;
+    args.apply(&mut config);
+    let handle = spawn_config(config, config_path, &args, None).await?;
+    let stopping = stopping.wait();
+    tokio::select! {
+        result = handle.wait_stopped() => result,
+        result = stopping => {
+            handle.shutdown();
+            handle.wait_stopped().await?;
+            result?;
+            Ok(())
+        }
     }
-    if !args.advertise_routes.is_empty() {
-        config.advertise_routes = args.advertise_routes;
-    }
-    config.accept_routes |= args.accept_routes;
-    if let Some(enabled) = args.manage_system_routes {
-        config.manage_system_routes = enabled;
-    }
-    config.advertise_exit_node |= args.advertise_exit_node;
-    config.upnp_enabled &= !args.no_upnp;
-    if let Some(exit) = args.exit_node {
-        config.exit_node = nonempty(exit);
-    }
-    if let Some(token) = args.api_token {
-        config.api_token = nonempty(token);
-    }
-    if args.tcp_listen.is_some() {
-        config.tcp_listen = args.tcp_listen;
-    }
-    config.tcp_fallback.extend(args.tcp_fallback);
-    config.tcp_fallback.sort_unstable();
-    config.tcp_fallback.dedup();
-    if !args.tcp_public_endpoints.is_empty() {
-        config.tcp_public_endpoints = args.tcp_public_endpoints;
+}
+
+impl RunArgs {
+    pub(crate) fn apply(&self, config: &mut NodeConfig) {
+        if !self.stun_servers.is_empty() {
+            config.stun_servers = self.stun_servers.clone();
+        }
+        if !self.advertise_routes.is_empty() {
+            config.advertise_routes = self.advertise_routes.clone();
+        }
+        config.accept_routes |= self.accept_routes;
+        if let Some(enabled) = self.manage_system_routes {
+            config.manage_system_routes = enabled;
+        }
+        config.advertise_exit_node |= self.advertise_exit_node;
+        config.upnp_enabled &= !self.no_upnp;
+        if let Some(exit) = self.exit_node.clone() {
+            config.exit_node = nonempty(exit);
+        }
+        if let Some(token) = self.api_token.clone() {
+            config.api_token = nonempty(token);
+        }
+        if self.tcp_listen.is_some() {
+            config.tcp_listen = self.tcp_listen;
+        }
+        config
+            .tcp_fallback
+            .extend(self.tcp_fallback.iter().copied());
+        config.tcp_fallback.sort_unstable();
+        config.tcp_fallback.dedup();
+        if !self.tcp_public_endpoints.is_empty() {
+            config.tcp_public_endpoints = self.tcp_public_endpoints.clone();
+        }
     }
 
+    pub(crate) fn for_named_profile(&self, config: &NodeConfig) -> Result<Self> {
+        let dns_listen = if self.no_tun {
+            None
+        } else if cfg!(target_os = "macos") {
+            Some((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        } else {
+            Some((config.cert()?.virtual_ip, 53).into())
+        };
+        Ok(Self {
+            no_tun: self.no_tun,
+            no_stun: self.no_stun,
+            no_upnp: self.no_upnp,
+            dns_listen,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn listeners(&self) -> (Option<SocketAddr>, Option<SocketAddr>) {
+        (self.api_listen, self.dns_listen)
+    }
+}
+
+pub(crate) async fn spawn_config(
+    config: NodeConfig,
+    config_path: PathBuf,
+    args: &RunArgs,
+    profile: Option<(
+        &hypha_config::ProfileId,
+        crate::profile_routes::ProfileRoutes,
+    )>,
+) -> Result<crate::HyphaNodeHandle> {
     let cert = config.cert()?;
     let transport = Arc::new(
         TcpFallbackTransport::bind(
@@ -118,7 +167,13 @@ pub async fn run_node(
         #[cfg(target_os = "android")]
         anyhow::bail!("Android requires a VpnService-provided TUN descriptor");
         #[cfg(not(target_os = "android"))]
-        let dev = RealTunDevice::create(cert.virtual_ip, cert.cidr_prefix, config.mtu).context(
+        let dev = RealTunDevice::create_for_profile(
+            cert.virtual_ip,
+            cert.cidr_prefix,
+            config.mtu,
+            profile.as_ref().map(|(id, _)| id.as_str()),
+        )
+        .context(
             "could not create TUN interface; check system privileges and driver availability",
         )?;
         #[cfg(not(target_os = "android"))]
@@ -126,15 +181,22 @@ pub async fn run_node(
     };
     let options = NodeOptions {
         enable_stun: !args.no_stun,
+        discover_local_interfaces: !cfg!(test),
         dns_listen: args.dns_listen,
         api_listen: args.api_listen,
         config_path: Some(config_path),
         ..NodeOptions::default()
     };
     let network = config.network_name.clone();
-    let handle = HyphaNode::new(config, transport.clone(), tun, options)?
-        .spawn()
-        .await?;
+    let handle = HyphaNode::new_with_profile(
+        config,
+        transport.clone(),
+        tun,
+        options,
+        profile.map(|(_, routes)| routes),
+    )?
+    .spawn()
+    .await?;
     println!(
         "Hypha node '{}' ({}, network {}) listening on {}",
         cert.name,
@@ -146,24 +208,33 @@ pub async fn run_node(
         println!("TCP fallback listening on {addr}");
     }
 
-    #[cfg(unix)]
-    let stopping = async {
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-    };
-    #[cfg(not(unix))]
-    let stopping = tokio::signal::ctrl_c();
+    Ok(handle)
+}
 
-    tokio::select! {
-        result = handle.wait_stopped() => result,
-        result = stopping => {
-            handle.shutdown();
-            handle.wait_stopped().await?;
-            result?;
-            Ok(())
+pub(crate) struct ShutdownSignal {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        })
+    }
+
+    pub(crate) async fn wait(self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            let mut terminate = self.terminate;
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => result,
+                _ = terminate.recv() => Ok(()),
+            }
         }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
     }
 }
 

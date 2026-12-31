@@ -34,4 +34,10 @@ pub enum CryptoError {
 
     #[error("packet payload too short")]
     PayloadTooShort,
+
+    #[error("invalid Noise packet buffer length")]
+    InvalidBufferLength,
+
+    #[error("Noise session send nonce exhausted")]
+    NonceExhausted,
 }

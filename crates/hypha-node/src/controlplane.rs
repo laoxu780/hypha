@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hypha_nat::{
-    build_binding_request, discover_and_map_port, discover_local_endpoints, is_fake_ip_v4,
-    new_transaction_id, parse_binding_response,
+    build_binding_request, discover_and_map_port, is_fake_ip_v4, new_transaction_id,
+    parse_binding_response,
 };
 use hypha_protocol::{
     GossipDigestPayload, GossipFetchPayload, GossipMessage, MsgType, NodeId, Packet, PacketHeader,
@@ -16,14 +16,19 @@ use tokio::net::lookup_host;
 
 use crate::config::{now_unix_ms, now_unix_secs};
 use crate::crl;
-use crate::nat_status::{publish_nat_report, PROBE_TIMEOUT};
-use crate::node_info::publish_node_info;
+use crate::nat_status::{publish_nat_report, send_cached_nat_reports, PROBE_TIMEOUT};
+use crate::node_info::{publish_node_info, send_cached_node_info};
 use crate::state::SharedNode;
 
 /// Number of consecutive missed UDP ping probes to a relay before automatically failing over to TCP.
 const AUTO_TCP_FALLBACK_MISSES: u32 = 3;
 
-pub(crate) async fn handle_stun_response(shared: &SharedNode, data: &[u8], from: SocketAddr) {
+pub(crate) async fn handle_stun_response(
+    shared: &SharedNode,
+    transport: &Arc<dyn Transport>,
+    data: &[u8],
+    from: SocketAddr,
+) {
     if let SocketAddr::V4(v4) = from {
         if is_fake_ip_v4(*v4.ip()) {
             tracing::debug!(%from, "ignoring STUN response from Fake-IP proxy range");
@@ -51,6 +56,8 @@ pub(crate) async fn handle_stun_response(shared: &SharedNode, data: &[u8], from:
         tracing::info!(%ext_addr, "discovered external NAT endpoint via STUN");
         ctrl.router.add_local_endpoint(ext_addr);
     }
+    drop(ctrl);
+    publish_nat_report(shared, transport).await;
 }
 
 pub(crate) async fn handle_gossip(shared: &SharedNode, packet: Packet) {
@@ -121,9 +128,17 @@ pub(crate) async fn handle_gossip_digest(
     let local_acl_seq = shared.acl.current_seq();
 
     let fetch_wire = {
-        let ctrl = shared.control.read().await;
+        let mut ctrl = shared.control.write().await;
         if ctrl.router.is_revoked(src_id) {
             return;
+        }
+        if !packet.header.is_relayed()
+            && ctrl
+                .router
+                .direct_link(src_id)
+                .is_some_and(|link| link.addr == from)
+        {
+            ctrl.digest_peers.insert(src_id, from);
         }
         let fetch = ctrl.router.diff_gossip_digest(&digest, local_acl_seq);
         if fetch.is_empty() {
@@ -182,6 +197,19 @@ pub(crate) async fn handle_gossip_fetch(
 
     for wire in gossip_wires {
         let _ = transport.send_to(&wire, from).await;
+    }
+
+    let is_direct = !packet.header.is_relayed()
+        && shared
+            .control
+            .read()
+            .await
+            .router
+            .direct_link(src_id)
+            .is_some_and(|link| link.addr == from);
+    if is_direct && !req.want_peers.is_empty() {
+        send_cached_node_info(shared, transport, (src_id, from), Some(&req.want_peers)).await;
+        send_cached_nat_reports(shared, transport, (src_id, from), Some(&req.want_peers)).await;
     }
 
     if req.want_acl {
@@ -254,7 +282,7 @@ pub(crate) async fn broadcast_acl_policy(
             .map(|(&id, link)| (id, link.addr))
             .collect()
     };
-    let local_id = shared.data.read().await.local_id;
+    let local_id = shared.data.load().local_id;
     for (peer_id, addr) in targets {
         let pkt = Packet::new(
             PacketHeader::new(MsgType::AclSync, local_id, peer_id, 0),
@@ -347,7 +375,11 @@ pub(crate) async fn handle_pong(
         let mut changed = false;
 
         if !via_relay {
-            if !via_tcp && ctrl.nat.observe_pong(pong.seq, src_id, from, pong.observed_addr) {
+            if !via_tcp
+                && ctrl
+                    .nat
+                    .observe_pong(pong.seq, src_id, from, pong.observed_addr)
+            {
                 ctrl.udp_missed_probes.remove(&from);
                 if ctrl.automatic_tcp_fallback.remove(&from) {
                     transport.set_tcp_fallback(from, false);
@@ -390,6 +422,12 @@ pub(crate) async fn handle_pong(
     }
     if new_direct {
         publish_node_info(shared, transport).await;
+        let target = (packet.header.src_id, from);
+        send_cached_node_info(shared, transport, target, None).await;
+        send_cached_nat_reports(shared, transport, target, None).await;
+    }
+    if !via_tcp && !packet.header.is_relayed() {
+        publish_nat_report(shared, transport).await;
     }
 }
 
@@ -551,7 +589,10 @@ pub(crate) async fn maintenance_ping_and_prune(
                 let use_tcp = transport.is_tcp_fallback(ep);
                 let probe_udp = !use_tcp || ctrl.automatic_tcp_fallback.contains(&ep);
                 let probe_tcp = use_tcp
-                    && ctrl.router.direct_link(peer_id).is_none_or(|link| ep == link.addr);
+                    && ctrl
+                        .router
+                        .direct_link(peer_id)
+                        .is_none_or(|link| ep == link.addr);
                 let mut next_probe = || {
                     ctrl.ping_seq += 1;
                     let seq = ctrl.ping_seq;
@@ -595,6 +636,9 @@ pub(crate) async fn maintenance_ping_and_prune(
         }
     }
 
+    publish_nat_report(shared, transport).await;
+    publish_node_info(shared, transport).await;
+
     // P0 Noise lifecycle maintenance: background zero-drop Rekey, Keepalive, and expired-slot pruning
     maintenance_noise_sessions(shared, transport).await;
 }
@@ -617,7 +661,7 @@ pub(crate) async fn maintenance_noise_sessions(
 
     let mut outbound: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
     {
-        let dp = shared.data.read().await;
+        let dp = shared.data.load();
         if dp.paused {
             return;
         }
@@ -664,46 +708,61 @@ pub(crate) async fn maintenance_gossip_and_punch(
 ) {
     let acl_seq = shared.acl.current_seq();
 
-    let (gossip_sends, relay_peers_to_punch, announce_nat) = {
+    let (gossip_sends, relay_peers_to_punch) = {
         let mut ctrl = shared.control.write().await;
         let local_id = ctrl.router.local_id();
-        ctrl.gossip_tick_counter = ctrl.gossip_tick_counter.wrapping_add(1);
-        let tick = ctrl.gossip_tick_counter;
-
-        let mut sends = Vec::new();
-
-        // P1 Gossip Digest: send tiny `(NodeId, seq)` digest every tick!
-        // Peers only pull missing/newer items via `GossipFetch` (steady-state bandwidth ~O(N*12B)).
-        // On tick 1 and every 5th tick, also send MTU-safe full chunks (<= 1050B) for seamless
-        // backwards compatibility with older nodes that don't speak `GossipDigest` yet!
-        let send_legacy_full = tick == 1 || tick % 5 == 0;
-        let digest_payload = bincode::serialize(&ctrl.router.build_gossip_digest(acl_seq)).ok();
-
-        let legacy_payloads: Vec<Vec<u8>> = if send_legacy_full {
+        let links: Vec<_> = ctrl
+            .router
+            .direct_links()
+            .iter()
+            .map(|(&id, link)| (id, link.addr))
+            .collect();
+        let ctrl = &mut *ctrl;
+        ctrl.digest_peers.retain(|id, addr| {
             ctrl.router
-                .build_gossip_chunks(now_unix_secs(), 1050)
-                .iter()
-                .filter_map(|g| bincode::serialize(g).ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
+                .direct_link(*id)
+                .is_some_and(|link| link.addr == *addr)
+        });
+        ctrl.legacy_gossip.retain(|id, (addr, _)| {
+            ctrl.router
+                .direct_link(*id)
+                .is_some_and(|link| link.addr == *addr)
+        });
 
-        for (&peer_id, link) in ctrl.router.direct_links() {
-            if let Some(ref dp) = digest_payload {
+        let digest_payload = bincode::serialize(&ctrl.router.build_gossip_digest(acl_seq)).ok();
+        let mut sends = Vec::new();
+        let mut legacy_payloads = None;
+        for (peer_id, addr) in links {
+            if let Some(ref payload) = digest_payload {
                 let pkt = Packet::new(
                     PacketHeader::new(MsgType::GossipDigest, local_id, peer_id, 0),
-                    dp.clone(),
+                    payload.clone(),
                 );
-                sends.push((pkt.encode(), link.addr));
+                sends.push((pkt.encode(), addr));
             }
-            for payload in &legacy_payloads {
+            if ctrl.digest_peers.contains_key(&peer_id)
+                || ctrl
+                    .legacy_gossip
+                    .get(&peer_id)
+                    .is_some_and(|(_, sent)| sent.elapsed() < Duration::from_secs(60))
+            {
+                continue;
+            }
+            let payloads: &Vec<Vec<u8>> = legacy_payloads.get_or_insert_with(|| {
+                ctrl.router
+                    .build_gossip_chunks(now_unix_secs(), 1050)
+                    .iter()
+                    .filter_map(|chunk| bincode::serialize(chunk).ok())
+                    .collect()
+            });
+            for payload in payloads {
                 let pkt = Packet::new(
                     PacketHeader::new(MsgType::Gossip, local_id, peer_id, 0),
                     payload.clone(),
                 );
-                sends.push((pkt.encode(), link.addr));
+                sends.push((pkt.encode(), addr));
             }
+            ctrl.legacy_gossip.insert(peer_id, (addr, Instant::now()));
         }
 
         let mut punch_candidates = Vec::new();
@@ -713,15 +772,11 @@ pub(crate) async fn maintenance_gossip_and_punch(
             }
         }
 
-        (sends, punch_candidates, send_legacy_full)
+        (sends, punch_candidates)
     };
 
     for (wire, addr) in gossip_sends {
         let _ = transport.send_to(&wire, addr).await;
-    }
-    if announce_nat {
-        publish_nat_report(shared, transport).await;
-        publish_node_info(shared, transport).await;
     }
     for peer_id in relay_peers_to_punch {
         initiate_hole_punch(shared, transport, peer_id).await;
@@ -729,29 +784,40 @@ pub(crate) async fn maintenance_gossip_and_punch(
 }
 
 pub(crate) async fn refresh_local_interfaces(shared: &SharedNode, transport: &Arc<dyn Transport>) {
+    let Ok(addresses) = crate::network_monitor::snapshot(shared).await else {
+        return;
+    };
     let (upnp_enabled, is_relay, local_v4_lan, v4_port) = {
         let mut ctrl = shared.control.write().await;
-        let v4_port = transport.local_addr().port();
+        let bound = transport.local_addr();
+        let v4_port = bound.port();
         let v6_port = transport.local_v6_addr().map(|a| a.port());
-        let virt_ip = ctrl.router.local_cert().virtual_ip;
-        let discovered = discover_local_endpoints(v4_port, v6_port, Some(virt_ip));
-        ctrl.nat
-            .set_local_endpoints(transport.local_addr(), &discovered);
-        let mut first_lan_v4 = None;
-        for ep in discovered {
-            if first_lan_v4.is_none() {
-                if let IpAddr::V4(v4) = ep.ip() {
-                    if v4.is_private() {
-                        first_lan_v4 = Some(v4);
-                    }
-                }
+        let discovered = hypha_nat::endpoints_for_addresses(&addresses, v4_port, v6_port);
+        ctrl.nat.set_local_endpoints(bound, &discovered);
+        let local_v4_lan = discovered.iter().find_map(|ep| match ep.ip() {
+            IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        });
+        let mut advertised = ctrl.config.public_endpoints.clone();
+        for endpoint in discovered
+            .into_iter()
+            .chain(ctrl.upnp_external_addr)
+            .chain(ctrl.puncher.external_addr())
+            .chain(
+                (!bound.ip().is_unspecified()
+                    && (bound.ip().is_loopback() || addresses.contains(&bound.ip())))
+                .then_some(bound),
+            )
+        {
+            if !advertised.contains(&endpoint) {
+                advertised.push(endpoint);
             }
-            ctrl.router.add_local_endpoint(ep);
         }
+        ctrl.router.set_local_endpoints(advertised);
         (
             ctrl.config.upnp_enabled,
             ctrl.router.local_cert().is_relay,
-            first_lan_v4,
+            local_v4_lan,
             v4_port,
         )
     };

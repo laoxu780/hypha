@@ -22,7 +22,10 @@ async fn local_management_round_trips_acl_and_persists_crl_and_advertisements() 
     )
     .unwrap();
     config.advertise_routes = vec!["192.168.1.0/24".into()];
+    config.api_token = Some("secret-unused-by-local-ipc".into());
     config.save(&config_path).unwrap();
+    let identity_bytes = std::fs::read(&config_path).unwrap();
+    let identity_mtime = std::fs::metadata(&config_path).unwrap().modified().unwrap();
     let network = SimNetwork::new();
     let transport = network.add_node(address, NatBehavior::Public);
     let node = HyphaNode::new(
@@ -88,6 +91,19 @@ async fn local_management_round_trips_acl_and_persists_crl_and_advertisements() 
         .await,
         ControlResponse::Ok { .. }
     ));
+    let ControlResponse::RedactedConfig { toml } = request(ControlRequest::ShowConfig).await else {
+        panic!("expected effective config");
+    };
+    let safe = NodeConfig::from_toml(&toml).unwrap();
+    assert!(!safe.manage_system_routes);
+    assert_eq!(safe.api_token.as_deref(), Some("<redacted>"));
+    assert!(!toml.contains(&config.x25519_secret_hex));
+    assert!(!toml.contains("secret-unused-by-local-ipc"));
+    assert_eq!(std::fs::read(&config_path).unwrap(), identity_bytes);
+    assert_eq!(
+        std::fs::metadata(&config_path).unwrap().modified().unwrap(),
+        identity_mtime
+    );
     let saved = NodeConfig::load(&config_path).unwrap();
     assert!(!saved.manage_system_routes);
     assert_eq!(saved.disabled_subnet_routes, ["10.20.30.0/24"]);

@@ -17,7 +17,7 @@ hypha-updater.workspace = true
 tokio.workspace = true
 clap.workspace = true
 clap_complete = "4.6"
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+qrcode = { version = "0.14", default-features = false }
 anyhow.workspace = true
 serde_json.workspace = true
 serde.workspace = true

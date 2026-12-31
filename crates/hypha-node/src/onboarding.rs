@@ -33,22 +33,38 @@ pub struct RedeemedInvite {
     pub response: Vec<u8>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_invite_token(
-    network_name: String,
-    cidr: String,
-    ca_secret: &[u8; 32],
-    ca_pub: [u8; 32],
-    inviter_cert: NodeCert,
-    bootstrap_addrs: Vec<SocketAddr>,
-    tcp_bootstrap_addrs: Vec<SocketAddr>,
-    node_name: String,
-    assigned_ip: Ipv4Addr,
-    cidr_prefix: u8,
-    is_relay: bool,
-    ttl_secs: u64,
-    replaces: Option<NodeId>,
-) -> (InviteToken, PendingInvite) {
+pub struct InviteTokenParams<'a> {
+    pub network_name: String,
+    pub cidr: String,
+    pub ca_secret: &'a [u8; 32],
+    pub ca_pub: [u8; 32],
+    pub inviter_cert: NodeCert,
+    pub bootstrap_addrs: Vec<SocketAddr>,
+    pub tcp_bootstrap_addrs: Vec<SocketAddr>,
+    pub node_name: String,
+    pub assigned_ip: Ipv4Addr,
+    pub cidr_prefix: u8,
+    pub is_relay: bool,
+    pub ttl_secs: u64,
+    pub replaces: Option<NodeId>,
+}
+
+pub fn build_invite_token(params: InviteTokenParams<'_>) -> (InviteToken, PendingInvite) {
+    let InviteTokenParams {
+        network_name,
+        cidr,
+        ca_secret,
+        ca_pub,
+        inviter_cert,
+        bootstrap_addrs,
+        tcp_bootstrap_addrs,
+        node_name,
+        assigned_ip,
+        cidr_prefix,
+        is_relay,
+        ttl_secs,
+        replaces,
+    } = params;
     let invite_id: u64 = rand::thread_rng().gen();
     let mut shared_secret = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut shared_secret);
@@ -145,20 +161,46 @@ pub fn fulfill_join_request(
         error: ip_conflict
             .then(|| format!("virtual IP {} is already assigned", pending.assigned_ip)),
     };
-    let mut resp_plain = bincode::serialize(&resp_payload)?;
+    let response = encode_join_response(pending, dns_domain, resp_payload)?;
+    Ok((cert, response))
+}
+
+pub(crate) fn reject_join_request(
+    pending: &PendingInvite,
+    envelope: &JoinRequestEnvelope,
+    reason: &str,
+) -> Result<JoinResponseEnvelope> {
+    let plain = decrypt_with_secret(&pending.shared_secret, &envelope.ciphertext)?;
+    let request: JoinRequestPayload = bincode::deserialize(&plain)?;
+    anyhow::ensure!(request.invite_id == pending.invite_id, "invite ID mismatch");
+    encode_join_response(
+        pending,
+        "",
+        JoinResponsePayload {
+            network_name: String::new(),
+            cidr: String::new(),
+            ca_pub: [0; 32],
+            cert: None,
+            known_peers: Vec::new(),
+            error: Some(reason.into()),
+        },
+    )
+}
+
+fn encode_join_response(
+    pending: &PendingInvite,
+    dns_domain: &str,
+    payload: JoinResponsePayload,
+) -> Result<JoinResponseEnvelope> {
+    let mut plain = bincode::serialize(&payload)?;
     bincode::serialize_into(
-        &mut resp_plain,
+        &mut plain,
         &JoinNetworkSettings {
             dns_domain: dns_domain.into(),
         },
     )?;
-    let ciphertext = encrypt_with_secret(&pending.shared_secret, &resp_plain)?;
-
-    Ok((
-        cert,
-        JoinResponseEnvelope {
-            invite_id: pending.invite_id,
-            ciphertext,
-        },
-    ))
+    Ok(JoinResponseEnvelope {
+        invite_id: pending.invite_id,
+        ciphertext: encrypt_with_secret(&pending.shared_secret, &plain)?,
+    })
 }

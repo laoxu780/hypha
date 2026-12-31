@@ -15,7 +15,11 @@ use crate::{desktop::State, theme::Palette};
 impl MainWindow {
     pub fn topology(&mut self, state: &State, palette: Palette, cx: &mut Context<Self>) -> Div {
         let local_id = state.status.as_ref().map_or(0, |status| status.self_id);
-        let mesh = self.perspective.as_deref().or(state.mesh.as_deref());
+        let mesh = self
+            .topology
+            .perspective
+            .as_deref()
+            .or(state.mesh.as_deref());
         let choices = state
             .mesh
             .as_ref()
@@ -59,7 +63,7 @@ impl MainWindow {
         );
         let canvas = if let Some(mesh) = mesh {
             let mut displayed = mesh.clone();
-            if self.hide_offline {
+            if self.devices.hide_offline {
                 displayed.nodes.retain(|node| node.online);
             }
             let nodes = displayed.nodes.clone();
@@ -85,10 +89,10 @@ impl MainWindow {
                                 .child(switch(
                                     "topology-hide-offline",
                                     palette,
-                                    self.hide_offline,
+                                    self.devices.hide_offline,
                                     true,
                                     cx.listener(|view, _, _, cx| {
-                                        view.hide_offline = !view.hide_offline;
+                                        view.devices.hide_offline = !view.devices.hide_offline;
                                         cx.notify();
                                     }),
                                 )),
@@ -101,10 +105,14 @@ impl MainWindow {
                         .h(px((rows * 77).max(235) as f32))
                         .bg(palette.subtle)
                         .rounded(px(9.))
-                        .child(graph(displayed, palette, self.graph_bounds.clone()))
+                        .child(graph(
+                            displayed,
+                            palette,
+                            self.topology.graph_bounds.clone(),
+                        ))
                         .on_mouse_down(gpui::MouseButton::Left, move |event, _, cx| {
                             view.update(cx, |view, cx| {
-                                let Some(bounds) = view.graph_bounds.get() else {
+                                let Some(bounds) = view.topology.graph_bounds.get() else {
                                     return;
                                 };
                                 if let Some((_, node)) =
@@ -152,16 +160,16 @@ impl MainWindow {
                         ("diagnosis-tab", tab),
                         label,
                         palette,
-                        self.diagnosis_tab == tab,
+                        self.settings.diagnosis_tab == tab,
                         true,
                         cx.listener(move |view, _, _, cx| {
-                            view.diagnosis_tab = tab;
+                            view.settings.diagnosis_tab = tab;
                             cx.notify();
                         }),
                     )
                 }),
         );
-        let table = match self.diagnosis_tab {
+        let table = match self.settings.diagnosis_tab {
             1 => card(palette).child(title("Dijkstra 路由表")).child(
                 div()
                     .flex()
@@ -219,7 +227,7 @@ impl MainWindow {
     }
 
     fn matrix_card(&self, mesh: Option<&MeshSnapshot>, p: Palette, cx: &mut Context<Self>) -> Div {
-        let captured = self.matrix.as_ref();
+        let captured = self.topology.matrix.as_ref();
         let live_nodes;
         let (nodes, matrix) = if let Some((snapshot, _)) = captured {
             (&snapshot.nodes, &snapshot.matrix)
@@ -269,7 +277,8 @@ impl MainWindow {
                                 ControlRequest::MeshMatrix,
                                 |view, response, cx| match response {
                                     ControlResponse::MeshMatrix(matrix) => {
-                                        view.matrix = Some((matrix, std::time::SystemTime::now()))
+                                        view.topology.matrix =
+                                            Some((matrix, std::time::SystemTime::now()))
                                     }
                                     _ => view.toast("后台未返回连通矩阵", true, cx),
                                 },
@@ -340,7 +349,7 @@ impl MainWindow {
                                                             ControlResponse::RemotePing {
                                                                 results,
                                                                 ..
-                                                            } => view.ping = Some(results),
+                                                            } => view.devices.ping = Some(results),
                                                             _ => view.toast(
                                                                 "后台未返回 Ping 结果",
                                                                 true,
@@ -478,7 +487,7 @@ impl MainWindow {
 
     fn select_perspective(&mut self, from: Option<String>, cx: &mut Context<Self>) {
         if from.is_none() {
-            self.perspective = None;
+            self.topology.perspective = None;
             cx.notify();
             return;
         }
@@ -486,7 +495,9 @@ impl MainWindow {
             "正在切换观测视角…",
             ControlRequest::MeshSnapshot { from },
             |view, response, cx| match response {
-                ControlResponse::MeshSnapshot(snapshot) => view.perspective = Some(snapshot),
+                ControlResponse::MeshSnapshot(snapshot) => {
+                    view.topology.perspective = Some(snapshot)
+                }
                 _ => view.toast("后台未返回该节点的拓扑", true, cx),
             },
             cx,

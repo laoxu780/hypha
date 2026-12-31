@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -374,7 +374,7 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn config_from_bytes(bytes: &[u8]) -> Result<NodeConfig> {
-    Ok(toml::from_str(std::str::from_utf8(bytes)?)?)
+    NodeConfig::from_toml(std::str::from_utf8(bytes)?)
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -444,22 +444,7 @@ fn lock_file(path: &Path) -> Result<File> {
 }
 
 fn replace(path: &Path, bytes: &[u8], owner: Option<&Path>) -> Result<()> {
-    let parent = path.parent().context("missing config directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)]
-    if let Some(owner) = owner {
-        use std::os::unix::fs::{fchown, MetadataExt};
-        let metadata = fs::metadata(owner)?;
-        let temporary = file.as_file().metadata()?;
-        if temporary.uid() != metadata.uid() || temporary.gid() != metadata.gid() {
-            fchown(file.as_file(), Some(metadata.uid()), Some(metadata.gid()))?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = owner;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
+    hypha_config::write_private_file(path, bytes, true, owner)?;
     sync_config_parent(path)
 }
 

@@ -4,14 +4,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use hypha_protocol::{
-    JoinRequestEnvelope, MsgType, NodeId, Packet, PacketHeader, PingPayload, PingResult,
-    RemotePingReqPayload, RemotePingRespPayload,
+    JoinRequestEnvelope, JoinResponseEnvelope, MsgType, NodeId, Packet, PacketHeader, PingPayload,
+    PingResult, RemotePingReqPayload, RemotePingRespPayload,
 };
 use hypha_transport::Transport;
 use tokio::sync::oneshot;
 
 use crate::config::{now_unix_ms, now_unix_secs};
-use crate::onboarding::{fulfill_join_request, RedeemedInvite};
+use crate::onboarding::{fulfill_join_request, reject_join_request, RedeemedInvite};
 use crate::state::{PendingPingWaiter, SharedNode};
 
 pub(crate) async fn execute_ping_by_id(
@@ -227,14 +227,27 @@ pub(crate) async fn handle_join_request(
         };
         let now = now_unix_secs();
         if pending.expires_at < now {
-            ctrl.pending_invites.remove(&envelope.invite_id);
-            return;
-        }
-        if let Some(redeemed) = &pending.redeemed {
-            if redeemed.request != envelope.ciphertext {
-                return;
-            }
-            (Some(redeemed.response.clone()), false)
+            (
+                rejection_wire(
+                    ctrl.router.local_id(),
+                    pending,
+                    &envelope,
+                    "invite token expired",
+                ),
+                false,
+            )
+        } else if let Some(redeemed) = &pending.redeemed {
+            let wire = if redeemed.request == envelope.ciphertext {
+                Some(redeemed.response.clone())
+            } else {
+                rejection_wire(
+                    ctrl.router.local_id(),
+                    pending,
+                    &envelope,
+                    "invite token already redeemed; request a new invitation",
+                )
+            };
+            (wire, false)
         } else {
             let occupant = ctrl.router.lookup_node_by_ip(pending.assigned_ip);
             let ip_conflict = occupant != pending.replaces;
@@ -274,18 +287,15 @@ pub(crate) async fn handle_join_request(
                         }
                         tracing::info!(node = %name, %ip, %from, "onboarded new peer via invite token");
                     }
-                    let resp_pkt = Packet::new(
-                        PacketHeader::new(MsgType::JoinResponse, ctrl.router.local_id(), 0, 0),
-                        bincode::serialize(&resp_env).unwrap_or_default(),
-                    );
-                    let wire = resp_pkt.encode();
-                    ctrl.pending_invites
-                        .get_mut(&envelope.invite_id)
-                        .unwrap()
-                        .redeemed = Some(RedeemedInvite {
-                        request: envelope.ciphertext,
-                        response: wire.clone(),
-                    });
+                    let Some(wire) = join_response_wire(ctrl.router.local_id(), &resp_env) else {
+                        return;
+                    };
+                    if let Some(invite) = ctrl.pending_invites.get_mut(&envelope.invite_id) {
+                        invite.redeemed = Some(RedeemedInvite {
+                            request: envelope.ciphertext,
+                            response: wire.clone(),
+                        });
+                    }
                     (Some(wire), onboarded)
                 }
                 Err(e) => {
@@ -302,4 +312,24 @@ pub(crate) async fn handle_join_request(
     if let Some(wire) = response_wire {
         let _ = transport.send_to(&wire, from).await;
     }
+}
+
+fn rejection_wire(
+    id: NodeId,
+    pending: &crate::onboarding::PendingInvite,
+    envelope: &JoinRequestEnvelope,
+    reason: &str,
+) -> Option<Vec<u8>> {
+    let response = reject_join_request(pending, envelope, reason).ok()?;
+    join_response_wire(id, &response)
+}
+
+fn join_response_wire(id: NodeId, response: &JoinResponseEnvelope) -> Option<Vec<u8>> {
+    Some(
+        Packet::new(
+            PacketHeader::new(MsgType::JoinResponse, id, 0, 0),
+            bincode::serialize(response).ok()?,
+        )
+        .encode(),
+    )
 }

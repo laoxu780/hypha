@@ -1,9 +1,9 @@
+use crate::desktop::security::policy_request;
 use gpui::{div, prelude::*, px, Context, Div};
-use gpui_component::input::Input;
 use hypha_protocol::{ControlRequest, ControlResponse};
 use hypha_updater::manifest::{Eligibility, Manifest};
 
-use super::{main_window::MainWindow, open, widgets::*, Page, WindowKind};
+use super::{main_window::MainWindow, open, widgets::*, Page, SetupPurpose, WindowKind};
 use crate::{
     app_state::choose_file,
     desktop::{self, CopyPreference, SetupInput, State},
@@ -11,10 +11,11 @@ use crate::{
     theme::{Palette, ThemeMode},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Confirmation {
     Update,
     Uninstall,
+    RemoveProfile(hypha_config::ProfileId),
 }
 
 fn release_notes<'a>(
@@ -108,7 +109,21 @@ impl MainWindow {
         let update_idle = !update.checking && !downloading && !update.updating && !busy;
         let acl = state.mesh.as_ref().map(|mesh| mesh.acl.clone());
         let available = state.status.is_some();
-        let saved = state.has_config;
+        let saved = app.paths.config.is_file();
+        let selected_profile = app.profile.as_deref().and_then(|name| {
+            let id = hypha_config::ProfileId::new(name)
+                .ok()
+                .filter(|id| !id.is_default())?;
+            let profile = state
+                .profiles
+                .iter()
+                .find(|profile| profile.profile == id.as_str())?;
+            Some((
+                id,
+                profile.network_name.clone(),
+                profile.active || profile.reconnecting,
+            ))
+        });
         let app = self.app.clone();
         let folder = app.clone();
         let network_switch = app.clone();
@@ -442,7 +457,7 @@ impl MainWindow {
                                     true,
                                     update_idle,
                                     cx.listener(|view, _, _, cx| {
-                                        view.confirm = Some(Confirmation::Update);
+                                        view.settings.confirm = Some(Confirmation::Update);
                                         cx.notify();
                                     }),
                                 )
@@ -533,11 +548,11 @@ impl MainWindow {
                     ButtonStyle::Secondary,
                     true,
                     cx.listener(|view, _, _, cx| {
-                        view.offline_import = !view.offline_import;
+                        view.settings.offline_import = !view.settings.offline_import;
                         cx.notify();
                     }),
                 )))
-                .children(self.offline_import.then(|| {
+                .children(self.settings.offline_import.then(|| {
                     div()
                         .flex()
                         .gap_2()
@@ -574,13 +589,14 @@ impl MainWindow {
             .flex_wrap()
             .child(button(
                 "switch-network",
-                "切换或创建网络",
+                "切换默认网络",
                 palette,
                 false,
                 !busy,
                 move |_, _, cx| {
-                    network_switch
-                        .update(cx, |_, cx| open(cx, WindowKind::Setup { switching: true }))
+                    network_switch.update(cx, |_, cx| {
+                        open(cx, WindowKind::Setup(SetupPurpose::ReplaceDefault))
+                    })
                 },
             ))
             .child(button(
@@ -613,8 +629,8 @@ impl MainWindow {
                 ButtonStyle::Danger,
                 saved && !busy,
                 cx.listener(|view, _, _, cx| {
-                    view.clear_identity = false;
-                    view.confirm = Some(Confirmation::Uninstall);
+                    view.settings.clear_identity = false;
+                    view.settings.confirm = Some(Confirmation::Uninstall);
                     cx.notify();
                 }),
             ))
@@ -655,7 +671,7 @@ impl MainWindow {
         let logs = card(palette)
             .id("service-maintenance")
             .debug_selector(|| "settings-maintenance".into())
-            .anchor_scroll(Some(self.log_anchor.clone()))
+            .anchor_scroll(Some(self.log_view.log_anchor.clone()))
             .child(
                 div()
                     .flex()
@@ -700,7 +716,7 @@ impl MainWindow {
                         cx.listener(|view, _, _, cx| view.export_logs(cx)),
                     )),
             )
-            .children(show_logs.then(|| self.log_view(palette, cx)))
+            .children(show_logs.then(|| self.render_logs(palette, cx)))
             .child(service);
         div()
             .flex()
@@ -710,6 +726,25 @@ impl MainWindow {
             .child(prefs)
             .child(updates)
             .children(security)
+            .children(selected_profile.map(|(id, name, active)| {
+                let name = name.unwrap_or_else(|| id.to_string());
+                card(palette)
+                    .child(title(format!("网络配置 · {name}")))
+                    .children(
+                        active.then(|| muted("请先在网络列表中断开此网络，再删除配置。", palette)),
+                    )
+                    .child(action(
+                        "remove-profile",
+                        "删除网络",
+                        palette,
+                        ButtonStyle::Danger,
+                        !busy && !active,
+                        cx.listener(move |view, _, _, cx| {
+                            view.settings.confirm = Some(Confirmation::RemoveProfile(id.clone()));
+                            cx.notify();
+                        }),
+                    ))
+            }))
             .child(logs)
     }
 
@@ -720,190 +755,6 @@ impl MainWindow {
             cx.notify();
         });
         self.go(Page::Settings, cx);
-    }
-
-    pub(super) fn start_log_polling(&mut self, cx: &mut Context<Self>) {
-        self.read_logs(cx);
-        if self.log_polling {
-            return;
-        }
-        self.log_polling = true;
-        let timer = cx.background_executor().clone();
-        cx.spawn(async move |view, cx| loop {
-            timer.timer(std::time::Duration::from_secs(1)).await;
-            let Ok(visible) = view.update(cx, |view, cx| {
-                let app = view.app.read(cx);
-                let visible = app.page == Page::Settings && app.settings_logs;
-                if visible {
-                    view.read_logs(cx);
-                } else {
-                    view.log_polling = false;
-                }
-                visible
-            }) else {
-                break;
-            };
-            if !visible {
-                break;
-            }
-        })
-        .detach();
-    }
-
-    pub fn read_logs(&mut self, cx: &mut Context<Self>) {
-        if self.log_reading {
-            return;
-        }
-        self.log_reading = true;
-        let paths = self.app.read(cx).paths.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { desktop::logs(&paths) })
-                .await;
-            let _ = view.update(cx, |view, cx| {
-                view.log_reading = false;
-                let logs = result.unwrap_or_else(|error| format!("{error:#}"));
-                if view.logs.as_deref() != Some(logs.as_str()) {
-                    view.logs = Some(logs);
-                    if view.log_autoscroll {
-                        view.log_scroll.scroll_to_bottom();
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn log_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let query = self.log_search.read(cx).value().to_lowercase();
-        let filtered = self
-            .logs
-            .as_deref()
-            .unwrap_or("正在读取日志…")
-            .lines()
-            .filter(|line| {
-                (self.log_level == "全部" || line.contains(self.log_level))
-                    && (query.is_empty() || line.to_lowercase().contains(&query))
-            })
-            .collect::<Vec<_>>();
-        let copy = filtered.join("\n");
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(
-                        segment(p).children(
-                            ["全部", "INFO", "WARN", "ERROR"]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, level)| {
-                                    segment_item(
-                                        ("log-level", i),
-                                        level,
-                                        p,
-                                        level == self.log_level,
-                                        true,
-                                        cx.listener(move |view, _, _, cx| {
-                                            view.log_level = level;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .px(px(6.))
-                                }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(110.))
-                            .child(Input::new(&self.log_search)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .items_center()
-                            .child(muted("自动滚动", p))
-                            .child(switch(
-                                "log-auto-scroll",
-                                p,
-                                self.log_autoscroll,
-                                true,
-                                cx.listener(|view, _, _, cx| {
-                                    view.log_autoscroll = !view.log_autoscroll;
-                                    if view.log_autoscroll {
-                                        view.log_scroll.scroll_to_bottom();
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        action(
-                            "refresh-logs",
-                            "刷新",
-                            p,
-                            ButtonStyle::Ghost,
-                            true,
-                            cx.listener(|view, _, _, cx| view.read_logs(cx)),
-                        )
-                        .px(px(6.)),
-                    )
-                    .child(
-                        action(
-                            "copy-logs",
-                            "复制",
-                            p,
-                            ButtonStyle::Ghost,
-                            !copy.is_empty(),
-                            cx.listener(move |view, _, _, cx| {
-                                view.app
-                                    .update(cx, |app, cx| app.copy(copy.clone(), false, cx))
-                            }),
-                        )
-                        .px(px(6.)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("log-lines")
-                    .debug_selector(|| "log-drawer".into())
-                    .track_scroll(&self.log_scroll)
-                    .w_full()
-                    .min_w_0()
-                    .h(px(220.))
-                    .overflow_scroll()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .p_3()
-                    .rounded(px(9.))
-                    .bg(p.log_bg)
-                    .children(filtered.into_iter().map(|line| {
-                        mono(line.to_owned())
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_color(if line.contains("ERROR") {
-                                p.danger
-                            } else if line.contains("WARN") {
-                                p.warning
-                            } else if line.contains("INFO") {
-                                p.log_info
-                            } else {
-                                p.log_text
-                            })
-                    })),
-            )
     }
 
     fn export_acl_draft(&self, cx: &mut Context<Self>) {
@@ -1019,11 +870,20 @@ impl MainWindow {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (label, description) = match confirmation {
-            Confirmation::Update => ("立即更新 Hypha", "更新包含后台服务重启，连接可能短暂中断。"),
+        let (label, description) = match &confirmation {
+            Confirmation::Update => (
+                "立即更新 Hypha",
+                "更新包含后台服务重启，连接可能短暂中断。".into(),
+            ),
             Confirmation::Uninstall => (
                 "卸载后台服务",
-                "将停止后台连接并移除系统服务。网络身份保留。",
+                "将停止后台连接并移除系统服务。网络身份保留。".into(),
+            ),
+            Confirmation::RemoveProfile(id) => (
+                "删除网络",
+                format!(
+                    "删除「{id}」的本地网络配置和身份。再次加入此网络需要新的邀请码或节点配置。"
+                ),
             ),
         };
         div()
@@ -1041,15 +901,19 @@ impl MainWindow {
                     .child(muted(description, palette))
                     .children(matches!(confirmation, Confirmation::Uninstall).then(|| {
                         setting_row(
-                            "同时备份并清除本地配置",
+                            "同时备份并清除默认网络配置",
                             action(
                                 "uninstall-clear",
-                                if self.clear_identity { "☑" } else { "☐" },
+                                if self.settings.clear_identity {
+                                    "☑"
+                                } else {
+                                    "☐"
+                                },
                                 palette,
-                                selection(self.clear_identity),
+                                selection(self.settings.clear_identity),
                                 true,
                                 cx.listener(|view, _, _, cx| {
-                                    view.clear_identity = !view.clear_identity;
+                                    view.settings.clear_identity = !view.settings.clear_identity;
                                     cx.notify();
                                 }),
                             ),
@@ -1066,7 +930,7 @@ impl MainWindow {
                                 false,
                                 true,
                                 cx.listener(|view, _, _, cx| {
-                                    view.confirm = None;
+                                    view.settings.confirm = None;
                                     cx.notify();
                                 }),
                             ))
@@ -1081,10 +945,13 @@ impl MainWindow {
                                 },
                                 true,
                                 cx.listener(move |view, _, _, cx| {
-                                    view.confirm = None;
-                                    let clear_identity = view.clear_identity;
-                                    view.app.update(cx, |app, cx| match confirmation {
+                                    view.settings.confirm = None;
+                                    let clear_identity = view.settings.clear_identity;
+                                    view.app.update(cx, |app, cx| match confirmation.clone() {
                                         Confirmation::Update => app.apply_update(cx),
+                                        Confirmation::RemoveProfile(id) => {
+                                            app.remove_profile(id, cx)
+                                        }
                                         Confirmation::Uninstall if !clear_identity => app
                                             .maintenance(
                                                 |paths| {
@@ -1118,18 +985,6 @@ impl MainWindow {
                             )),
                     ),
             )
-    }
-}
-
-fn policy_request(crl: bool, payload: &str) -> ControlRequest {
-    if crl {
-        ControlRequest::ApplyCrl {
-            crl_b64: payload.trim().into(),
-        }
-    } else {
-        ControlRequest::ApplyAcl {
-            policy_b64: payload.trim().into(),
-        }
     }
 }
 

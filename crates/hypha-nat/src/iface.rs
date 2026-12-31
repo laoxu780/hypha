@@ -21,71 +21,75 @@ pub fn is_global_unicast_v6(ip: Ipv6Addr) -> bool {
     (first & 0xE000) == 0x2000
 }
 
-/// Discovers usable local direct-connect candidates from host network interfaces:
-/// 1. Global public IPv6 unicast addresses (`2000::/3`) paired with `v6_port` (bypasses IPv4 CGNAT!)
-/// 2. Local LAN / physical IPv4 addresses (e.g. `192.168.x.x`, `10.x.x.x`) paired with `v4_port`
-///
-/// Automatically filters out loopback, link-local, Hypha's own CGNAT TUN subnet (`100.64.0.0/10`),
-/// and Fake-IP proxy ranges (`198.18.0.0/15`).
+/// Samples physical interface addresses without truncating the snapshot used for change detection.
+pub fn physical_addresses(
+    exclude: impl Fn(Ipv4Addr) -> bool,
+) -> std::io::Result<std::collections::BTreeSet<IpAddr>> {
+    Ok(getifaddrs()?
+        .filter_map(|iface| {
+            if !iface.flags.contains(InterfaceFlags::UP)
+                || iface
+                    .flags
+                    .intersects(InterfaceFlags::LOOPBACK | InterfaceFlags::POINTTOPOINT)
+            {
+                return None;
+            }
+            let ip = iface.address.ip_addr()?;
+            match ip {
+                IpAddr::V4(ip)
+                    if !ip.is_loopback()
+                        && !ip.is_link_local()
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                        && !is_cgnat_v4(ip)
+                        && !is_fake_ip_v4(ip)
+                        && !exclude(ip) =>
+                {
+                    Some(IpAddr::V4(ip))
+                }
+                IpAddr::V6(ip)
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() =>
+                {
+                    Some(IpAddr::V6(ip))
+                }
+                _ => None,
+            }
+        })
+        .collect())
+}
+
+/// Discovers local direct-connect candidates with bounded IPv4 and global IPv6 lists.
 pub fn discover_local_endpoints(
     v4_port: u16,
     v6_port: Option<u16>,
     exclude_virtual_ip: Option<Ipv4Addr>,
 ) -> Vec<SocketAddr> {
-    let Ok(ifaces) = getifaddrs() else {
-        return Vec::new();
-    };
+    physical_addresses(|ip| exclude_virtual_ip == Some(ip)).map_or_else(
+        |_| Vec::new(),
+        |addresses| endpoints_for_addresses(&addresses, v4_port, v6_port),
+    )
+}
 
-    let mut v6_candidates = Vec::new();
-    let mut v4_candidates = Vec::new();
-
-    for iface in ifaces {
-        if !iface.flags.contains(InterfaceFlags::UP)
-            || iface.flags.contains(InterfaceFlags::LOOPBACK)
-        {
-            continue;
-        }
-        let Some(ip) = iface.address.ip_addr() else {
-            continue;
-        };
-
-        match ip {
-            IpAddr::V6(v6) => {
-                if let Some(port) = v6_port {
-                    if port != 0 && is_global_unicast_v6(v6) {
-                        let ep = SocketAddr::new(IpAddr::V6(v6), port);
-                        if !v6_candidates.contains(&ep) {
-                            v6_candidates.push(ep);
-                        }
-                    }
-                }
-            }
-            IpAddr::V4(v4) => {
-                if v4_port == 0
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-                    || v4.is_broadcast()
-                    || is_cgnat_v4(v4)
-                    || is_fake_ip_v4(v4)
-                    || exclude_virtual_ip == Some(v4)
-                {
-                    continue;
-                }
-                let ep = SocketAddr::new(IpAddr::V4(v4), v4_port);
-                if !v4_candidates.contains(&ep) {
-                    v4_candidates.push(ep);
-                }
-            }
-        }
-    }
-
-    // Prioritize Global IPv6 first, then LAN IPv4 (capped to keep PunchCoord compact).
-    let mut out = Vec::new();
-    out.extend(v6_candidates.into_iter().take(4));
-    out.extend(v4_candidates.into_iter().take(4));
-    out
+pub fn endpoints_for_addresses(
+    addresses: &std::collections::BTreeSet<IpAddr>,
+    v4_port: u16,
+    v6_port: Option<u16>,
+) -> Vec<SocketAddr> {
+    let v6 = addresses
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V6(ip) if is_global_unicast_v6(*ip) => v6_port
+                .filter(|port| *port != 0)
+                .map(|port| SocketAddr::new(IpAddr::V6(*ip), port)),
+            _ => None,
+        })
+        .take(4);
+    let v4 = addresses
+        .iter()
+        .filter_map(|&ip| (ip.is_ipv4() && v4_port != 0).then(|| SocketAddr::new(ip, v4_port)))
+        .take(4);
+    v6.chain(v4).collect()
 }
 
 /// Returns true if an active local IPv4 LAN overlaps `network/prefix`.

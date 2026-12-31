@@ -260,6 +260,10 @@ pub(super) fn lifecycle(operation: &str) -> Result<()> {
     task_request(
         &serde_json::json!({"operation": operation, "expected": task_snapshot(&registration)}),
     )?;
+    // Task Scheduler may terminate the process without letting it remove its rules.
+    if matches!(operation, "stop" | "restart") {
+        clear_profile_dns().context("could not clear stopped profile MagicDNS rules")?;
+    }
     Ok(())
 }
 
@@ -332,6 +336,13 @@ pub(super) fn clear_dns() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) fn clear_profile_dns() -> Result<()> {
+    let script = "$ErrorActionPreference = 'Stop'; Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'Hypha Profile MagicDNS' } | Remove-DnsClientNrptRule -Force";
+    require_success(powershell()?.args(["-NoProfile", "-NonInteractive", "-Command", script]))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +396,8 @@ function Get-DnsClientNrptRule {
         );
         assert_eq!(quote_argument(r#"x\"y"#), r#""x\\\"y""#);
         assert_eq!(TASK_NAME, "HyphaDaemon");
+        assert!(TASK_SCRIPT.contains("$task.Settings.RestartCount = 999"));
+        assert!(TASK_SCRIPT.contains("$task.Settings.RestartInterval = 'PT1M'"));
         assert!(TASK_SCRIPT.contains("$name = $request.taskName"));
         assert!(TASK_SCRIPT.contains("$folder.GetTask($name)"));
         assert!(TASK_SCRIPT.contains("Stop-Task $previous"));

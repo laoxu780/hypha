@@ -34,14 +34,20 @@ pub async fn send_control_request(
     socket_path: &Path,
     req: &ControlRequest,
 ) -> Result<ControlResponse> {
-    let limit = match req {
+    let routed = match req {
+        ControlRequest::Profile { request, .. } => request.as_ref(),
+        _ => req,
+    };
+    let limit = match routed {
         ControlRequest::Ping { count, .. } => {
             Duration::from_secs((u64::from(*count) * 3 + 3).max(10))
         }
         ControlRequest::RemotePing { count, .. } => {
             Duration::from_secs(u64::from((*count).clamp(1, 5)) * 3 + 8)
         }
-        ControlRequest::MeshMatrix => Duration::from_secs(30),
+        ControlRequest::MeshMatrix
+        | ControlRequest::StartProfile { .. }
+        | ControlRequest::StopProfile { .. } => Duration::from_secs(30),
         _ => Duration::from_secs(10),
     };
     tokio::time::timeout(limit, request(socket_path, req))

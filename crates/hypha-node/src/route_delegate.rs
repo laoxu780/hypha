@@ -74,16 +74,17 @@ impl HyphaNodeHandle {
         let applied = spec.clone();
         let tun = tokio::task::spawn_blocking(move || delegate.rebuild(spec)).await??;
         self.swap_tun(tun).await?;
-        let mut data = self.shared.data.write().await;
-        data.delegated_exit = applied.exit_active;
-        data.installed_subnets = applied
-            .routes
-            .iter()
-            .filter_map(|route| {
-                let (ip, prefix, _) = hypha_router::parse_ipv4_cidr(route)?;
-                (prefix > 0).then_some((ip, prefix))
-            })
-            .collect();
+        self.shared.update_data(|data| {
+            data.delegated_exit = applied.exit_active;
+            data.installed_subnets = applied
+                .routes
+                .iter()
+                .filter_map(|route| {
+                    let (ip, prefix, _) = hypha_router::parse_ipv4_cidr(route)?;
+                    (prefix > 0).then_some((ip, prefix))
+                })
+                .collect();
+        });
         Ok(())
     }
 }

@@ -3,8 +3,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::commands::Endpoint;
 use anyhow::{bail, ensure, Context, Result};
-use hypha_client::send_control_request;
 use hypha_protocol::{ControlRequest, ControlResponse, ExitNodeState, MeshSnapshot, PingResult};
 
 pub fn config_path(explicit: Option<PathBuf>, writing_identity: bool) -> PathBuf {
@@ -52,14 +52,14 @@ pub fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
 
 pub fn json_response(response: &ControlResponse) -> Result<()> {
     print_json(response)?;
-    if let ControlResponse::Error { message } = response {
+    if let Some(message) = response.error_message() {
         bail!("{message}");
     }
     Ok(())
 }
 
-pub async fn send_ok(socket: &Path, request: ControlRequest, json: bool) -> Result<()> {
-    let response = send_control_request(socket, &request).await?;
+pub async fn send_ok(endpoint: &Endpoint, request: ControlRequest, json: bool) -> Result<()> {
+    let response = endpoint.request(&request).await?;
     if json {
         return json_response(&response);
     }
@@ -88,16 +88,17 @@ pub fn parse_exit_target(value: &str) -> Option<String> {
 }
 
 pub fn timestamp(time: u64) -> String {
-    i64::try_from(time)
-        .ok()
-        .and_then(|secs| jiff::Timestamp::from_second(secs).ok())
-        .map(|time| time.to_string())
-        .unwrap_or_else(|| time.to_string())
+    hypha_config::format_unix_timestamp(time)
 }
 
-pub async fn status(socket: &Path, json: bool, verbose: bool, watch: Option<u64>) -> Result<()> {
+pub async fn status(
+    endpoint: &Endpoint,
+    json: bool,
+    verbose: bool,
+    watch: Option<u64>,
+) -> Result<()> {
     loop {
-        let response = send_control_request(socket, &ControlRequest::Status).await?;
+        let response = endpoint.request(&ControlRequest::Status).await?;
         if json {
             if watch.is_some() {
                 println!("{}", serde_json::to_string(&response)?);
@@ -105,7 +106,7 @@ pub async fn status(socket: &Path, json: bool, verbose: bool, watch: Option<u64>
                 json_response(&response)?;
             }
         }
-        if let ControlResponse::Error { message } = response {
+        if let Some(message) = response.error_message() {
             bail!("{message}");
         }
         ensure!(
@@ -113,7 +114,10 @@ pub async fn status(socket: &Path, json: bool, verbose: bool, watch: Option<u64>
             "unexpected daemon response: {response:?}"
         );
         let mesh = if verbose {
-            match send_control_request(socket, &ControlRequest::MeshSnapshot { from: None }).await {
+            match endpoint
+                .request(&ControlRequest::MeshSnapshot { from: None })
+                .await
+            {
                 Ok(ControlResponse::MeshSnapshot(snapshot)) => Some(snapshot),
                 _ => None,
             }
@@ -145,7 +149,7 @@ fn status_version(version: Option<&str>, latest: Option<&Version>) -> String {
     format!("{}{suffix}", version.unwrap_or("-"))
 }
 
-fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose: bool) {
+pub(crate) fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose: bool) {
     let ControlResponse::Status {
         network_name,
         self_id,
@@ -162,6 +166,7 @@ fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose:
         paused,
         accept_routes,
         accept_routes_mode,
+        tun_name,
         advertised_routes,
         advertise_exit_node,
         subnet_routes,
@@ -340,6 +345,9 @@ fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose:
             mesh.total_rx_bytes, mesh.total_rx_bps, mesh.total_tx_bytes, mesh.total_tx_bps
         );
     }
+    if cfg!(any(target_os = "macos", windows)) {
+        println!("System routing is IPv4 only. Hypha preserves existing host routes. Exit Node requires verified IPv4 split routes and underlay bypasses.");
+    }
     if !subnet_routes.is_empty() {
         println!("\nRemote Subnet Routes:");
         for route in subnet_routes {
@@ -347,6 +355,24 @@ fn print_status(response: ControlResponse, mesh: Option<&MeshSnapshot>, verbose:
                 "  {} via {} ({}) [{}ms]",
                 route.cidr, route.gateway_name, route.gateway_ip, route.rtt_ms
             );
+            if let Some(profile) = &route.conflicting_profile {
+                println!("    Conflicts with profile: {profile}");
+            }
+            if cfg!(any(target_os = "macos", windows))
+                && route.conflicting_profile.is_none()
+                && route.enabled
+                && !route.local_lan_conflict
+                && !route.os_route_installed
+            {
+                if let Some(command) = hypha_protocol::manual_route_command(
+                    std::env::consts::OS,
+                    &route.cidr,
+                    tun_name.as_deref().unwrap_or_default(),
+                    self_ip,
+                ) {
+                    println!("    Reference: {command}");
+                }
+            }
         }
     }
 }
@@ -397,7 +423,7 @@ fn ping_summary(results: &[PingResult], count: u32) -> PingSummary {
 }
 
 pub async fn ping(
-    socket: &Path,
+    endpoint: &Endpoint,
     target: String,
     count: u32,
     from: Option<String>,
@@ -416,7 +442,7 @@ pub async fn ping(
             count,
         }
     };
-    let response = send_control_request(socket, &request).await?;
+    let response = endpoint.request(&request).await?;
     let results = match response {
         ControlResponse::Ping { results } | ControlResponse::RemotePing { results, .. } => results,
         ControlResponse::Error { message } => {
@@ -471,8 +497,8 @@ pub async fn ping(
     Ok(())
 }
 
-pub async fn matrix(socket: &Path, json: bool) -> Result<()> {
-    let response = send_control_request(socket, &ControlRequest::MeshMatrix).await?;
+pub async fn matrix(endpoint: &Endpoint, json: bool) -> Result<()> {
+    let response = endpoint.request(&ControlRequest::MeshMatrix).await?;
     if json {
         return json_response(&response);
     }
