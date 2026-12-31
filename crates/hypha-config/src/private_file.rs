@@ -343,11 +343,26 @@ mod windows {
     #[test]
     fn identity_and_profile_directory_have_protected_dacls() {
         use windows_sys::Win32::Security::{
-            GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+            GetAce, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACE_HEADER,
+            CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+            SE_DACL_PROTECTED,
         };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        const ALLOW_ACE_TYPE: u8 = 0;
+        const SYSTEM_SID: &str = "S-1-5-18";
+        const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+        const OWNER_RIGHTS_SID: &str = "S-1-3-4";
+
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("node.toml");
         super::write_private_file(&config, b"test", false, None).unwrap();
+        let original = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .open(&config)
+            .unwrap();
+        let original_owner = owner_sid(&original).unwrap();
+        drop(original);
         let profiles = dir.path().join("profiles");
         create_profile_directory(&profiles, &config).unwrap();
         super::write_private_file(&config, b"updated", true, None).unwrap();
@@ -379,7 +394,47 @@ mod windows {
                     0
                 );
                 assert_ne!(control & SE_DACL_PROTECTED, 0);
-                assert_eq!((*dacl).AceCount, 4);
+                assert!(!dacl.is_null());
+                let owner = owner_sid(&file).unwrap();
+                if path == &config {
+                    assert_eq!(owner, original_owner);
+                }
+                let flags = if path == &profiles {
+                    (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8
+                } else {
+                    0
+                };
+                let mut allowed = std::collections::HashSet::new();
+                for index in 0..u32::from((*dacl).AceCount) {
+                    let mut ace = null_mut();
+                    assert_ne!(GetAce(dacl, index, &mut ace), 0);
+                    let header = &*ace.cast::<ACE_HEADER>();
+                    assert_eq!(header.AceType, ALLOW_ACE_TYPE);
+                    assert_eq!(header.AceFlags, flags);
+                    let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                    assert_eq!(ace.Mask, FILE_ALL_ACCESS);
+                    let mut text = null_mut();
+                    let sid = std::ptr::addr_of!(ace.SidStart).cast_mut().cast();
+                    assert_ne!(ConvertSidToStringSidW(sid, &mut text), 0);
+                    let _text = Local(text.cast());
+                    let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+                    let sid = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
+                    assert!(
+                        matches!(
+                            sid.as_str(),
+                            SYSTEM_SID | ADMINISTRATORS_SID | OWNER_RIGHTS_SID
+                        ) || sid == original_owner,
+                        "unexpected principal {sid} in {}",
+                        path.display(),
+                    );
+                    allowed.insert(sid);
+                }
+                assert!(allowed.contains(SYSTEM_SID));
+                assert!(allowed.contains(ADMINISTRATORS_SID));
+                assert!(
+                    allowed.contains(&original_owner)
+                        || (owner == original_owner && allowed.contains(OWNER_RIGHTS_SID))
+                );
             }
         }
     }
