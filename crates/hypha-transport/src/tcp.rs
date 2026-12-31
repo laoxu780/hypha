@@ -556,7 +556,8 @@ mod tests {
         address: SocketAddr,
         failures: usize,
     ) -> Instant {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // Some TCP stacks let a failed connect run until the application deadline.
+        tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(2), async {
             loop {
                 if let Some(retry) = recover_lock(client.tcp.connections.lock())
                     .targets
@@ -575,9 +576,10 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_target_never_blocks_sender_and_retries_with_backoff() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = listener.local_addr().unwrap();
-        drop(listener);
+        // Keep the port reserved without listening so only this test controls it.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let target = reserved.local_addr().unwrap();
         let client = TcpFallbackTransport::bind("127.0.0.1:0".parse().unwrap(), None, vec![target])
             .await
             .unwrap();
